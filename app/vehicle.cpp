@@ -105,9 +105,7 @@ class Message_Observer : public NIC<Engine>::Observer {
     std::unordered_map<unsigned int, unsigned int> _last_seen_seq;
 };
 
-// One component = one process = one NIC instance, matching the reference
-// repo's single-role-per-VM design instead of spawning three component
-// processes inside every VM and creating a broadcast storm.
+// One component = one process = one NIC instance
 const char *role_for_vehicle(unsigned int vehicle_id) {
     switch (vehicle_id) {
         case 1:
@@ -133,7 +131,7 @@ void run_component(const char *role) {
     nic.attach(&observer, VEHICLE_PROTOCOL);
 
     // Only the configured active sender emits pings. The other VM roles just
-    // listen and reply, matching the reference repo's role distribution.
+    // listen and reply.
     if (std::strcmp(role, "sensor") != 0 && std::strcmp(role, "powertrain") != 0 &&
         std::strcmp(role, "ecu") != 0) {
         pause_forever();
@@ -141,8 +139,7 @@ void run_component(const char *role) {
     }
 
     // Reply-only roles are still attached observers and will answer incoming
-    // pings without transmitting their own traffic, keeping the fleet traffic
-    // pattern close to the reference repo.
+    // pings without transmitting their own traffic.
     if (std::strcmp(role, "sensor") != 0) {
         pause_forever();
         return;
