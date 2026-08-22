@@ -1,2 +1,6 @@
 .idea/
-bin/
+/bin/
+vm/busybox/
+vm/rootfs/
+vm/initramfs.cpio
+logs/
