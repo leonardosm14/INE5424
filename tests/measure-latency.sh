@@ -1,8 +1,7 @@
 #!/bin/bash
 # Boots the vehicle fleet, lets it exchange ping/pong for a fixed window,
-# stops it, then aggregates each component's own running latency summary
-# (see app/vehicle.cpp's Rtt_Stats, "[role] latency: avg ... " lines)
-# into one overall average-latency report.
+# stops it, then aggregates each component's RTT statistics into one overall
+# fleet-wide average latency report in microseconds.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -14,18 +13,12 @@ TEST_SECONDS="${2:-20}"
 sleep "$TEST_SECONDS"
 ./tests/stop-fleet.sh
 
-# Each component prints its own updated summary every few seconds, so only
-# the last line per (log file, role) reflects its full-run stats; awk keeps
-# whichever it sees last for a given key, since grep preserves log order.
-# No end-of-line anchor on the extraction pattern: lines go through the
-# guest's ttyS0, which applies ONLCR (\n -> \r\n), and grep -o only needs to
-# match the substring, so the trailing \r (or lack thereof) is irrelevant.
-fields="$(grep -HoE '\[[a-z]+\] latency: avg [0-9.]+ ms \| min [0-9.]+ ms \| max [0-9.]+ ms \| [0-9]+ samples' logs/vm*.log \
-    | sed -E 's/^([^:]+):\[([a-z]+)\] latency: avg ([0-9.]+) ms \| min ([0-9.]+) ms \| max ([0-9.]+) ms \| ([0-9]+) samples$/\1 \2 \3 \4 \5 \6/' \
+fields="$(grep -HoE '\[[a-z]+\] RTT stats: avg [0-9.]+ [µu]s \| min [0-9.]+ [µu]s \| max [0-9.]+ [µu]s \| [0-9]+ samples' logs/vm*.log \
+    | sed -E 's/^([^:]+):\[([a-z]+)\] RTT stats: avg ([0-9.]+) [µu]s \| min ([0-9.]+) [µu]s \| max ([0-9.]+) [µu]s \| ([0-9]+) samples$/\1 \2 \3 \4 \5 \6/' \
     || true)"
 
 if [[ -z "$fields" ]]; then
-    echo "No latency summaries captured (VMs may not have finished booting in ${TEST_SECONDS}s)." >&2
+    echo "No RTT statistics captured (VMs may not have finished booting in ${TEST_SECONDS}s)." >&2
     exit 1
 fi
 
@@ -42,7 +35,6 @@ echo "$fields" | awk '
             if (gmin < 0 || mn[key] < gmin) gmin = mn[key]
             if (mx[key] > gmax) gmax = mx[key]
         }
-        printf "Average latency: %.3f ms (min %.3f ms, max %.3f ms, %d samples)\n", weighted_sum/total_n, gmin, gmax, total_n
+        printf "Average RTT: %.1f µs (min %.1f µs, max %.1f µs, %d samples)\n", weighted_sum/total_n, gmin, gmax, total_n
     }
 '
-
