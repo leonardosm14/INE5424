@@ -1,18 +1,129 @@
 #!/bin/bash
-# Boots <vm-count> vehicles in the background on the shared multicast
-# segment, staggering starts so kernels don't all boot at once and fight
-# for host CPU.
-set -euo pipefail
+# Boots the fleet on an isolated multicast bus and waits for the vehicles to
+# finish - each VM powers itself off when its components are done, so the test
+# ends on an event and never on a clock. Only the QEMU processes started here
+# are ever stopped, and every assertion is checked against the serial logs.
+set -eu
 
 cd "$(dirname "$0")/.."
 
-VM_COUNT="${1:?usage: ./tests/run-fleet.sh <vm-count>}"
-BOOT_STAGGER_SECONDS="${SO2_BOOT_STAGGER:-2}"
+IMAGE="${1:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
+LOGS="${2:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
 
-for i in $(seq 1 "$VM_COUNT"); do
-    ./tests/run-one-vm.sh "$i"
-    sleep "$BOOT_STAGGER_SECONDS"
+VM_COUNT="${SO2_VM_COUNT:-5}"
+MCAST="${SO2_MCAST:-239.5.4.24:15424}"
+# Fixed by the application: one process per entry of its assembly table.
+COMPONENTS=5
+TIMEOUT="${SO2_TIMEOUT:-180}"
+
+EXPECTED=$((VM_COUNT * COMPONENTS))
+PIDS=()
+
+if ! command -v qemu-system-x86_64 >/dev/null; then
+    echo "qemu-system-x86_64 is required to run the fleet (apt-get install qemu-system-x86)" >&2
+    exit 1
+fi
+
+stop_fleet() {
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+        kill "$pid" 2>/dev/null || true
+    done
+}
+trap stop_fleet EXIT
+
+rm -rf "$LOGS"
+mkdir -p "$LOGS"
+
+for id in $(seq 1 "$VM_COUNT"); do
+    timeout --signal=KILL "$TIMEOUT" \
+        qemu-system-x86_64 \
+        -machine q35 -m 128M -smp 1 -nographic \
+        -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
+        -append "console=ttyS0 root=/dev/ram rdinit=/init so2.vm_id=$id" \
+        -netdev socket,id=net0,mcast="$MCAST" \
+        -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$id")" \
+        -object filter-dump,id=dump0,netdev=net0,file="$LOGS/vm$id.pcap" \
+        -serial "file:$LOGS/vm$id.log" -monitor none &
+    PIDS+=($!)
 done
+echo "fleet: $VM_COUNT vehicles running on $MCAST"
 
-echo "$VM_COUNT vehicles booting in background, logs in logs/"
+unfinished=0
+for index in "${!PIDS[@]}"; do
+    status=0
+    wait "${PIDS[index]}" || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "fleet: vm$((index + 1)) did not power off cleanly: status $status, limit ${TIMEOUT}s" >&2
+        unfinished=$((unfinished + 1))
+    fi
+done
+PIDS=()
+trap - EXIT
 
+if [ "$unfinished" -ne 0 ]; then
+    exit 1
+fi
+
+# Checklist item 1: the kernel that booted is the supplied real-time one. The
+# version is matched along with PREEMPT_RT, because booting another RT bzImage by
+# accident is the failure the practical guide lists first.
+realtime=$(grep -hEc '6\.15\.5.*PREEMPT_RT' "$LOGS"/vm*.log | grep -c '^[1-9]' || true)
+if [ "$realtime" -ne "$VM_COUNT" ]; then
+    echo "fleet: only $realtime of $VM_COUNT vehicles booted Linux 6.15.5 PREEMPT_RT" >&2
+    exit 1
+fi
+
+ready=$(grep -ho 'READY vm=' "$LOGS"/vm*.log | wc -l)
+if [ "$ready" -ne "$EXPECTED" ]; then
+    echo "fleet: only $ready of $EXPECTED components came up" >&2
+    exit 1
+fi
+
+# Every component must have heard every other vehicle: one outgoing frame on the
+# bus is not proof that the applications on the other side processed it. The
+# interactive shell of /init shares the console, so a marker can come out with
+# the prompt glued in front of it; match the marker, not the line.
+if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
+    awk -v vehicles="$VM_COUNT" -v components="$COMPONENTS" '
+        {
+            delete value
+            for (i = 1; i <= NF; i++) {
+                split($i, pair, "=")
+                value[pair[1]] = pair[2]
+            }
+            # Every remote component has to have been heard. This is the exact
+            # assertion, and it subsumes the list of peer vehicles the component
+            # also reports.
+            if (value["sources"] != (vehicles - 1) * components) {
+                printf "vm%s %s: heard %s of the %d remote components\n",
+                    value["vm"], value["role"], value["sources"],
+                    (vehicles - 1) * components > "/dev/stderr"
+                failures++
+            }
+            # And most of its readings taken. The floor is generous on purpose:
+            # the vehicles do not boot at the same instant, and one that starts
+            # early stops listening before one that started late has finished
+            # publishing. What this catches is a component that barely hears a
+            # peer, which is a real fault; the exact count is not a property of
+            # the library.
+            if (value["scarcest"] < value["sent"] / 2) {
+                printf "vm%s %s: took only %s readings from some component, of %s\n",
+                    value["vm"], value["role"], value["scarcest"],
+                    value["sent"] > "/dev/stderr"
+                failures++
+            }
+            reported++
+        }
+        END {
+            if (reported != vehicles * components) {
+                printf "only %d of %d components reported\n",
+                    reported, vehicles * components > "/dev/stderr"
+                failures++
+            }
+            exit failures > 0 ? 1 : 0
+        }'; then
+    echo "fleet: assertions failed" >&2
+    exit 1
+fi
+
+echo "fleet: $EXPECTED components each took the readings of all $(((VM_COUNT - 1) * COMPONENTS)) remote components"

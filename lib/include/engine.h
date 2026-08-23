@@ -2,49 +2,50 @@
  * engine.h
  * INE5424
  *
+ * Transport for the NIC: an AF_PACKET raw socket carrying complete Ethernet
+ * frames, plus the asynchronous arrival notification. The kernel raises SIGIO
+ * when a frame of our ethertype arrives; the handler only posts a semaphore,
+ * which is the single signalling primitive signal-safety(7) allows, and the
+ * NIC's receive thread does the work.
+ *
  * Copyright (c) 2026. All rights reserved.
  */
 
 #ifndef ENGINE_H_
 #define ENGINE_H_
 
-#include <semaphore.h>
-
 #include <atomic>
-#include <thread>
-#include <vector>
+
+#include "lib/include/ethernet.h"
+#include "lib/include/utils/semaphore.h"
 
 class Engine {
- public:
-    Engine(void);
+ protected:
+    Engine();
     ~Engine();
 
     int send(const void *frame, unsigned int size);
-    int receive(void *buffer, unsigned int size);
 
-    const unsigned char *address() const;
+    // Returns the size of the next frame from a peer, or -1 when none is
+    // pending. Frames this host itself put on the wire are dropped here, which is
+    // the single point every incoming frame passes through before any layer above
+    // is told about it - and therefore where a range criterion would go.
+    int receive(void *frame, unsigned int size);
 
-    // Registers a callback run on a dedicated thread whenever a frame may be
-    // waiting on this engine's socket. SIGIO only wakes the thread (a
-    // sem_post(), which is async-signal-safe); the callback itself never
-    // runs inside signal handler context, so it is free to allocate, lock,
-    // or call into arbitrary observer code.
-    void notify(void (*callback)(void));
+    const Ethernet::Address &address() const;
+
+    void wait_event();
+    void signal_event();
 
  private:
     static void handle_sigio(int sig);
-    void notify_loop();
 
     int _socket;
     int _ifindex;
-    unsigned char _mac_address[6];
-    void (*_callback)(void);
+    Ethernet::Address _address;
+    Semaphore _event;
 
-    sem_t _sem;
-    std::thread _notify_thread;
-    std::atomic<bool> _running;
-
-    static std::vector<Engine *> _instances;
+    static std::atomic<Engine *> _instance;
 };
 
 #endif  // ENGINE_H_

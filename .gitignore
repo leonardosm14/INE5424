@@ -1,6 +1,3 @@
 .idea/
-/bin/
-vm/busybox/
-vm/rootfs/
-vm/initramfs.cpio
-logs/
+/build/
+/logs/

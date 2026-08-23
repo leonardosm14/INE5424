@@ -2,18 +2,23 @@
  * observer.h
  * INE5424
  *
- * Conditional Observer x Conditionally Observed:
- * pattern used by NIC to demux received data to
- * whoever attached for a matching Condition (e.g. an Ethernet protocol
- * number), notifying them synchronously as soon as data arrives.
+ * The two Observer x Observed pairs the API specification defines.
+ * The conditional pair notifies synchronously and is how the NIC demultiplexes
+ * frames by ethertype. The concurrent pair decouples the notifier from the
+ * observer through a semaphore and a queue, and is how a frame crosses from the
+ * receive thread to the application thread blocked in Communicator::receive.
+ *
  * Copyright (c) 2026. All rights reserved.
  */
 
 #ifndef OBSERVER_H_
 #define OBSERVER_H_
 
-#include <list>
-#include <pthread.h>
+#include <mutex>
+#include <stdexcept>
+
+#include "lib/include/utils/list.h"
+#include "lib/include/utils/semaphore.h"
 
 template <typename T, typename Condition = void>
 class Conditionally_Data_Observed;
@@ -21,65 +26,157 @@ class Conditionally_Data_Observed;
 template <typename T, typename Condition = void>
 class Conditional_Data_Observer {
  public:
-    Conditional_Data_Observer() {
-    }
-    virtual ~Conditional_Data_Observer() {
-    }
-
     virtual void update(Conditionally_Data_Observed<T, Condition> *observed, Condition c, T *d) = 0;
+
+ protected:
+    // Observers are never owned nor deleted through this interface; a protected
+    // destructor states that instead of paying for a virtual one.
+    ~Conditional_Data_Observer() {
+    }
 };
 
 template <typename T, typename Condition>
 class Conditionally_Data_Observed {
  public:
+    static const unsigned int MAX_OBSERVERS = 8;
+
     typedef Conditional_Data_Observer<T, Condition> Observer;
+    typedef Ordered_List<Observer, Condition, MAX_OBSERVERS> Observers;
 
-    Conditionally_Data_Observed() {
-        pthread_mutex_init(&_mutex, nullptr);
-    }
-
-    ~Conditionally_Data_Observed() {
-        pthread_mutex_destroy(&_mutex);
-    }
-
-    // attach/detach/notify may be called concurrently: attach/detach from the
-    // owner's thread, notify from the transport's notification thread.
     void attach(Observer *o, Condition c) {
-        pthread_mutex_lock(&_mutex);
-        _observers.push_back(Entry{o, c});
-        pthread_mutex_unlock(&_mutex);
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_observers.insert(o, c)) {
+            throw std::length_error("more observers than this observed can hold");
+        }
     }
 
     void detach(Observer *o, Condition c) {
-        pthread_mutex_lock(&_mutex);
-        _observers.remove_if(
-                [o, c](const Entry &e) { return e.observer == o && e.condition == c; });
-        pthread_mutex_unlock(&_mutex);
+        std::lock_guard<std::mutex> lock(_mutex);
+        _observers.remove(o, c);
     }
 
-    // Notifies every observer attached to condition c, returning whether at
-    // least one was found (so callers can free unclaimed data).
+    // The notification happens under the same lock as detach(), so an observer
+    // that has left is never called: the layer above destroys its observer as
+    // soon as detach() returns, and frames keep arriving until the very end.
+    // Holding it is safe because the locks on this path are only ever taken
+    // outwards-in - this one, then the one of the layer above, then the buffer
+    // pool - and nothing on it waits for another thread.
     bool notify(Condition c, T *d) {
-        pthread_mutex_lock(&_mutex);
+        std::lock_guard<std::mutex> lock(_mutex);
         bool notified = false;
-        for (auto &e : _observers) {
-            if (e.condition == c) {
-                e.observer->update(this, c, d);
+        for (auto o = _observers.begin(); o != _observers.end(); ++o) {
+            if (o->rank() == c) {
+                o->object()->update(this, c, d);
                 notified = true;
             }
         }
-        pthread_mutex_unlock(&_mutex);
         return notified;
     }
 
- private:
-    struct Entry {
-        Observer *observer;
-        Condition condition;
-    };
+ protected:
+    ~Conditionally_Data_Observed() {
+    }
 
-    std::list<Entry> _observers;
-    pthread_mutex_t _mutex;
+ private:
+    Observers _observers;
+    std::mutex _mutex;
+};
+
+template <typename D, typename C = void>
+class Concurrent_Observer;
+
+template <typename D, typename C = void>
+class Concurrent_Observed {
+    static const unsigned int MAX_OBSERVERS = 8;
+
+    friend class Concurrent_Observer<D, C>;
+
+ public:
+    typedef D Observed_Data;
+    typedef C Observing_Condition;
+    typedef Concurrent_Observer<D, C> Observer;
+    typedef Ordered_List<Observer, C, MAX_OBSERVERS> Observers;
+
+    void attach(Observer *o, C c) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_observers.insert(o, c)) {
+            throw std::length_error("more observers than this observed can hold");
+        }
+    }
+
+    void detach(Observer *o, C c) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _observers.remove(o, c);
+    }
+
+    bool notify(C c, D *d) {
+        return deliver(c, d, false);
+    }
+
+    // Every observer, whatever condition it registered for: the logical
+    // broadcast address of the protocol above resolves to this.
+    bool notify_all(C c, D *d) {
+        return deliver(c, d, true);
+    }
+
+ private:
+    // Under the lock, for the same reason as the conditional pair: detach() and
+    // the destruction that follows it must not overlap a notification.
+    bool deliver(C c, D *d, bool everyone) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        bool notified = false;
+        for (auto o = _observers.begin(); o != _observers.end(); ++o) {
+            if (everyone || o->rank() == c) {
+                o->object()->update(c, d);
+                notified = true;
+            }
+        }
+        return notified;
+    }
+
+    Observers _observers;
+    std::mutex _mutex;
+};
+
+template <typename D, typename C>
+class Concurrent_Observer {
+    friend class Concurrent_Observed<D, C>;
+
+ public:
+    typedef D Observed_Data;
+    typedef C Observing_Condition;
+
+    // Has to exceed the pool the queued items come from. An insert that failed
+    // would drop the item while still ringing the bell, and the reader would
+    // read nothing and conclude that it had been told to stop.
+    static const unsigned int QUEUE_SIZE = 64;
+
+    Concurrent_Observer() : _semaphore(0) {
+    }
+
+    void update(C, D *d) {
+        _data.insert(d);
+        _semaphore.v();
+    }
+
+    D *updated() {
+        _semaphore.p();
+        return _data.remove();
+    }
+
+    // Releases a thread blocked in updated(), which then finds no data and can
+    // leave. Only the semaphore is touched: the queue has a single producer, the
+    // notifying thread, and a second one inserting would race it.
+    void stop() {
+        _semaphore.v();
+    }
+
+    ~Concurrent_Observer() {
+    }
+
+ private:
+    Semaphore _semaphore;
+    List<D, QUEUE_SIZE> _data;
 };
 
 #endif  // OBSERVER_H_

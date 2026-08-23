@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 class Ethernet {
  public:
@@ -21,16 +22,16 @@ class Ethernet {
 
     class Address {
      public:
-        Address() {
-            std::memset(_bytes, 0, ADDRESS_SIZE);
+        Address() : _bytes{} {
         }
-    
+
         explicit Address(const unsigned char mac[ADDRESS_SIZE]) {
             std::memcpy(_bytes, mac, ADDRESS_SIZE);
         }
 
-        unsigned char *bytes() {
-            return _bytes;
+        constexpr Address(unsigned char b0, unsigned char b1, unsigned char b2, unsigned char b3,
+                          unsigned char b4, unsigned char b5)
+                : _bytes{b0, b1, b2, b3, b4, b5} {
         }
 
         const unsigned char *bytes() const {
@@ -48,27 +49,29 @@ class Ethernet {
 
      private:
         unsigned char _bytes[ADDRESS_SIZE];
-    } __attribute__((packed));
+    };
 
     // Wire header: destination/source MAC addresses plus the ethertype used to
-    // demultiplex frames to the protocol interested in them.
+    // demultiplex frames to the protocol interested in them. The static
+    // assertions below are the layout guarantee: a packed attribute would be
+    // ignored here anyway, since Address has constructors.
     struct Header {
         Address dst;
         Address src;
         Protocol prot;
-    } __attribute__((packed));
+    };
 
-    struct Frame : public Header {
+    struct Frame {
+        Header header;
         unsigned char payload[MTU];
-    } __attribute__((packed));
+    };
 };
 
-namespace {
-const unsigned char BROADCAST_BYTES[Ethernet::ADDRESS_SIZE] = {
-    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
-};
-}  // namespace
+inline const Ethernet::Address Ethernet::Address::BROADCAST(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF);
 
-inline const Ethernet::Address Ethernet::Address::BROADCAST(BROADCAST_BYTES);
+static_assert(sizeof(Ethernet::Header) == 14, "Ethernet header must match the wire format");
+static_assert(sizeof(Ethernet::Frame) == 14 + Ethernet::MTU, "Frame must be header + payload");
+static_assert(std::is_standard_layout<Ethernet::Frame>::value,
+              "Frame is handed to the kernel as raw bytes");
 
 #endif  // ETHERNET_H_

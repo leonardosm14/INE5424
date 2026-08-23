@@ -1,40 +1,36 @@
 #!/bin/bash
-# Assembles vm/rootfs/ from BusyBox's install output, a generated init
-# script and the given app binary, then packs vm/initramfs.cpio.
+# Builds the initramfs the fleet boots: the image supplied by the course, byte
+# for byte, plus a second cpio archive holding our application. The kernel
+# unpacks concatenated archives in order and later entries win, so /student/app
+# is replaced without ever repacking - or modifying - the supplied one.
 set -euo pipefail
 
-APP_INPUT="${1:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable>}"
+APP_INPUT="${1:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image>}"
+IMAGE="${2:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image>}"
+
+cd "$(dirname "$0")/.."
+
+if ! command -v cpio >/dev/null; then
+    echo "cpio is required to build the VM image (apt-get install cpio)" >&2
+    exit 1
+fi
+
 APP="$(readlink -f -- "$APP_INPUT")"
-if [[ ! -f "$APP" || ! -x "$APP" ]]; then
-    echo "$APP_INPUT is not an executable file" >&2
+if ! file "$APP" | grep -q 'x86-64'; then
+    echo "$APP_INPUT is not an x86-64 executable" >&2
+    exit 1
+fi
+if ! file "$APP" | grep -q 'statically linked'; then
+    echo "$APP_INPUT is not statically linked; the VM has no dynamic loader" >&2
     exit 1
 fi
 
-cd "$(dirname "$0")/../vm"
+STAGE="$(dirname "$IMAGE")/rootfs"
+rm -rf "$STAGE"
+install -D -m 0755 "$APP" "$STAGE/student/app"
 
-if [[ ! -d busybox/_install ]]; then
-    echo "busybox/_install not found; run ./scripts/build-busybox.sh first" >&2
-    exit 1
-fi
+(cd "$STAGE" && printf 'student\nstudent/app\n' | cpio -o -H newc --owner=0:0 --quiet) \
+    > "$IMAGE.app"
+cat vm/x86_64-starter/initramfs.cpio "$IMAGE.app" > "$IMAGE"
 
-rm -rf rootfs
-mkdir -p rootfs
-cp -r busybox/_install/. rootfs/
-mkdir -p rootfs/proc rootfs/sys rootfs/dev rootfs/student
-cp "$APP" rootfs/student/app
-
-printf '%s\n' \
-    '#!/bin/sh' \
-    'mount -t proc proc /proc' \
-    'mount -t sysfs sysfs /sys' \
-    'mount -t devtmpfs devtmpfs /dev' \
-    'ip link set lo up' \
-    'ip link set eth0 up 2>/dev/null || true' \
-    '/student/app &' \
-    'exec setsid cttyhack sh' \
-    > rootfs/init
-chmod +x rootfs/init
-
-(cd rootfs && find . | cpio -o -H newc) > initramfs.cpio 2>/dev/null
-
-echo "Packed vm/initramfs.cpio with $APP as /student/app"
+echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app"

@@ -2,11 +2,11 @@
  * nic.h
  * INE5424
  *
- * NIC<Engine>: unifies whatever transport Engine implements behind the Ethernet-framed API
- * described by the project's Communication spec. Reception is asynchronous:
- * Engine fires handle_receive() from its SIGIO handler as soon as the kernel
- * has a frame ready, and frames are demuxed to observers immediately, with
- * no blocking rendezvous.
+ * NIC<Engine>: presents whatever transport Engine implements as an Ethernet
+ * interface with a fixed buffer pool. Its own thread sleeps on the Engine's
+ * arrival event, drains every pending frame and demultiplexes it by ethertype to
+ * the protocol that attached for it, so nothing above ever blocks waiting for a
+ * frame.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -15,9 +15,11 @@
 #define NIC_H_
 
 #include <arpa/inet.h>
-#include <pthread.h>
 
+#include <atomic>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 #include "lib/include/buffer.h"
 #include "lib/include/ethernet.h"
@@ -35,179 +37,186 @@ class NIC : public Ethernet,
 
     typedef Ethernet::Address Address;
     typedef Ethernet::Protocol Protocol_Number;
-    typedef Conditional_Data_Observer<Buffer<Ethernet::Frame>, Ethernet::Protocol> Observer;
-    typedef Conditionally_Data_Observed<Buffer<Ethernet::Frame>, Ethernet::Protocol> Observed;
+    typedef ::Buffer<Ethernet::Frame> Buffer;
+    typedef Conditional_Data_Observer<Buffer, Ethernet::Protocol> Observer;
+    typedef Conditionally_Data_Observed<Buffer, Ethernet::Protocol> Observed;
 
  protected:
-    NIC() : _address(Engine::address()) {
-        pthread_mutex_init(&_buffer_mutex, nullptr);
-        _instance = this;
-        Engine::notify(&NIC::handle_receive);
+    NIC() : _pool_exhausted(false), _running(true) {
     }
 
  public:
     ~NIC() {
-        if (_instance == this) {
-            _instance = nullptr;
+        // First statement of the destructor: the thread touches the pool and the
+        // observer list, which stop existing as soon as this body returns.
+        _running.store(false);
+        if (_receive_thread.joinable()) {
+            Engine::signal_event();
+            _receive_thread.join();
         }
-        pthread_mutex_destroy(&_buffer_mutex);
     }
 
+    // Declared by the specification. The data path uses the buffer-oriented
+    // family instead, which is what the Protocol's own comment prescribes and
+    // what keeps a single buffer from end to end.
     int send(Address dst, Protocol_Number prot, const void *data, unsigned int size) {
-        Buffer<Ethernet::Frame> *buf = alloc(dst, prot, size);
-        if (!buf) {
-            return -1;  // pool exhausted
+        Buffer *buf = alloc(dst, prot, size);
+        if (buf == nullptr) {
+            return -1;
         }
         std::memcpy(buf->frame()->payload, data, size);
-
         int sent = send(buf);
         free(buf);
         return sent;
     }
 
-    int receive(Address *src, Protocol_Number *prot, void *data, unsigned int size) {
-        Buffer<Ethernet::Frame> buf;
-        int received = Engine::receive(buf.frame(), sizeof(Ethernet::Frame));
-        if (received < 0) {
-            return received;
-        }
-        buf.size(received);
+    // Declared by the specification, like send() above. They have no definition
+    // on purpose: the data path is the buffer-oriented family, and a second
+    // consumer of the socket would race the receive thread. A caller finds out
+    // at link time, which is the answer to "why is nobody calling it?".
+    int receive(Address *src, Protocol_Number *prot, void *data, unsigned int size);
+    void address(Address address);
 
-        Address dst;
-        int payload_size = unmarshal(&buf, src, &dst, data, size);
-        if (prot) {
-            *prot = ntohs(buf.frame()->prot);
-        }
-        if (payload_size > 0) {
-            _statistics.rx_packets++;
-            _statistics.rx_bytes += payload_size;
-        }
-        return payload_size;
-    }
-
-    Buffer<Ethernet::Frame> *alloc(Address dst, Protocol_Number prot, unsigned int size) {
-        Buffer<Ethernet::Frame> *buf = allocate_buffer();
-        if (!buf) {
+    Buffer *alloc(Address dst, Protocol_Number prot, unsigned int size) {
+        if (size > Ethernet::MTU) {
+            _statistics.tx_errors++;
             return nullptr;
         }
-        buf->frame()->dst = dst;
-        buf->frame()->src = _address;
-        buf->frame()->prot = htons(prot);
+        Buffer *buf = allocate_buffer();
+        if (buf == nullptr) {
+            _statistics.tx_errors++;
+            return nullptr;
+        }
+        buf->frame()->header.dst = dst;
+        buf->frame()->header.src = Engine::address();
+        buf->frame()->header.prot = htons(prot);
         buf->size(sizeof(Ethernet::Header) + size);
         return buf;
     }
 
-    int send(Buffer<Ethernet::Frame> *buf) {
+    int send(Buffer *buf) {
         int sent = Engine::send(buf->frame(), buf->size());
         if (sent > 0) {
             _statistics.tx_packets++;
             _statistics.tx_bytes += sent;
+        } else {
+            _statistics.tx_errors++;
         }
         return sent;
     }
 
-    void free(Buffer<Ethernet::Frame> *buf) {
-        pthread_mutex_lock(&_buffer_mutex);
-        _buffer_used[buf - _buffer] = false;
-        pthread_mutex_unlock(&_buffer_mutex);
+    void free(Buffer *buf) {
+        {
+            std::lock_guard<std::mutex> lock(_pool_mutex);
+            if (!buf->busy()) {
+                return;  // already back in the pool: releasing it twice is not
+            }
+            buf->busy(false);
+        }
+        // Arrival is edge-triggered: with the pool empty the drain loop gave up
+        // with frames still queued in the socket, and if traffic stops no further
+        // SIGIO would ever come to collect them.
+        if (_pool_exhausted.exchange(false)) {
+            Engine::signal_event();
+        }
     }
 
-    int unmarshal(Buffer<Ethernet::Frame> *buf, Address *src, Address *dst, void *data,
-                  unsigned int size) {
+    int unmarshal(Buffer *buf, Address *src, Address *dst, void *data, unsigned int size) {
         unsigned int payload_size = 0;
         if (buf->size() > sizeof(Ethernet::Header)) {
             payload_size = buf->size() - sizeof(Ethernet::Header);
         }
-
-        unsigned int copy_size = size;
         if (payload_size < size) {
-            copy_size = payload_size;
+            size = payload_size;
         }
-
-        if (src)
-            *src = buf->frame()->src;
-
-        if (dst)
-            *dst = buf->frame()->dst;
-
-        std::memcpy(data, buf->frame()->payload, copy_size);
-
-        return copy_size;
+        if (src != nullptr) {
+            *src = buf->frame()->header.src;
+        }
+        if (dst != nullptr) {
+            *dst = buf->frame()->header.dst;
+        }
+        std::memcpy(data, buf->frame()->payload, size);
+        return size;
     }
 
-    const Address &address() const {
-        return _address;
-    }
-    void address(Address address) {
-        _address = address;
+    const Address &address() {
+        return Engine::address();
     }
 
-    const Statistics &statistics() const {
+    const Statistics &statistics() {
         return _statistics;
     }
 
-    using Observed::attach;
+    // The specification declares this member as "possibly inherited"; here it
+    // has work of its own. The thread starts after the first observer is
+    // registered, never in the constructor: the socket is bound before the
+    // constructor returns, so a thread draining earlier would find an empty
+    // observer list and throw away frames the kernel had already queued.
+    void attach(Observer *obs, Protocol_Number prot) {
+        Observed::attach(obs, prot);
+        std::call_once(_started, [this] {
+            _receive_thread = std::thread(&NIC::receive_loop, this);
+        });
+    }
+
     using Observed::detach;
 
  private:
-    // Draws a free slot from the fixed pool (shared by tx and rx paths, both
-    // of which can run concurrently: the caller's thread and Engine's own
-    // notification thread), or nullptr if the pool is exhausted.
-    Buffer<Ethernet::Frame> *allocate_buffer() {
-        pthread_mutex_lock(&_buffer_mutex);
-        Buffer<Ethernet::Frame> *buf = nullptr;
+    Buffer *allocate_buffer() {
+        std::lock_guard<std::mutex> lock(_pool_mutex);
         for (unsigned int i = 0; i < BUFFER_SIZE; ++i) {
-            if (!_buffer_used[i]) {
-                _buffer_used[i] = true;
-                buf = &_buffer[i];
-                break;
+            if (!_buffer[i].busy()) {
+                _buffer[i].busy(true);
+                return &_buffer[i];
             }
         }
-        pthread_mutex_unlock(&_buffer_mutex);
-        return buf;
+        return nullptr;
     }
 
-    // Fired from Engine's SIGIO handler: drains every pending frame and
-    // demuxes it to whoever attached for its protocol number.
-    static void handle_receive() {
-        if (!_instance) {
-            return;
-        }
-
-        while (true) {
-            Buffer<Ethernet::Frame> *buf = _instance->allocate_buffer();
-            if (!buf) {
-                break;  // pool exhausted; drop until a slot frees up
+    void receive_loop() {
+        while (_running.load()) {
+            Engine::wait_event();
+            if (!_running.load()) {
+                return;
             }
-            int received = _instance->Engine::receive(buf->frame(), sizeof(Ethernet::Frame));
-            if (received <= 0) {
-                _instance->free(buf);
-                break;
+            drain();
+        }
+    }
+
+    void drain() {
+        for (;;) {
+            Buffer *buf = allocate_buffer();
+            if (buf == nullptr) {
+                _pool_exhausted.store(true);
+                buf = allocate_buffer();  // a free() may have landed in between
+                if (buf == nullptr) {
+                    return;  // nothing was dropped: the frame is still in the socket
+                }
+                _pool_exhausted.store(false);
+            }
+            int received = Engine::receive(buf->frame(), sizeof(Ethernet::Frame));
+            if (received < 0) {
+                free(buf);
+                return;
             }
             buf->size(received);
-            unsigned int payload_size = 0;
-            if (received > static_cast<int>(sizeof(Ethernet::Header))) {
-                payload_size = received - sizeof(Ethernet::Header);
-            }
-            _instance->_statistics.rx_packets++;
-            _instance->_statistics.rx_bytes += payload_size;
+            _statistics.rx_packets++;
+            _statistics.rx_bytes += received;
 
-            Protocol_Number prot = ntohs(buf->frame()->prot);
-            if (!_instance->notify(prot, buf)) {
-                _instance->free(buf);
+            if (!Observed::notify(ntohs(buf->frame()->header.prot), buf)) {
+                _statistics.rx_dropped++;
+                free(buf);
             }
         }
     }
 
-    Address _address;
     Statistics _statistics;
-    Buffer<Ethernet::Frame> _buffer[BUFFER_SIZE];
-    bool _buffer_used[BUFFER_SIZE] = {};
-    pthread_mutex_t _buffer_mutex;
-    static NIC *_instance;
+    Buffer _buffer[BUFFER_SIZE];
+    std::mutex _pool_mutex;
+    std::atomic<bool> _pool_exhausted;
+    std::atomic<bool> _running;
+    std::once_flag _started;
+    std::thread _receive_thread;
 };
-
-template <typename Engine>
-NIC<Engine> *NIC<Engine>::_instance = nullptr;
 
 #endif  // NIC_H_

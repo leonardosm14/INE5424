@@ -1,68 +1,57 @@
+# CXX builds the application that runs inside the VMs; CXX_FOR_BUILD builds the
+# tools that run on this machine. They are the same compiler unless the guest is
+# being cross-compiled, as happens on an ARM development host.
 CXX := g++
-CXXFLAGS := -std=c++17 -Wall -Wextra -pthread -static -I.
+CXX_FOR_BUILD := $(CXX)
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -pedantic -pthread -I.
 
-BIN := bin/vehicle
-SRCS := lib/source/engine.cpp app/vehicle.cpp
-HEADERS := $(shell find lib/include -name '*.h')
+BUILD := build
+LOGS := logs
 
-VM_DIR := vm
-VM_ROOTFS := $(VM_DIR)/rootfs
-VM_INITRAMFS := $(VM_DIR)/initramfs.cpio
-VM_LOG_DIR := logs
-VM_COUNT := 5
-VM_TEST_SECONDS := 30
+APP := $(BUILD)/vehicle
+IMAGE := $(BUILD)/initramfs.cpio
+UNIT_TESTS := $(BUILD)/unit-tests
+ANALYZER := $(BUILD)/analyze-capture
 
-.PHONY: all clean vm-image vm-run vm-stop vm-clean vm-clean-all vm-test
-# Pattern targets (vm-run-%, vm-stop-%, vm-clean-%) can't be listed in
-# .PHONY; this stops make from treating them as intermediate files to
-# auto-delete after vm-clean-% runs.
-.SECONDARY:
+SOURCES := app/vehicle.cpp app/component.cpp lib/source/engine.cpp lib/source/so2.cpp
+HEADERS := $(shell find app lib/include -name '*.h')
 
-all: $(BIN) vm-test
+.PHONY: all test app image fleet latency clean
 
-$(BIN): $(SRCS) $(HEADERS)
-	mkdir -p bin
-	$(CXX) $(CXXFLAGS) $(SRCS) -o $(BIN)
+all: test
+
+# The evaluation path, in order, stopping at the first failure: the checks that
+# need no network, then five vehicles talking over the virtual one, then the
+# latency derived from the captures that run produced.
+test: $(UNIT_TESTS) $(IMAGE) $(ANALYZER)
+	./$(UNIT_TESTS)
+	./tests/run-fleet.sh $(IMAGE) $(LOGS)
+	./$(ANALYZER) $(LOGS)/vm*.pcap
+
+app: $(APP)
+image: $(IMAGE)
+
+fleet: $(IMAGE)
+	./tests/run-fleet.sh $(IMAGE) $(LOGS)
+
+latency: $(ANALYZER)
+	./$(ANALYZER) $(LOGS)/vm*.pcap
+
+# The VMs have no dynamic loader, so the application must be linked statically.
+$(APP): $(SOURCES) $(HEADERS)
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -static $(SOURCES) -o $@
+
+$(IMAGE): $(APP) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
+	./scripts/pack-vm-image.sh $(APP) $@
+
+$(UNIT_TESTS): tests/unit-tests.cpp $(HEADERS)
+	mkdir -p $(BUILD)
+	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
+
+$(ANALYZER): tests/analyze-capture.cpp $(HEADERS)
+	mkdir -p $(BUILD)
+	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
 
 clean:
-	rm -rf bin
-
-$(VM_DIR)/busybox/.built:
-	./scripts/build-busybox.sh
-
-$(VM_INITRAMFS): $(VM_DIR)/busybox/.built $(BIN)
-	./scripts/pack-vm-image.sh $(BIN)
-
-vm-image: $(VM_INITRAMFS)
-
-# Boots VM_COUNT vehicles in the background on the shared multicast segment,
-# each with its own MAC and serial log under logs/.
-vm-run: $(VM_INITRAMFS)
-	./tests/run-fleet.sh $(VM_COUNT)
-
-vm-stop:
-	./tests/stop-fleet.sh
-
-# Boots the fleet, lets it exchange ping/pong for VM_TEST_SECONDS, stops it,
-# then prints the average round-trip latency across all observed pairs.
-vm-test: $(VM_INITRAMFS)
-	./tests/measure-latency.sh $(VM_COUNT) $(VM_TEST_SECONDS)
-
-vm-clean: vm-stop
-	rm -rf $(VM_ROOTFS) $(VM_INITRAMFS) $(VM_LOG_DIR)
-
-# Also wipes the cloned/built busybox source, unlike vm-clean.
-vm-clean-all: vm-clean
-	rm -rf $(VM_DIR)/busybox
-
-# Per-VM control, e.g. `make vm-run-3`, `make vm-stop-3`, `make vm-clean-3`.
-vm-run-%: $(VM_INITRAMFS)
-	./tests/run-one-vm.sh $*
-
-vm-stop-%:
-	./tests/stop-one-vm.sh $*
-
-vm-clean-%: vm-stop-%
-	rm -f $(VM_LOG_DIR)/vm$*.log $(VM_LOG_DIR)/vm$*.pcap
-
-
+	rm -rf $(BUILD) $(LOGS)
