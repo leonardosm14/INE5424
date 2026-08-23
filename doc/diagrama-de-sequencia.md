@@ -49,12 +49,12 @@ sequenceDiagram
     participant App as thread da aplicacao<br/>(component.cpp:124)
 
     Note over App: bloqueada em receive() desde antes de o quadro chegar
-    Ker->>Ker: quadro chega; ethertype 0x88B5 e o nosso,<br/>entao vai para o nosso socket e nao para a pilha IP
+    Ker->>Ker: quadro chega. o ethertype 0x88B5 e o nosso,<br/>entao vai para o nosso socket e nao para a pilha IP
     Ker->>Sig: SIGIO (socket em O_ASYNC, dono definido)  :79-80
     Note over Sig: faz UMA coisa: sem_post.<br/>salva/restaura errno, le um atomic~Engine*~.<br/>pthread_mutex_lock NAO e async-signal-safe,<br/>por isso a notificacao nao pode rodar aqui
     Sig->>Rx: V no semaforo (signal_event)  :157
     Rx->>Rx: acorda de wait_event() e drena tudo o que estiver pendente  :189
-    Rx->>Rx: alloc do pool; recvfrom; quadro do proprio MAC e<br/>descartado no ponto mais barato  :engine.cpp:136
+    Rx->>Rx: alloc do pool, recvfrom. o quadro do proprio MAC e<br/>descartado no ponto mais barato  :engine.cpp:136
     Rx->>Pro: notify(ethertype, Buffer*)  :209
     Note over Pro: par CONDICIONAL, sincrono:<br/>quem observa nao guarda o buffer
     Pro->>Pro: le a porta de destino do Protocol::Header  :191
@@ -65,7 +65,7 @@ sequenceDiagram
     App->>Pro: receive(buf, &from, data, MAX_SIZE)  :64
     Pro->>Pro: unmarshal para uma copia local e free(buf)  :158-159
     Pro-->>App: bytes de payload
-    App-->>App: Message pronta; serve() reage  :component.cpp:124
+    App-->>App: Message pronta, serve() reage  :component.cpp:124
 ```
 
 **Nenhum rendez-vous:** ninguém avisa ninguém de que vai enviar. Quem envia envia; quem recebe está

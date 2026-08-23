@@ -136,8 +136,8 @@ classDiagram
     NIC *-- Statistics
     Communicator ..> Message
 
-    note for NIC "observada por ETHERTYPE\npar CONDICIONAL: notify sincrono,\no observador nao guarda o buffer"
-    note for Protocol "observado por PORTA\npar CONCORRENTE: update enfileira\ne da V no semaforo"
+    note for NIC "observada por ETHERTYPE<br/>par CONDICIONAL: notify sincrono,<br/>o observador nao guarda o buffer"
+    note for Protocol "observado por PORTA<br/>par CONCORRENTE: update enfileira<br/>e da V no semaforo"
 ```
 
 **A leitura em uma frase:** `NIC` é observada pelo **ethertype** e usa o par **condicional**, que
@@ -206,8 +206,8 @@ classDiagram
     Fusor --|> Component
     Component *-- Endpoint
 
-    note for so2 "a aplicacao inclui SO este header;\nnao nomeia NIC, Protocol nem Engine"
-    note for Network_Interface "NIC e Protocol tem construtor PROTEGIDO:\nespecializar e a unica forma de instanciar,\ne e por isso que a fachada existe"
+    note for so2 "a aplicacao inclui SO este header.<br/>nao nomeia NIC, Protocol nem Engine"
+    note for Network_Interface "NIC e Protocol tem construtor PROTEGIDO:<br/>especializar e a unica forma de instanciar,<br/>e e por isso que a fachada existe"
 ```
 
 ## O quadro no fio
