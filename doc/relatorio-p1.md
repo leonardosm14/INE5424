@@ -84,6 +84,11 @@ Cada camada existe por um motivo, e a divisão é a do esboço do professor:
 - **`Engine`** isola a syscall. A P2 traz uma segunda `Engine`, de memória compartilhada, e
   **nada acima dela muda** — é o que a proposta §2 exige (*"toda a diferenciação deve ser confinada
   à classe `Engine`"*). Por isso `NIC` é `template <typename Engine>` e herda `private Engine`.
+  É também a **única** parte da biblioteca amarrada ao sistema operacional: `AF_PACKET` e
+  `<linux/if_packet.h>` só existem em `lib/source/engine.cpp` e `lib/include/engine.h`. Acima dela
+  não há nada específico de SO nem de arquitetura — `grep` por `asm`, `__x86`, `__amd64` ou
+  `#ifdef ARCH` em `lib/` devolve **zero**, e todo campo de fio passa por `htons`/`ntohs`/`htonl`.
+  É a resposta para *"a biblioteca tem que funcionar em qualquer arquitetura"*.
 - **`NIC`** apresenta a Engine como uma interface Ethernet: aloca do pool, escreve o cabeçalho de
   enlace, envia, e **demultiplexa** o que chega pelo **ethertype**, notificando quem se registrou
   para aquele número.
@@ -137,9 +142,9 @@ que sustenta o `Buffer *` atravessando `alloc`/`send`/`update`/`receive`/`free` 
 | 1 | kernel do guest | o quadro chega; o ethertype é o nosso, então o kernel o entrega ao nosso socket |
 | 2 | kernel do guest | o socket está em `O_ASYNC` com dono definido (`engine.cpp:79-80`), então o kernel **levanta `SIGIO`** |
 | 3 | `engine.cpp:151-160` | o handler faz **uma coisa só**: `sem_post`. Salva e restaura `errno`, e lê um `std::atomic<Engine*>` |
-| 4 | `nic.h:176-184` | a thread de recepção da NIC acorda do `wait_event()` e drena **todos** os quadros pendentes |
+| 4 | `nic.h:179-187` | a thread de recepção da NIC acorda do `wait_event()` e drena **todos** os quadros pendentes |
 | 5 | `engine.cpp:125-141` | quadro do próprio MAC é descartado **aqui**, no ponto mais barato possível |
-| 6 | `nic.h:206` | `Observed::notify(ethertype, buf)` — o par **condicional**, síncrono |
+| 6 | `nic.h:209` | `Observed::notify(ethertype, buf)` — o par **condicional**, síncrono |
 | 7 | `protocol.h:185-201` | `Protocol::update` lê a porta de destino e notifica o end-point |
 | 8 | `observer.h:157-160` | `Concurrent_Observer::update` enfileira o buffer e dá **V** no semáforo |
 | 9 | `communicator.h:56` | a thread da aplicação, bloqueada em `updated()`, acorda com o buffer na mão |
@@ -346,13 +351,32 @@ cd vm/x86_64-starter && sha256sum -c SHA256SUMS      # 13 arquivos, todos OK
 
 O `pack-vm-image.sh` **nunca reempacota** a imagem dele: escreve um segundo arquivo cpio contendo só
 `/student/app` e concatena os dois, que é como o kernel espera que um initramfs seja estendido —
-entradas posteriores substituem as anteriores.
+entradas posteriores substituem as anteriores. Os scripts do próprio starter
+(`install-app.sh`, `repack-initramfs.sh`, `run-vm.sh`) ficam versionados **como ele os entregou** e
+o nosso build **não os chama** — estão ali para o `SHA256SUMS` fechar e para quem quiser reproduzir
+o caminho manual da Aula Prática.
 
-**O `make` falha de verdade**, e isso foi testado caminho a caminho: teste unitário quebrado, VM
-estourando o timeout, captura faltando, arquivo que não é pcap, chamada sem argumento, frota onde
-algum componente não ouviu todos os outros, quadro que não é broadcast, quadro IPv4/ARP, e boot de
-um kernel que não é o 6.15.5 PREEMPT_RT. Todos devolvem código de saída não-zero. Nenhum "imprime
-aviso e segue" — a §10 exige exatamente isso.
+**O `make` falha de verdade, e cada caminho foi injetado e medido** — a §10 exige que ele falhe
+quando a compilação falha, uma VM estoura o tempo, algum receptor perde um quadro, a captura está
+vazia ou a estatística não pode ser calculada:
+
+| Falha injetada | Como | Resultado |
+|---|---|---|
+| teste unitário falhando | binário trocado por um que devolve 1 | `make exit=2` |
+| VM estourando o tempo | `SO2_TIMEOUT=6` | `fleet: vm4 did not power off cleanly: status 137` → `make exit=2` |
+| captura faltando | `rm -rf logs && make latency` | `analyze-capture: cannot open logs/vm*.pcap` → `exit=2` |
+| arquivo que não é pcap | `analyze-capture README.md` | `has an unknown capture format` → `exit=1` |
+| chamada sem argumento | `analyze-capture` | `usage:` → `exit=1` |
+| quadro não-broadcast no fio | pcap sintético | `1 frames were not sent to ff:ff:ff:ff:ff:ff` → `exit=1` |
+| quadro IPv4/ARP no fio | pcap sintético | `1 frames carried IPv4 or ARP` → `exit=1` |
+| quadro curto demais | pcap sintético | `1 frames were shorter than a full message` → `exit=1` |
+| nenhum par a medir | pcap sintético só com perguntas | `no question could be paired with its answer` → `exit=1` |
+| componente que ouviu 19 dos 20 remotos | log adulterado | `vm3 fusor: heard 19 of the 20 remote components` → `exit=1` |
+| veículo que não reportou | log removido | `only 20 of 25 components reported` → `exit=1` |
+| componente que mal ouviu um par | log adulterado | `took only 3 readings from some component, of 20` → `exit=1` |
+| kernel que não é o 6.15.5 PREEMPT_RT | log adulterado | 4 de 5 veículos casam → `exit=1` |
+
+Nenhum "imprime aviso e segue".
 
 **Dois tipos de teste, com direitos diferentes sobre a biblioteca:**
 
@@ -422,6 +446,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `NIC::receive(Address*,…)` e `NIC::address(Address)` **declarados sem definição** | escrever corpo seria ir **além** do que ele escreveu, e cada corpo custaria caro: `receive` criaria um **segundo consumidor do socket**, disputando quadros com a thread de recepção; `address(Address)` escreveria, sem sincronização, num valor que a thread de recepção lê a **cada quadro** (`engine.cpp:136`) e o envio lê a cada `alloc` (`nic.h:91`) — e faria aparecer um **sexto MAC de origem** nas capturas, derrubando o nosso próprio teste de aceitação. Sem corpo, o risco não existe; quem chamar descobre no link |
 | **`unmarshal` é o `receive` do caminho de dados** | o esboço é internamente inconsistente aqui: o comentário do `Protocol::receive` dele chama `NIC::receive(buf, &from.paddr, &to.paddr, data, size)` com **cinco** argumentos, que é a assinatura do `unmarshal`, não a do `receive` de quatro que ele declara. O caminho de dados usa a família orientada a buffer — `alloc` → `send(Buffer*)` → `unmarshal` → `free` —, que é o que o comentário do `Protocol::send` do **próprio esboço** prescreve e o que mantém **um** buffer da NIC até a aplicação |
 | **A thread de recepção da NIC sobe no primeiro `attach`, não no construtor** (`nic.h:155-160`) | o socket já está *bound* quando o construtor retorna, então uma thread drenando antes do primeiro observador se registrar encontraria a lista vazia e jogaria fora quadros **que o kernel já tinha enfileirado**. Com a thread subindo depois do `attach`, **a janela não existe**. O esboço declara `void attach(Observer * obs, Protocol_Number prot); // possibly inherited` — declarar o membro é a forma dele; o `// possibly inherited` é que é a alternativa |
+| **O primeiro `drain()` da thread é incondicional** (`nic.h:179-187`) | pelo mesmo motivo, do outro lado: a notificação é *edge-triggered* e o `bind()` acontece **antes** de o `O_ASYNC` ser ligado (`engine.cpp:48` contra `:79-80`). O que o kernel enfileirou nessa fresta não levanta `SIGIO` nenhum, e só sairia de lá por causa de um quadro **posterior**. Drenar uma vez antes do primeiro `wait_event()` custa uma chamada que devolve `-1` de imediato e fecha o caso |
 | Uso de `std::` (`thread`, `mutex`, `atomic`, `once_flag`, `unique_ptr`, `mt19937`, `map`, `vector`) | a proposta **autoriza por escrito**: *"utilizando apenas a C Standard Library (libc) e a C++ Standard Library"*. O *"nada de biblioteca"* da aula é sobre **dependência externa e EPOS** — a pergunta no fórum era literalmente sobre usar o EPOS. As cinco estruturas que o esboço dele nomeia — `List`, `Ordered_List`, `Semaphore`, `Buffer`, `Traits` — estão **todas escritas à mão**, que é onde o motivo é fidelidade ao desenho dele |
 | EtherType `0x88B5` | é o *"IEEE Std 802 – Local Experimental Ethertype"* do registro IANA, que é exatamente o que um protocolo de casa deve usar. O socket é aberto **já com esse número** (`engine.cpp:33`), então o kernel descarta o resto — inclusive o IPv6 que o próprio kernel do guest gera ao subir `eth0` — antes de acordar o processo |
 | Captura por `-object filter-dump` em vez de `dumpcap` | §8.2 acima |

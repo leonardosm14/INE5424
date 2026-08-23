@@ -173,13 +173,16 @@ class NIC : public Ethernet,
         return nullptr;
     }
 
+    // The first drain is unconditional because arrival notification is
+    // edge-triggered and the socket is bound before it is armed: whatever the
+    // kernel queued in between raises no signal of its own.
     void receive_loop() {
         while (_running.load()) {
+            drain();
             Engine::wait_event();
             if (!_running.load()) {
                 return;
             }
-            drain();
         }
     }
 
