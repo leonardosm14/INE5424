@@ -25,7 +25,7 @@ O que existe no repositório:
 |---|---|
 | 5 veículos, cada um uma VM QEMU | `tests/run-fleet.sh:37-48` (`SO2_VM_COUNT`, padrão 5) |
 | Veículo como macro-objeto | `class Vehicle`, `app/vehicle.h:18` |
-| 5 componentes por veículo, cada um um processo POSIX | `app/vehicle.cpp:35-36` (tabela de montagem) e `:63` (`fork`) |
+| 5 componentes por veículo, cada um um processo POSIX | `app/vehicle.cpp:35-36` (tabela de montagem) e `:65` (`fork`) |
 | Rede virtual privada | barramento multicast do QEMU, `run-fleet.sh:43`, `SO2_MCAST` |
 | Raw socket Ethernet confinado na `Engine` | toda chamada de `AF_PACKET`, `sendto` e `recvfrom` do projeto está em `lib/source/engine.cpp`; fora dele o nome só aparece num comentário de `engine.h` |
 | `M = {.*}` | `class Message`, `lib/include/message.h` — array opaco de bytes |
