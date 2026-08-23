@@ -225,7 +225,7 @@ classDiagram
  |        |        |    |       |       |       | port seq value      |
  +--------+--------+----+-------+-------+-------+---------------------+
  |    Ethernet::Header    |   Protocol::Header  |  M = {.*}, opaco    |
- |    lib/ethernet.h      |   lib/protocol.h    |  app/component.h    |
+ | lib/include/ethernet.h | lib/include/protocol.h | app/component.h |
 ```
 
 Todos os campos multibyte vão em **ordem de rede**: o ethertype (`nic.h:92`), os três campos do

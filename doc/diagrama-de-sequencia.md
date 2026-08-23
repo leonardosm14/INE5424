@@ -60,9 +60,9 @@ sequenceDiagram
     Pro->>Pro: le a porta de destino do Protocol::Header  :191
     Pro->>Obs: notify_all(PORT_ANY, Buffer*)  :198
     Note over Obs: par CONCORRENTE: enfileira e da V.<br/>e aqui que a pilha vira assincrona
-    Obs->>App: V no semaforo  :159
+    Obs->>App: V no semaforo  :164
     App->>App: updated() devolve o Buffer*  :communicator.h:58
-    App->>Pro: receive(buf, &from, data, MAX_SIZE)  :64
+    App->>Pro: receive(buf, &from, data, MAX_SIZE)  :66
     Pro->>Pro: unmarshal para uma copia local e free(buf)  :158-159
     Pro-->>App: bytes de payload
     App-->>App: Message pronta, serve() reage  :component.cpp:136

@@ -30,7 +30,7 @@ O que existe no repositório:
 | Raw socket Ethernet confinado na `Engine` | toda chamada de `AF_PACKET`, `sendto` e `recvfrom` do projeto está em `lib/source/engine.cpp`; fora dele o nome só aparece num comentário de `engine.h` |
 | `M = {.*}` | `class Message`, `lib/include/message.h` — array opaco de bytes |
 | Destino sempre broadcast | `communicator.h:42` mira `Channel::Address::BROADCAST`; asserido em `tests/analyze-capture.cpp:296` |
-| Latência automática ao fim do `make` | `Makefile:26-29` |
+| Latência automática ao fim do `make` | `Makefile:30-33` |
 
 ---
 
@@ -164,7 +164,7 @@ exatamente isso: quem acorda o processo é a interrupção, não um `poll`.
 
 **Por que o handler só dá `sem_post`.** `signal-safety(7)` lista as funções que podem rodar dentro
 de um handler. `sem_post` está lá; **`pthread_mutex_lock` não está**. Notificar o observador toma
-`std::mutex` (`observer.h:65`, `:126`) e alocar buffer toma outro (`nic.h:170`) — logo a notificação
+`std::mutex` (`observer.h:65` no par condicional, `:131` no concorrente) e alocar buffer toma outro (`nic.h:170`) — logo a notificação
 **não pode** rodar no handler. Daí a thread de recepção: o handler acorda, ela trabalha.
 
 > Cuidado com a versão fácil desse argumento, que é **falsa**: `recvfrom` **está** na lista de
@@ -179,7 +179,7 @@ periodicamente **e** atender ao mesmo tempo, e `receive()` bloqueia. São duas c
 
 **Encerramento sem `sleep` e sem matar processo.** A Aula Prática §6 pergunta literalmente *"How
 will a blocked receiver terminate cleanly during automated tests?"*. `Communicator::stop()`
-(`communicator.h:49-52`) primeiro **desanexa** do protocolo — nada mais é entregue — e só então
+(`communicator.h:51-54`) primeiro **desanexa** do protocolo — nada mais é entregue — e só então
 libera o leitor com um V a mais. O que já estava enfileirado ainda é drenado, e nenhum buffer fica
 preso num end-point que parou de ler. **Não há um único `sleep` no projeto**; o único bloqueio
 temporal é o `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, …)` do período de publicação, que é
@@ -402,9 +402,14 @@ Nenhum "imprime aviso e segue".
 - `tests/unit-tests.cpp` e `tests/analyze-capture.cpp` testam **a biblioteca**, e por isso **nomeiam
   as camadas** — testar uma camada sem instanciá-la não é testá-la. Além dos formatos de fio, do
   endereçamento e dos dois pares Observer × Observed, o teste unitário instancia a **`NIC` real**
-  sobre um transporte inerte: é assim que `NIC::send(Address,…)` — declarado por ele e não usado
-  pelo caminho de dados — chega a ser compilado, já que membro de template que ninguém chama nunca
-  é instanciado, e é assim que os contadores de `Statistics` são conferidos. O analisador lê o
+  duas vezes, sobre dois transportes de mentira. Um deles não entrega nada, e serve para o caminho
+  de saída: é assim que `NIC::send(Address,…)` — declarado por ele e não usado pelo caminho de dados
+  — chega a ser compilado, já que membro de template que ninguém chama nunca é instanciado, e é
+  assim que os contadores de `Statistics` são conferidos. O outro entrega **um** quadro e depois
+  reporta socket vazio, e com ele o caminho de recepção roda de verdade sem socket nenhum: a thread
+  que o `start()` cria, o `drain()` que ela faz, a demultiplexação por EtherType, e o `join` que o
+  destrutor espera. A espera do teste é **limitada**, para um caminho de recepção quebrado reprovar
+  o `make` em vez de travá-lo. O analisador lê o
   formato de fio pelas **mesmas declarações que o escrevem** (`#include "app/component.h"`), para
   não existir uma segunda cópia do layout que possa divergir.
 
@@ -456,6 +461,10 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `Buffer::busy()` | ele escreve `Buffer _buffer[BUFFER_SIZE]` e não diz como se aloca; guardar o estado no próprio slot evita um array paralelo |
 | `class Ethernet` inteira | ele escreve só `class Ethernet; // all necessary definitions and formats` |
 | `class Message` inteira | mesma situação: o esboço escreve só `class Message;`. Em P1 ela é `M = {.*}`, um array opaco de bytes, e a biblioteca nunca olha dentro |
+| `class Statistics` inteira | mesma situação de novo: ele escreve `const Statistics & statistics();` e `Statistics _statistics;` e nunca define a classe. São seis contadores atômicos, porque o envio e a thread de recepção escrevem neles |
+| `class Engine` inteira | ele a usa como parâmetro de template e base privada da `NIC`, e nunca a declara. É a camada que a proposta §1 manda existir (*"através da classe `Engine` referenciada na especificação da API"*) e a única parte da biblioteca amarrada ao sistema operacional |
+| O corpo de `Conditional_Data_Observer` e `Conditionally_Data_Observed` | ele **só as declara** (`template <typename T, typename Condition = void> class ...;`), sem uma linha de corpo. O `update` puro, o destrutor protegido e o mutex são nossos |
+| `Concurrent_Observed::deliver` | auxiliar privado que fatora o laço comum a `notify` e `notify_all`, para os dois caminhos não divergirem. O `notify` dele continua com a assinatura e o significado do esboço |
 | `std::mutex` nos observados e capacidade fixa nas listas | concorrência real, e zero alocação no caminho de dados |
 | `Traits<Engine>`, `Traits<Message>` | o esboço só usa `Traits<NIC>` e `Traits<Protocol>`; interface e tamanho máximo de mensagem seguem o mesmo mecanismo dele em vez de virarem constantes soltas |
 
@@ -463,8 +472,10 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 
 | Decisão | Motivo |
 |---|---|
-| **`Protocol::_nic` é `static`, e o esboço o escreve como membro de instância** (`NIC * _nic;`) — **é a única linha dele que trocamos de propósito** | é o preço de manter **quatro assinaturas `static` que ele destacou em azul** (`send`, `receive`, `attach`, `detach`) mais a linha do destrutor dele (`Channel::detach(this, _address)`). O esboço aponta para esse lado: `static Observed _observed;` **já é estático** duas linhas abaixo, o comentário dele em cima é `// Channel protocols are usually singletons`, e os comentários internos do `send` dele chamam `NIC::alloc(...)` qualificados pela classe. **Consequência, e ela é conhecida:** dois `Protocol` **do mesmo tipo** no mesmo processo colidiriam. Na P1 há um só, garantido pela fachada. Na P2 as duas `Engine` geram `NIC<Socket_Engine>` e `NIC<Shm_Engine>`, logo `Protocol<...>` de **tipos distintos**, cada um com o seu estático — não há conflito |
-| **Todo membro que ele declarou fica, mesmo sem chamador** — `NIC::send(Address,…)`, `NIC::receive(Address*,…)`, `NIC::address(Address)`, `NIC::statistics()` e o `update` privado de três argumentos do `Communicator` | é uma regra só, e ela responde *"por que você manteve um método sem uso e apagou outro?"* antes de a pergunta vir. **Alcançabilidade não distingue os cinco — nenhum é chamado; a consequência sim:** `send(Address,…)` e `statistics()` apenas compõem primitivas públicas e são seguros; `receive(Address*,…)` e `address(Address)` **carregam pré-condição escrita no código** (ver abaixo). `NIC` é template de classe, então **membro não usado nunca é instanciado** — dá para ter a assinatura dele com corpo nenhum, que é o que fazemos em `nic.h:77-78` |
+| **`Protocol::_nic` é `static`, e o esboço o escreve como membro de instância** (`NIC * _nic;`) — **é a única linha dele que trocamos de propósito e mantivemos com outro sentido**; as demais alterações em texto dele estão nas duas linhas seguintes desta tabela | é o preço de manter **quatro assinaturas `static` que ele destacou em azul** (`send`, `receive`, `attach`, `detach`) mais a linha do destrutor dele (`Channel::detach(this, _address)`). O esboço aponta para esse lado: `static Observed _observed;` **já é estático** duas linhas abaixo, o comentário dele em cima é `// Channel protocols are usually singletons`, e os comentários internos do `send` dele chamam `NIC::alloc(...)` qualificados pela classe. **Consequência, e ela é conhecida:** dois `Protocol` **do mesmo tipo** no mesmo processo colidiriam. Na P1 há um só, garantido pela fachada. Na P2 as duas `Engine` geram `NIC<Socket_Engine>` e `NIC<Shm_Engine>`, logo `Protocol<...>` de **tipos distintos**, cada um com o seu estático — não há conflito |
+| **O `update` do `Protocol` ganhou duas coisas dentro do corpo dele:** uma guarda de tamanho mínimo e o ramo `notify_all` | são as outras duas alterações em texto dele, e as duas são acréscimos dentro da função, não troca de assinatura. A guarda devolve ao pool um quadro curto demais para conter os dois cabeçalhos, em vez de lê-lo; o ramo `notify_all` é o que faz o broadcast lógico alcançar quem não se registrou naquela porta. O `if` e o que ele decide continuam sendo os dele |
+| **A aridade de `Ordered_List` e de `List` mudou para carregar a capacidade** | o esboço escreve `Ordered_List<Concurrent_Observer<D,C>, C>` e `List<D>`; aqui são `Ordered_List<Observer, C, MAX_OBSERVERS>` e `List<D, QUEUE_SIZE>`. É o preço de não alocar memória no caminho de dados: a capacidade tem de estar no tipo. Em compensação, **as quatro declarações de template Observer/Observed dele continuam com dois parâmetros**, que era o que se perdia na outra direção |
+| **Todo membro que ele declarou fica, mesmo sem chamador** — `NIC::send(Address,…)`, `NIC::receive(Address*,…)`, `NIC::address(Address)`, `NIC::statistics()` e o `update` privado de três argumentos do `Communicator` | é uma regra só, e ela responde *"por que você manteve um método sem uso e apagou outro?"* antes de a pergunta vir. **Nenhum dos cinco é chamado pelo caminho de dados nem pela aplicação, e é a consequência que os separa:** `send(Address,…)` e `statistics()` apenas compõem primitivas públicas e são seguros — tanto que o **teste unitário os chama**, que é como o corpo deles chega a ser compilado; `receive(Address*,…)` e `address(Address)` **carregam pré-condição escrita no código** e por isso ficam **sem definição** (`nic.h:77-78`). `NIC` é template de classe, então membro não usado nunca é instanciado: dá para ter a assinatura dele com corpo nenhum |
 | `NIC::receive(Address*,…)` e `NIC::address(Address)` **declarados sem definição** | escrever corpo seria ir **além** do que ele escreveu, e cada corpo custaria caro: `receive` criaria um **segundo consumidor do socket**, disputando quadros com a thread de recepção; `address(Address)` escreveria, sem sincronização, num valor que a thread de recepção lê a **cada quadro** (`engine.cpp:136`) e o envio lê a cada `alloc` (`nic.h:91`) — e faria aparecer um **sexto MAC de origem** nas capturas, derrubando o nosso próprio teste de aceitação. Sem corpo, o risco não existe; quem chamar descobre no link |
 | **`unmarshal` é o `receive` do caminho de dados** | o esboço é internamente inconsistente aqui: o comentário do `Protocol::receive` dele chama `NIC::receive(buf, &from.paddr, &to.paddr, data, size)` com **cinco** argumentos, que é a assinatura do `unmarshal`, não a do `receive` de quatro que ele declara. O caminho de dados usa a família orientada a buffer — `alloc` → `send(Buffer*)` → `unmarshal` → `free` —, que é o que o comentário do `Protocol::send` do **próprio esboço** prescreve e o que mantém **um** buffer da NIC até a aplicação |
 | **A thread de recepção da NIC sobe num passo próprio, `NIC::start()` (`nic.h:162-166`), chamado pela fachada (`so2.cpp:22`), e não no construtor nem no `attach`** | é acréscimo à classe dele, e os dois extremos que ele fecha são reais. **No construtor não pode:** o socket já está *bound* quando o construtor da `NIC` retorna, então uma thread drenando antes de haver observador encontraria a lista vazia e jogaria fora quadros **que o kernel já tinha enfileirado**. **Dentro do `attach` também não:** quem chama `attach` é o construtor do `Protocol` — na forma que o esboço escreve —, e uma thread subindo ali estaria rodando enquanto o construtor de `Channel` ainda não terminou, podendo despachar virtualmente sobre um objeto meio-construído. Subindo pela fachada, depois da pilha inteira montada, os dois somem. `attach` volta a ser a forma herdada, que é o que o `// possibly inherited` do esboço prevê |
@@ -472,7 +483,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | Uso de `std::` (`thread`, `mutex`, `atomic`, `once_flag`, `unique_ptr`, `mt19937`, `map`, `vector`) | a proposta **autoriza por escrito**: *"utilizando apenas a C Standard Library (libc) e a C++ Standard Library"*. O *"nada de biblioteca"* da aula é sobre **dependência externa e EPOS** — a pergunta no fórum era literalmente sobre usar o EPOS. As cinco estruturas que o esboço dele nomeia — `List`, `Ordered_List`, `Semaphore`, `Buffer`, `Traits` — estão **todas escritas à mão**, que é onde o motivo é fidelidade ao desenho dele |
 | EtherType `0x88B5` | é o *"IEEE Std 802 – Local Experimental Ethertype"* do registro IANA, que é exatamente o que um protocolo de casa deve usar. O socket é aberto **já com esse número** (`engine.cpp:33`), então o kernel descarta o resto — inclusive o IPv6 que o próprio kernel do guest gera ao subir `eth0` — antes de acordar o processo |
 | Captura por `-object filter-dump` em vez de `dumpcap` | §8.2 acima |
-| `MAX_OBSERVERS = 8` e `QUEUE_SIZE = 64` como constantes internas das classes, e não parâmetros de template | manter as **quatro declarações de template dele com dois parâmetros**, que é como ele as escreve. `so2.h:41-42` tem um `static_assert(Endpoint::QUEUE_SIZE > Network_Interface::BUFFER_SIZE)` — 64 > 32 — que é a garantia, em tempo de compilação, de que a fila de um end-point comporta o pool inteiro |
+| `MAX_OBSERVERS = 8` e `QUEUE_SIZE = 64` são constantes **internas** das quatro classes Observer/Observed, e não parâmetros de template delas | é o que mantém as **quatro declarações dele com dois parâmetros**, que é como ele as escreve. As constantes seguem daí para as listas como argumento de template, e é essa aridade que muda — a linha acima. `so2.h:41-42` tem um `static_assert(Endpoint::QUEUE_SIZE - 1 >= Network_Interface::BUFFER_SIZE)`, com o `- 1` porque a fila é um anel e uma posição se gasta separando cheia de vazia: 63 comporta o pool de 32 |
 | **`Ordered_List` não ordena**, apesar do nome | o nome é do esboço dele. `remove()` troca o elemento com o último, então a ordem de inserção não sobrevive. Não faz falta: a única consulta é por igualdade de condição (`rank() == c`), tanto no `notify` dele quanto no nosso. *Ordenada* aqui significa **indexada pela condição**, e é essa a resposta se ele perguntar |
 | O socket é aberto **já com o EtherType**, então a demultiplexação por EtherType da `NIC` só pode ver um número | é troca deliberada: o kernel descarta o resto antes de acordar o processo, que é o mais barato possível. O par `Conditionally_Data_Observed<..., Ethernet::Protocol>` que ele desenha existe para suportar **mais de um** protocolo, e essa possibilidade fica dormente na P1. Se uma etapa futura trouxer um segundo EtherType, desfaz-se abrindo o socket com `ETH_P_ALL` e filtrando na `Engine`, ou com um socket por protocolo — o resto da pilha não muda |
 | Guarda de tamanho mínimo no `Protocol::update` e `override` na assinatura | acréscimos dentro de uma função dele: um quadro curto demais para conter os dois cabeçalhos volta ao pool em vez de ser lido, e o `override` faz o compilador conferir que a assinatura ainda casa com a do observador |
@@ -529,7 +540,12 @@ Registrados porque ele pergunta, e porque esconder é pior.
     exercitada em separado, com um transporte inerte, no mesmo arquivo de testes.
 10. **O p95 é por índice, não interpolado** (`analyze-capture.cpp`). Com 360 amostras a diferença é
     irrelevante; com poucas amostras ele coincidiria com o máximo.
-11. **O número de componentes aparece em dois lugares:** a tabela de montagem em `app/vehicle.cpp` e
+11. **O intervalo de sequências vem do fio, e o cálculo do buraco confia nele.** `span = last -
+    first + 1` usa números que o remetente escolheu: um par malicioso poderia mandar sequência
+    `0xFFFFFFFF` e fazer o `span` transbordar, escondendo um buraco. Não é alcançável aqui — as duas
+    pontas são nossas e a sequência vai de 0 a 19 —, e a guarda `if (span > count)` impede que
+    `gaps` fique negativo em qualquer caso. Autenticidade de mensagem é o que a **etapa 6** traz.
+12. **O número de componentes aparece em dois lugares:** a tabela de montagem em `app/vehicle.cpp` e
     a constante do `tests/run-fleet.sh`. Um sexto papel não passa despercebido — a contagem de
     `READY` deixa de bater e o `make` falha —, mas a mensagem só faz sentido lendo os dois.
 

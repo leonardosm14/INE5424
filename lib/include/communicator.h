@@ -73,6 +73,10 @@ class Communicator
     }
 
  private:
+    // Declared by the specification, and unreachable in the specification's own
+    // design: its notify() calls update(c, d), of two arguments, and the two
+    // argument one it lands on is not virtual. Kept because every member the
+    // specification declares is kept.
     void update(typename Channel::Observed *, typename Channel::Observer::Observing_Condition c,
                 Buffer *buf) {
         Observer::update(c, buf);  // releases the thread waiting for data

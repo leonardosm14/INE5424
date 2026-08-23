@@ -38,7 +38,9 @@ typedef Communicator<Channel> Endpoint;
 typedef Channel::Address Address;
 typedef Channel::Port Port;
 
-static_assert(Endpoint::QUEUE_SIZE > Network_Interface::BUFFER_SIZE,
+// The queue is a ring, so one slot is spent telling full from empty: what it
+// holds is QUEUE_SIZE - 1.
+static_assert(Endpoint::QUEUE_SIZE - 1 >= Network_Interface::BUFFER_SIZE,
               "an end-point must be able to queue the whole buffer pool");
 
 // The single stack of this process, built on first use.

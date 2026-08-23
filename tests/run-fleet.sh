@@ -24,6 +24,22 @@ if ! command -v qemu-system-x86_64 >/dev/null; then
     exit 1
 fi
 
+# The logs directory is wiped below, so it is worth being sure of what it is.
+case "$LOGS" in
+    /* | *..*)
+        echo "the logs directory has to be a path inside the repository, and '$LOGS' is not" >&2
+        exit 1
+        ;;
+esac
+
+# The application indexes what it heard by vehicle, and its table has room for
+# MAX_VEHICLES. Past that it would stop recording in silence, and the failure
+# would point at the library instead of at this knob.
+if [ "$VM_COUNT" -gt 16 ]; then
+    echo "SO2_VM_COUNT is $VM_COUNT, and the application records up to 16 vehicles" >&2
+    exit 1
+fi
+
 stop_fleet() {
     for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         kill "$pid" 2>/dev/null || true

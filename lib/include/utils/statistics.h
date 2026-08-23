@@ -23,6 +23,8 @@ struct Statistics {
     // only starts once a protocol has attached, so the window is the one at the
     // other end: between the protocol detaching and the thread being stopped. A
     // frame that finds no free buffer is not one of these: it stays in the socket.
+    // Neither is one the protocol accepted and no end-point wanted - that one is
+    // counted here as received, and the protocol returns it to the pool.
     std::atomic<unsigned int> rx_dropped{0};
 };
 

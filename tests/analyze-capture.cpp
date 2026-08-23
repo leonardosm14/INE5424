@@ -188,6 +188,7 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
 
     unsigned char record[16];
     std::vector<unsigned char> frame;
+    unsigned int records = 0;
     while (std::fread(record, 1, sizeof(record), file) == sizeof(record)) {
         std::uint32_t field[4];
         for (unsigned int i = 0; i < 4; ++i) {
@@ -200,16 +201,25 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
                           (nanoseconds ? field[1] / 1000 : field[1]);
 
         // incl_len comes from the file, so it is bounded here rather than
-        // handed to resize(): a corrupt capture must fail the build with a
-        // message, not with a bad_alloc nobody can read.
+        // handed to resize(): a length no frame of this fleet can have, or a
+        // record that ends early, means a damaged file. Both say so and fail the
+        // build, instead of dying in a bad_alloc nobody can read or, worse,
+        // quietly measuring the part that was readable.
         if (field[2] == 0 || field[2] > MAX_FRAME) {
-            break;
+            std::fprintf(stderr, "analyze-capture: %s claims a %u byte frame at record %u\n", path,
+                         field[2], records);
+            std::fclose(file);
+            return false;
         }
         frame.resize(field[2]);
         if (std::fread(frame.data(), 1, field[2], file) != field[2]) {
-            break;
+            std::fprintf(stderr, "analyze-capture: %s ends in the middle of record %u\n", path,
+                         records);
+            std::fclose(file);
+            return false;
         }
         collect(layout, capture, frame.data(), field[2], at);
+        ++records;
     }
 
     std::fclose(file);

@@ -109,7 +109,7 @@ class NIC : public Ethernet,
         {
             std::lock_guard<std::mutex> lock(_pool_mutex);
             if (!buf->busy()) {
-                return;  // already back in the pool: releasing it twice is not
+                return;  // already back in the pool, so this release is a no-op
             }
             buf->busy(false);
         }

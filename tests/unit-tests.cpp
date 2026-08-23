@@ -11,6 +11,8 @@
 
 #include <arpa/inet.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 
@@ -208,6 +210,101 @@ class Idle_Engine {
 // The constructor of NIC is protected on purpose, so specialising it is the only
 // way to get one - which is exactly what the library's own facade does.
 class Idle_NIC : public NIC<Idle_Engine> {};
+
+// A transport that hands over exactly one frame and then reports an empty
+// socket, so the receive side of the real NIC runs without one: the thread that
+// start() creates, the drain it does, the demultiplexing by ethertype, and the
+// join the destructor waits for. Nothing else in this file reaches them.
+class One_Frame_Engine {
+ protected:
+    One_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B), _pending(true) {
+    }
+    ~One_Frame_Engine() {
+    }
+
+    int send(const void *, unsigned int size) {
+        return static_cast<int>(size);
+    }
+
+    int receive(void *frame, unsigned int size) {
+        if (size < sizeof(Ethernet::Frame) || !_pending.exchange(false)) {
+            return -1;
+        }
+        Ethernet::Frame *arriving = static_cast<Ethernet::Frame *>(frame);
+        arriving->header.dst = Ethernet::Address::BROADCAST;
+        arriving->header.src = Ethernet::Address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0C);
+        arriving->header.prot = htons(Channel::PROTO);
+        return static_cast<int>(sizeof(Ethernet::Header));
+    }
+
+    const Ethernet::Address &address() const {
+        return _address;
+    }
+    void wait_event() {
+        _event.p();
+    }
+    void signal_event() {
+        _event.v();
+    }
+
+ private:
+    Ethernet::Address _address;
+    std::atomic<bool> _pending;
+    Semaphore _event;
+};
+
+class Arrival_NIC : public NIC<One_Frame_Engine> {
+ public:
+    using NIC::start;
+};
+
+// The protocol's place in the chain: it is notified from the receive thread and
+// hands the buffer to whoever is waiting.
+class Arrival_Observer : public Conditional_Data_Observer<Buffer<Ethernet::Frame>,
+                                                          Ethernet::Protocol> {
+ public:
+    void update(Conditionally_Data_Observed<Buffer<Ethernet::Frame>, Ethernet::Protocol> *,
+                Ethernet::Protocol, Buffer<Ethernet::Frame> *buf) override {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _arrived = buf;
+        _ready.notify_one();
+    }
+
+    // Bounded, so a receive path that stopped working fails the build instead of
+    // hanging it. Nothing here depends on the bound being generous.
+    Buffer<Ethernet::Frame> *awaited() {
+        std::unique_lock<std::mutex> lock(_mutex);
+        _ready.wait_for(lock, std::chrono::seconds(5), [this] { return _arrived != nullptr; });
+        return _arrived;
+    }
+
+ private:
+    std::mutex _mutex;
+    std::condition_variable _ready;
+    Buffer<Ethernet::Frame> *_arrived = nullptr;
+};
+
+void the_receive_thread_delivers_what_was_already_queued() {
+    Arrival_Observer observer;
+    Arrival_NIC nic;
+
+    nic.attach(&observer, Channel::PROTO);
+    nic.start();
+    nic.start();  // idempotent: the facade calls it on every entry
+
+    Buffer<Ethernet::Frame> *arrived = observer.awaited();
+    check(arrived != nullptr, "the first drain collects what was queued before any notification");
+    if (arrived != nullptr) {
+        check(arrived->frame()->header.prot == htons(Channel::PROTO),
+              "and the frame is demultiplexed to the observer of its ethertype");
+        check(arrived->size() == sizeof(Ethernet::Header), "with the length it arrived with");
+        nic.free(arrived);
+    }
+    check(nic.statistics().rx_packets.load() == 1, "and the NIC counted one frame in");
+
+    nic.detach(&observer, Channel::PROTO);
+    // Leaving this scope destroys the NIC, which stops the thread and joins it.
+}
 
 void the_nic_counts_what_it_sends_and_what_it_refuses() {
     Idle_NIC nic;
@@ -413,6 +510,7 @@ int main() {
     conditional_observer_notifies_only_its_condition();
     concurrent_observer_queues_and_releases();
     the_nic_counts_what_it_sends_and_what_it_refuses();
+    the_receive_thread_delivers_what_was_already_queued();
     the_stack_carries_a_message_end_to_end();
     a_port_is_only_read_by_its_own_end_point();
     a_stopped_end_point_stops_being_delivered_to();
