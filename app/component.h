@@ -87,6 +87,15 @@ class Component {
     void serve();
     void report() const;
 
+    // What was heard from one remote component. The span of sequence numbers is
+    // kept next to the count because a late start and a lost reading look the
+    // same in a total: starting late moves `first`, losing one leaves a hole.
+    struct Source {
+        std::uint32_t first;
+        std::uint32_t last;
+        std::uint16_t count;
+    };
+
     const char *_role;
     Role _port;
     unsigned int _vehicle;
@@ -95,9 +104,7 @@ class Component {
     unsigned int _sent;
     unsigned int _received;
     std::uint32_t _peers;
-    // Readings taken from each remote component, so a missing one is visible
-    // instead of hidden in a total.
-    std::uint16_t _readings[MAX_VEHICLES][MAX_ROLES];
+    Source _heard[MAX_VEHICLES][MAX_ROLES];
 };
 
 class Sensor : public Component {

@@ -173,6 +173,58 @@ void concurrent_observer_queues_and_releases() {
     check(sensor.updated() == nullptr, "stop releases the reader with no data");
 }
 
+// A transport that goes nowhere, so the real NIC can be exercised without a
+// socket. It is also what makes the compiler check NIC::send(Address, ...): the
+// specification declares that member, the data path does not use it, and a
+// member of a class template that nobody calls is never instantiated.
+class Idle_Engine {
+ protected:
+    Idle_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0A) {
+    }
+    ~Idle_Engine() {
+    }
+
+    int send(const void *, unsigned int size) {
+        return static_cast<int>(size);
+    }
+    int receive(void *, unsigned int) {
+        return -1;
+    }
+    const Ethernet::Address &address() const {
+        return _address;
+    }
+    void wait_event() {
+        _idle.p();
+    }
+    void signal_event() {
+        _idle.v();
+    }
+
+ private:
+    Ethernet::Address _address;
+    Semaphore _idle;
+};
+
+// The constructor of NIC is protected on purpose, so specialising it is the only
+// way to get one - which is exactly what the library's own facade does.
+class Idle_NIC : public NIC<Idle_Engine> {};
+
+void the_nic_counts_what_it_sends_and_what_it_refuses() {
+    Idle_NIC nic;
+    const char reading[] = "42";
+
+    check(nic.send(Ethernet::Address::BROADCAST, Channel::PROTO, reading, sizeof(reading)) > 0,
+          "the address-oriented send hands the frame to the transport");
+    check(nic.statistics().tx_packets.load() == 1 &&
+                  nic.statistics().tx_bytes.load() ==
+                          sizeof(Ethernet::Header) + sizeof(reading),
+          "and the counters the specification puts inside the NIC record it");
+
+    check(nic.send(Ethernet::Address::BROADCAST, Channel::PROTO, reading, Ethernet::MTU + 1) < 0,
+          "a payload past the MTU is refused instead of truncated");
+    check(nic.statistics().tx_errors.load() == 1, "and the refusal is counted too");
+}
+
 // A stand-in for the NIC with the same surface the protocol uses, so the whole
 // stack above the transport can be exercised without a socket: the frame the
 // protocol lays down is inspected here, and fed back in as if it had arrived.
@@ -360,6 +412,7 @@ int main() {
     list_is_a_bounded_queue();
     conditional_observer_notifies_only_its_condition();
     concurrent_observer_queues_and_releases();
+    the_nic_counts_what_it_sends_and_what_it_refuses();
     the_stack_carries_a_message_end_to_end();
     a_port_is_only_read_by_its_own_end_point();
     a_stopped_end_point_stops_being_delivered_to();

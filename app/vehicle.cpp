@@ -14,8 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
-#include <stdexcept>
 
 namespace {
 
@@ -58,6 +58,8 @@ bool booted_as_vehicle() {
 
 int Vehicle::run() {
     pid_t child[COMPONENTS];
+    unsigned int started = 0;
+    bool complete = true;
 
     for (unsigned int index = 0; index < COMPONENTS; ++index) {
         child[index] = fork();
@@ -70,12 +72,16 @@ int Vehicle::run() {
         }
         if (child[index] < 0) {
             std::fprintf(stderr, "vm%u: failed to fork component %u\n", _id, index);
-            return 1;
+            complete = false;
+            break;
         }
+        ++started;
     }
 
-    int failures = 0;
-    for (unsigned int index = 0; index < COMPONENTS; ++index) {
+    // The components already created are waited for even when the fork of a
+    // later one failed: leaving them running would outlive the vehicle.
+    int failures = complete ? 0 : 1;
+    for (unsigned int index = 0; index < started; ++index) {
         int status = 0;
         waitpid(child[index], &status, 0);
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {

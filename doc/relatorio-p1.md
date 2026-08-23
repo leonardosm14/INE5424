@@ -24,12 +24,12 @@ O que existe no repositório:
 | Pedido | Onde |
 |---|---|
 | 5 veículos, cada um uma VM QEMU | `tests/run-fleet.sh:37-48` (`SO2_VM_COUNT`, padrão 5) |
-| Veículo como macro-objeto | `class Vehicle`, `app/vehicle.h:20` |
+| Veículo como macro-objeto | `class Vehicle`, `app/vehicle.h:18` |
 | 5 componentes por veículo, cada um um processo POSIX | `app/vehicle.cpp:35-36` (tabela de montagem) e `:63` (`fork`) |
 | Rede virtual privada | barramento multicast do QEMU, `run-fleet.sh:43`, `SO2_MCAST` |
-| Raw socket Ethernet confinado na `Engine` | `lib/source/engine.cpp` — é o **único** arquivo com `AF_PACKET`, `sendto` e `recvfrom` |
+| Raw socket Ethernet confinado na `Engine` | toda chamada de `AF_PACKET`, `sendto` e `recvfrom` do projeto está em `lib/source/engine.cpp`; fora dele o nome só aparece num comentário de `engine.h` |
 | `M = {.*}` | `class Message`, `lib/include/message.h` — array opaco de bytes |
-| Destino sempre broadcast | `communicator.h:42` mira `Channel::Address::BROADCAST`; asserido em `tests/analyze-capture.cpp:286` |
+| Destino sempre broadcast | `communicator.h:42` mira `Channel::Address::BROADCAST`; asserido em `tests/analyze-capture.cpp:296` |
 | Latência automática ao fim do `make` | `Makefile:26-29` |
 
 ---
@@ -123,7 +123,7 @@ tipo completo. O que o recado de veterano pede é sobre **uso**, e o uso está c
 
 | Passo | Onde | O que acontece |
 |---|---|---|
-| 1 | `app/component.cpp:144` | o componente monta um `Payload` e chama `Endpoint::send` |
+| 1 | `app/component.cpp:164` | o componente monta um `Payload` e chama `Endpoint::send` |
 | 2 | `communicator.h:41-44` | endereça `Channel::Address::BROADCAST` — MAC de broadcast + `PORT_ANY` |
 | 3 | `protocol.h:142` | `NIC::alloc` reserva **um** buffer do pool e escreve o cabeçalho Ethernet |
 | 4 | `protocol.h:146-147` | o cabeçalho do protocolo (`from`, `to`, `size`) é escrito **sobre o payload do frame**, e os dados logo depois |
@@ -146,8 +146,8 @@ que sustenta o `Buffer *` atravessando `alloc`/`send`/`update`/`receive`/`free` 
 | 5 | `engine.cpp:125-141` | quadro do próprio MAC é descartado **aqui**, no ponto mais barato possível |
 | 6 | `nic.h:209` | `Observed::notify(ethertype, buf)` — o par **condicional**, síncrono |
 | 7 | `protocol.h:185-201` | `Protocol::update` lê a porta de destino e notifica o end-point |
-| 8 | `observer.h:157-160` | `Concurrent_Observer::update` enfileira o buffer e dá **V** no semáforo |
-| 9 | `communicator.h:56` | a thread da aplicação, bloqueada em `updated()`, acorda com o buffer na mão |
+| 8 | `observer.h:162-165` | `Concurrent_Observer::update` enfileira o buffer e dá **V** no semáforo |
+| 9 | `communicator.h:58` | a thread da aplicação, bloqueada em `updated()`, acorda com o buffer na mão |
 
 É exatamente a cadeia que a aula descreve: *"a minha aplicação observa uma thread, essa thread
 observa um semáforo. O notify chama update, o update coloca o dado numa fila, e dá V no semáforo."*
@@ -221,7 +221,9 @@ carrega `vehicle`, `origin` e `port` (`app/component.h:35-42`) —, nunca pela r
 ## 7. Posse do buffer — a premissa, escrita
 
 Regra de hoje: **quem aceita o buffer, libera**. Um buffer que ninguém aceita volta direto ao pool
-(`protocol.h:198`, que é a linha do esboço: `if(!_observed.notify(buf)) _nic->free(buf);`).
+(`protocol.h:198`). **A política é a dele, a linha não é inteira dele:** o esboço escreve
+`if(!_observed.notify(buf)) _nic->free(buf);`, e a nossa acrescenta o ramo `notify_all` para o
+broadcast lógico (§10.2). O `if` e o que ele decide continuam sendo os dele.
 
 **Isso é premissa, não garantia.** Vale porque **um componente é um processo e um processo tem um
 end-point só**. Com dois end-points no mesmo processo, o `notify` — o **do esboço dele**, que é um
@@ -251,7 +253,7 @@ Prática §8 pede:
 
 - o **sensor** de cada veículo publica uma leitura (`kind = KIND_DATA`, `seq`);
 - os **ECUs dos outros quatro veículos** respondem com `kind = KIND_REPLY` carregando o **mesmo
-  `seq`** e o veículo de origem (`app/component.cpp:149-161`);
+  `seq`** e o veículo de origem (`app/component.cpp:167-179`);
 - a análise pareia os dois e reporta a **ida-e-volta**.
 
 O rótulo está na saída do `make`, porque a §8 é explícita — *"decide and state whether the reported
@@ -363,7 +365,7 @@ vazia ou a estatística não pode ser calculada:
 | Falha injetada | Como | Resultado |
 |---|---|---|
 | teste unitário falhando | binário trocado por um que devolve 1 | `make exit=2` |
-| VM estourando o tempo | `SO2_TIMEOUT=6` | `fleet: vm4 did not power off cleanly: status 137` → `make exit=2` |
+| VM estourando o tempo | `SO2_TIMEOUT=6` | `fleet: vm4 did not power off cleanly: status 137, limit 6s` → `make exit=2` |
 | captura faltando | `rm -rf logs && make latency` | `analyze-capture: cannot open logs/vm*.pcap` → `exit=2` |
 | arquivo que não é pcap | `analyze-capture README.md` | `has an unknown capture format` → `exit=1` |
 | chamada sem argumento | `analyze-capture` | `usage:` → `exit=1` |
@@ -374,6 +376,8 @@ vazia ou a estatística não pode ser calculada:
 | componente que ouviu 19 dos 20 remotos | log adulterado | `vm3 fusor: heard 19 of the 20 remote components` → `exit=1` |
 | veículo que não reportou | log removido | `only 20 of 25 components reported` → `exit=1` |
 | componente que mal ouviu um par | log adulterado | `took only 3 readings from some component, of 20` → `exit=1` |
+| componente com leitura perdida no meio da sequência | log adulterado | `vm2 actuator: 3 readings missing between ones that did arrive` → `exit=1` |
+| veículo cujo componente terminou com erro | log adulterado | 4 de 5 veículos reportam término limpo → `exit=1` |
 | kernel que não é o 6.15.5 PREEMPT_RT | log adulterado | 4 de 5 veículos casam → `exit=1` |
 
 Nenhum "imprime aviso e segue".
@@ -381,14 +385,20 @@ Nenhum "imprime aviso e segue".
 **Dois tipos de teste, com direitos diferentes sobre a biblioteca:**
 
 - `tests/run-fleet.sh` é o **teste de aceitação**: roda a aplicação, e a aplicação só nomeia o
-  end-point. Ele assere que **cada um dos 25 componentes ouviu os 20 componentes remotos** — o que é
-  bem mais forte do que o item 12 do checklist §9 pede, e é a resposta ao aviso da §8 de que *"one
-  outgoing multicast datagram visible on the host is not proof that every guest application
-  processed it"*.
+  end-point. Ele assere quatro coisas, e a segunda e a terceira são as que importam: os cinco
+  veículos bootaram o kernel 6.15.5 PREEMPT_RT e desligaram sozinhos com **todos** os componentes
+  terminando limpos; **cada um dos 25 componentes ouviu os 20 componentes remotos**; e **nenhum
+  deles tem buraco na sequência** do que ouviu de cada par. Isso é bem mais forte do que o item 12
+  do checklist §9 pede, e é a resposta ao aviso da §8 de que *"one outgoing multicast datagram
+  visible on the host is not proof that every guest application processed it"*.
 - `tests/unit-tests.cpp` e `tests/analyze-capture.cpp` testam **a biblioteca**, e por isso **nomeiam
-  as camadas** — testar uma camada sem instanciá-la não é testá-la. O analisador lê o formato de fio
-  pelas **mesmas declarações que o escrevem** (`#include "app/component.h"`), para não existir uma
-  segunda cópia do layout que possa divergir.
+  as camadas** — testar uma camada sem instanciá-la não é testá-la. Além dos formatos de fio, do
+  endereçamento e dos dois pares Observer × Observed, o teste unitário instancia a **`NIC` real**
+  sobre um transporte inerte: é assim que `NIC::send(Address,…)` — declarado por ele e não usado
+  pelo caminho de dados — chega a ser compilado, já que membro de template que ninguém chama nunca
+  é instanciado, e é assim que os contadores de `Statistics` são conferidos. O analisador lê o
+  formato de fio pelas **mesmas declarações que o escrevem** (`#include "app/component.h"`), para
+  não existir uma segunda cópia do layout que possa divergir.
 
 ---
 
@@ -419,6 +429,9 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `Ordered_List::insert(T*, C)` recebe a condição | o `attach` dele descarta o `c` e o `notify` dele compara `obs->rank()`, que não é declarado em lugar nenhum. O `typedef Ordered_List<Concurrent_Observer<D,C>, C>` dele indica que a condição pertence à lista, que é o que fazemos |
 | `Communicator::receive` tem `return` no caminho de falha | a versão dele cai fora da função sem retornar |
 | `typename` em `NIC::Protocol_Number prot` no `update` | nome dependente exige `typename` |
+| `Address::operator bool()` compara em vez de `return (_paddr \|\| _port)` | a linha dele **não compila**: `Physical_Address` é `Ethernet::Address`, que não converte para `bool`. Medido: *"no match for 'operator\|\|' (operand types are 'const Ethernet::Address' and 'const short unsigned int')"* |
+| `NIC` declara `typedef ::Buffer<Ethernet::Frame> Buffer;` | é o `typedef typename NIC::Buffer Buffer` do `Protocol` **dele** que exige esse nome dentro da `NIC`, e o esboço da `NIC` não o declara |
+| O `update` de três argumentos do `Communicator` fica, mas é **inalcançável no desenho dele** | o `notify` do esboço chama `obs->update(c, d)`, de **dois** argumentos, e `Concurrent_Observer::update` não é virtual. O de três nunca poderia ser chamado, nem no código dele. Fica pela regra dos membros declarados, com essa nota ao lado |
 
 ### 10.2 Acréscimo — ele não declara, e nada dele foi substituído
 
@@ -434,6 +447,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `Protocol::Header` com `from`/`to`/`size` | ele só escreve `class Header;`. O tamanho é carregado porque **hardware Ethernet real** enche o quadro até 60 bytes, e o padding é indistinguível de payload (revisão de Ethernet dele, p. 42: *"Padding: minimum payload of 46 bytes"*). Neste barramento emulado não há padding, mas a biblioteca não pode depender disso |
 | `Buffer::busy()` | ele escreve `Buffer _buffer[BUFFER_SIZE]` e não diz como se aloca; guardar o estado no próprio slot evita um array paralelo |
 | `class Ethernet` inteira | ele escreve só `class Ethernet; // all necessary definitions and formats` |
+| `class Message` inteira | mesma situação: o esboço escreve só `class Message;`. Em P1 ela é `M = {.*}`, um array opaco de bytes, e a biblioteca nunca olha dentro |
 | `std::mutex` nos observados e capacidade fixa nas listas | concorrência real, e zero alocação no caminho de dados |
 | `Traits<Engine>`, `Traits<Message>` | o esboço só usa `Traits<NIC>` e `Traits<Protocol>`; interface e tamanho máximo de mensagem seguem o mesmo mecanismo dele em vez de virarem constantes soltas |
 
@@ -451,6 +465,9 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | EtherType `0x88B5` | é o *"IEEE Std 802 – Local Experimental Ethertype"* do registro IANA, que é exatamente o que um protocolo de casa deve usar. O socket é aberto **já com esse número** (`engine.cpp:33`), então o kernel descarta o resto — inclusive o IPv6 que o próprio kernel do guest gera ao subir `eth0` — antes de acordar o processo |
 | Captura por `-object filter-dump` em vez de `dumpcap` | §8.2 acima |
 | `MAX_OBSERVERS = 8` e `QUEUE_SIZE = 64` como constantes internas das classes, e não parâmetros de template | manter as **quatro declarações de template dele com dois parâmetros**, que é como ele as escreve. `so2.h:36-37` tem um `static_assert(Endpoint::QUEUE_SIZE > Network_Interface::BUFFER_SIZE)` — 64 > 32 — que é a garantia, em tempo de compilação, de que a fila de um end-point comporta o pool inteiro |
+| **`Ordered_List` não ordena**, apesar do nome | o nome é do esboço dele. `remove()` troca o elemento com o último, então a ordem de inserção não sobrevive. Não faz falta: a única consulta é por igualdade de condição (`rank() == c`), tanto no `notify` dele quanto no nosso. *Ordenada* aqui significa **indexada pela condição**, e é essa a resposta se ele perguntar |
+| O socket é aberto **já com o EtherType**, então a demultiplexação por EtherType da `NIC` só pode ver um número | é troca deliberada: o kernel descarta o resto antes de acordar o processo, que é o mais barato possível. O par `Conditionally_Data_Observed<..., Ethernet::Protocol>` que ele desenha existe para suportar **mais de um** protocolo, e essa possibilidade fica dormente na P1. Se uma etapa futura trouxer um segundo EtherType, desfaz-se abrindo o socket com `ETH_P_ALL` e filtrando na `Engine`, ou com um socket por protocolo — o resto da pilha não muda |
+| Guarda de tamanho mínimo no `Protocol::update` e `override` na assinatura | acréscimos dentro de uma função dele: um quadro curto demais para conter os dois cabeçalhos volta ao pool em vez de ser lido, e o `override` faz o compilador conferir que a assinatura ainda casa com a do observador |
 | Diagramas: um de classes e um de sequência | a proposta pede *"especificações e diagramas de projeto"* sem dizer quais. **Escolher esses dois é decisão nossa**, vinda de recomendação de veteranos |
 
 ---
@@ -467,20 +484,50 @@ Registrados porque ele pergunta, e porque esconder é pior.
    padrão já produz x86-64) e usar **esse** número, com o ambiente ao lado, no relatório e no slide.
    Se lá também passar do alvo, aí sim há o que otimizar — e só então.
 4. **Nenhuma barreira explícita de prontidão antes de o emissor transmitir.** As cinco VMs sobem
-   juntas e ninguém espera ninguém. Não há `sleep` — que é o que ele penaliza —, e a asserção real
-   do teste (*cada componente ouviu os 20 remotos*) é exata e mais forte do que um marcador de
-   prontidão: se a defasagem de boot atrapalhasse, o teste falharia. A tolerância vem dos 20
-   períodos de 1 s de sobreposição.
+   juntas e ninguém espera ninguém. Não há `sleep` — que é o que ele penaliza. A defasagem de boot
+   e a perda de quadro produzem o mesmo sintoma num total, e por isso o teste separa as duas coisas:
+   `scarcest` é o piso tolerante (a defasagem custa leituras iniciais) e **`gaps` é a metade exata**
+   — cada componente confere que, entre a primeira e a última leitura que ouviu de cada par, não
+   falta nenhuma sequência no meio. Defasagem de boot move a primeira; **ela nunca abre um buraco**.
+   O `make` falha se qualquer um dos 25 componentes reportar `gaps` diferente de zero.
 5. **O `Vehicle` não abre end-point.** Ele é o macro-objeto que possui a VM e cria os processos dos
    componentes; a comunicação da P1 acontece entre componentes. A aula autoriza isso por escrito:
-   *"devemos modelar as entidades, **mesmo que não necessariamente sejam utilizadas**"*.
-6. **Componente não recebe o irmão da mesma VM.** O descarte do próprio eco é por MAC de origem
-   (`engine.cpp:136`), e o MAC é da VM — então ele barra junto os processos irmãos. É **esperado na
-   P1**: comunicação intra-veículo é a `Engine` de memória compartilhada da P2.
+   *"devemos modelar as entidades, **mesmo que não necessariamente sejam utilizadas**"*. Dar um
+   end-point a ele seria demonstração viva do requisito de API unificada, e é a alternativa que
+   consideramos e descartamos: acrescenta um sexto agente por veículo que a etapa não pede.
+6. **Componente não recebe o irmão da mesma VM, e isso é escolha, não fatalidade.** O descarte do
+   próprio eco é por **MAC de origem** (`engine.cpp:136`), e o MAC é da VM inteira, então barra junto
+   os processos irmãos. Dava para deixar o irmão passar: o `Protocol::Header` já carrega a porta de
+   origem, e o critério viraria *{MAC meu **e** porta minha}*, decidido acima da `Engine`. Não é o
+   que fazemos, por três motivos: a proposta põe a comunicação intra-veículo na **etapa 2**, e por
+   uma `Engine` de memória compartilhada, não por este caminho; o descarte no ponto mais barato é
+   conselho explícito da turma, para não pagar latência subindo a pilha; e o custo da alternativa é
+   um buffer e uma travessia inteira da pilha por quadro que o próprio processo enviou.
 7. **Pool esgotado não é tratado além do que existe.** Se o pool acaba, o quadro **fica no socket** —
    nada é perdido — e `NIC::free` acorda a thread quando um buffer volta (`nic.h:108-122`), porque a
-   notificação é *edge-triggered*. Nas execuções feitas, `tx_errors` foi sempre 0 e esse caminho
-   nunca foi exercitado.
+   notificação é *edge-triggered*. Esse caminho não foi exercitado por nenhuma execução: com 32
+   buffers, quadros de 33 bytes e 25 remetentes a uma mensagem por segundo, não há como enchê-lo.
+8. **Corrida formal no ponteiro de vtable, sem efeito observável.** O construtor do `Protocol` chama
+   `_nic->attach(this, PROTO)`, que sobe a thread de recepção — e essa thread pode chamar
+   `Protocol::update` virtualmente **enquanto o construtor de `Channel` ainda vai escrever o
+   ponteiro de vtable**. Formalmente é corrida de dados. Na prática as duas vtables apontam para a
+   mesma função (`Channel` não sobrescreve `update`) e a escrita é de um ponteiro alinhado. Fica
+   registrado em vez de "consertado": tirar a thread do caminho do construtor reabriria a janela
+   que o item 4 fecha, e acrescentaria à API dele um método que ela não tem.
+9. **`Engine::receive` devolve `-1` para socket vazio e para erro real do socket.** Com um erro
+   real, a thread pararia de drenar e voltaria a esperar um sinal. `EINTR` não é alcançável — a
+   leitura é `MSG_DONTWAIT`, e sem bloqueio o kernel devolve `EAGAIN`, não `EINTR` —, e um erro
+   fatal de `AF_PACKET` num barramento emulado não tem como acontecer. Distinguir os dois exigiria
+   um caminho de erro que a API dele não tem, então fica escrito em vez de inventado.
+10. **O `Test_NIC` do teste unitário repete a lógica de `unmarshal` da `NIC` real.** Se uma mudar, a
+    outra continua passando contra a semântica antiga. O desenho dele não oferece costura para
+    evitar isso, e inventar uma seria a camada especulativa que ele penaliza. A `NIC` real é
+    exercitada em separado, com um transporte inerte, no mesmo arquivo de testes.
+11. **O p95 é por índice, não interpolado** (`analyze-capture.cpp`). Com 360 amostras a diferença é
+    irrelevante; com poucas amostras ele coincidiria com o máximo.
+12. **O número de componentes aparece em dois lugares:** a tabela de montagem em `app/vehicle.cpp` e
+    a constante do `tests/run-fleet.sh`. Um sexto papel não passa despercebido — a contagem de
+    `READY` deixa de bater e o `make` falha —, mas a mensagem só faz sentido lendo os dois.
 
 ---
 

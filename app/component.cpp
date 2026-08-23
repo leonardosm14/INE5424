@@ -39,7 +39,7 @@ Component::Component(const char *role, Role port, unsigned int vehicle)
           _sent(0),
           _received(0),
           _peers(0),
-          _readings{} {
+          _heard{} {
 }
 
 void Component::run(unsigned int messages) {
@@ -75,20 +75,30 @@ void Component::report() const {
 
     unsigned int sources = 0;
     unsigned int scarcest = 0;
+    unsigned int gaps = 0;
     for (unsigned int vehicle = 0; vehicle < MAX_VEHICLES; ++vehicle) {
         for (unsigned int role = 0; role < MAX_ROLES; ++role) {
-            unsigned int readings = _readings[vehicle][role];
-            if (readings != 0) {
-                ++sources;
-                if (scarcest == 0 || readings < scarcest) {
-                    scarcest = readings;
-                }
+            const Source &source = _heard[vehicle][role];
+            if (source.count == 0) {
+                continue;
+            }
+            ++sources;
+            if (scarcest == 0 || source.count < scarcest) {
+                scarcest = source.count;
+            }
+            // Every sequence number between the first and the last one heard
+            // should have arrived. Whatever is missing was lost, and boot skew
+            // cannot explain it: it only ever moves the first one.
+            unsigned int span = source.last - source.first + 1;
+            if (span > source.count) {
+                gaps += span - source.count;
             }
         }
     }
 
-    std::printf("RESULT vm=%u port=%u role=%s sent=%u received=%u sources=%u scarcest=%u peers=%s\n",
-                _vehicle, _port, _role, _sent, _received, sources, scarcest, peers);
+    std::printf("RESULT vm=%u port=%u role=%s sent=%u received=%u sources=%u scarcest=%u gaps=%u "
+                "peers=%s\n",
+                _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, peers);
 }
 
 // An absolute deadline is immune to being interrupted by a signal - and SIGIO
@@ -135,7 +145,15 @@ void Component::serve() {
             _peers |= 1u << data.vehicle;
         }
         if (data.kind == KIND_DATA && data.vehicle < MAX_VEHICLES && ntohs(data.port) < MAX_ROLES) {
-            ++_readings[data.vehicle][ntohs(data.port)];
+            Source &source = _heard[data.vehicle][ntohs(data.port)];
+            std::uint32_t seq = ntohl(data.seq);
+            if (source.count == 0 || seq < source.first) {
+                source.first = seq;
+            }
+            if (source.count == 0 || seq > source.last) {
+                source.last = seq;
+            }
+            ++source.count;
         }
         react(data);
     }

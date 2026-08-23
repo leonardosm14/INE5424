@@ -87,15 +87,20 @@ class Concurrent_Observer;
 
 template <typename D, typename C = void>
 class Concurrent_Observed {
-    static const unsigned int MAX_OBSERVERS = 8;
-
     friend class Concurrent_Observer<D, C>;
 
  public:
+    static const unsigned int MAX_OBSERVERS = 8;
+
     typedef D Observed_Data;
     typedef C Observing_Condition;
     typedef Concurrent_Observer<D, C> Observer;
     typedef Ordered_List<Observer, C, MAX_OBSERVERS> Observers;
+
+    Concurrent_Observed() {
+    }
+    ~Concurrent_Observed() {
+    }
 
     void attach(Observer *o, C c) {
         std::lock_guard<std::mutex> lock(_mutex);

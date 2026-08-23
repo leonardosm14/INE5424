@@ -43,6 +43,10 @@ const std::uint32_t WARMUP_MESSAGES = 2;
 const unsigned int MESSAGE_SIZE =
         sizeof(Ethernet::Header) + sizeof(Channel::Header) + sizeof(Payload);
 
+// Nothing this fleet puts on the bus is larger, so a record claiming more is a
+// damaged file and not a frame.
+const std::uint32_t MAX_FRAME = sizeof(Ethernet::Frame);
+
 // What every capture, taken together, has to prove about the frames on the bus.
 struct Layout {
     unsigned int frames = 0;
@@ -195,8 +199,14 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
         std::int64_t at = static_cast<std::int64_t>(field[0]) * 1000000 +
                           (nanoseconds ? field[1] / 1000 : field[1]);
 
+        // incl_len comes from the file, so it is bounded here rather than
+        // handed to resize(): a corrupt capture must fail the build with a
+        // message, not with a bad_alloc nobody can read.
+        if (field[2] == 0 || field[2] > MAX_FRAME) {
+            break;
+        }
         frame.resize(field[2]);
-        if (field[2] == 0 || std::fread(frame.data(), 1, field[2], file) != field[2]) {
+        if (std::fread(frame.data(), 1, field[2], file) != field[2]) {
             break;
         }
         collect(layout, capture, frame.data(), field[2], at);

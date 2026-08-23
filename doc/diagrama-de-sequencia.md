@@ -15,7 +15,7 @@ sequenceDiagram
     participant Eng as Engine<br/>(engine.cpp)
     participant Ker as kernel do guest
 
-    App->>Com: send(Message*)  :144
+    App->>Com: send(Message*)  :164
     Note over Com: destino = {ff:ff:ff:ff:ff:ff, PORT_ANY}<br/>quem age e decidido em cima, nunca pela rede
     Com->>Pro: send(from, BROADCAST, data, size)  :42
     Pro->>Nic: alloc(paddr, PROTO, sizeof(Header)+size)  :142
@@ -46,7 +46,7 @@ sequenceDiagram
     participant Rx as thread da NIC<br/>(nic.h:179)
     participant Pro as Protocol<br/>(protocol.h)
     participant Obs as Concurrent_Observer<br/>(observer.h)
-    participant App as thread da aplicacao<br/>(component.cpp:124)
+    participant App as thread da aplicacao<br/>(component.cpp:134)
 
     Note over App: bloqueada em receive() desde antes de o quadro chegar
     Ker->>Ker: quadro chega. o ethertype 0x88B5 e o nosso,<br/>entao vai para o nosso socket e nao para a pilha IP
@@ -61,11 +61,11 @@ sequenceDiagram
     Pro->>Obs: notify_all(PORT_ANY, Buffer*)  :198
     Note over Obs: par CONCORRENTE: enfileira e da V.<br/>e aqui que a pilha vira assincrona
     Obs->>App: V no semaforo  :159
-    App->>App: updated() devolve o Buffer*  :communicator.h:56
+    App->>App: updated() devolve o Buffer*  :communicator.h:58
     App->>Pro: receive(buf, &from, data, MAX_SIZE)  :64
     Pro->>Pro: unmarshal para uma copia local e free(buf)  :158-159
     Pro-->>App: bytes de payload
-    App-->>App: Message pronta, serve() reage  :component.cpp:124
+    App-->>App: Message pronta, serve() reage  :component.cpp:136
 ```
 
 **Nenhum rendez-vous:** ninguém avisa ninguém de que vai enviar. Quem envia envia; quem recebe está

@@ -5,8 +5,9 @@
  * Transport for the NIC: an AF_PACKET raw socket carrying complete Ethernet
  * frames, plus the asynchronous arrival notification. The kernel raises SIGIO
  * when a frame of our ethertype arrives; the handler only posts a semaphore,
- * which is the single signalling primitive signal-safety(7) allows, and the
- * NIC's receive thread does the work.
+ * which is the one thread-synchronisation primitive signal-safety(7) lists, and
+ * the NIC's receive thread does the work - notifying takes a mutex, and
+ * pthread_mutex_lock is not on that list.
  *
  * Copyright (c) 2026. All rights reserved.
  */

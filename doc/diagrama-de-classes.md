@@ -140,6 +140,10 @@ classDiagram
     note for Protocol "observado por PORTA<br/>par CONCORRENTE: update enfileira<br/>e da V no semaforo"
 ```
 
+**Dois membros da `NIC` aparecem no diagrama e não têm corpo:** `receive(src, prot, data, size)` e
+`address(Address)` são **declarados sem definição**, porque é isso que o esboço traz e escrever
+corpo seria ir além dele. O motivo de cada um está em `doc/relatorio-p1.md` §10.3.
+
 **A leitura em uma frase:** `NIC` é observada pelo **ethertype** e usa o par **condicional**, que
 notifica de forma síncrona; `Protocol` é observado pela **porta** e usa o par **concorrente**, que
 enfileira o dado e libera a thread da aplicação com um V no semáforo. É aí que a pilha vira
@@ -224,4 +228,5 @@ classDiagram
 ```
 
 Todos os campos multibyte vão em **ordem de rede**: o ethertype (`nic.h:92`), os três campos do
-`Protocol::Header` (`protocol.h:82`) e os do `Payload` (`component.cpp:102-104`).
+`Protocol::Header` (`protocol.h:82`) e os do `Payload` (`component.cpp:114-116`; `kind`, `vehicle` e
+`origin` têm um byte e não convertem).

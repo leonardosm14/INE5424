@@ -45,7 +45,9 @@ class Communicator
 
     // Leaves the protocol first, so nothing else is delivered here, and only
     // then releases the reader: what is already queued is still drained by it,
-    // and no buffer is left held by an end-point that stopped reading.
+    // and no buffer is left held by an end-point that stopped reading. It is a
+    // one-way door: a receive() after it would wait for a release that is not
+    // coming again.
     void stop() {
         _channel->detach(this, _address);
         Observer::stop();

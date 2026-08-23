@@ -75,7 +75,15 @@ fi
 
 ready=$(grep -ho 'READY vm=' "$LOGS"/vm*.log | wc -l)
 if [ "$ready" -ne "$EXPECTED" ]; then
-    echo "fleet: only $ready of $EXPECTED components came up" >&2
+    echo "fleet: $ready components came up, and $VM_COUNT vehicles of $COMPONENTS were expected" >&2
+    exit 1
+fi
+
+# A vehicle powers its machine off whichever way its components ended, so QEMU
+# exits 0 either way. This is where the application's own status is read.
+succeeded=$(grep -hoc 'finished with status 0' "$LOGS"/vm*.log | grep -c '^[1-9]' || true)
+if [ "$succeeded" -ne "$VM_COUNT" ]; then
+    echo "fleet: only $succeeded of $VM_COUNT vehicles reported every component finishing cleanly" >&2
     exit 1
 fi
 
@@ -112,6 +120,14 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
                     value["sent"] > "/dev/stderr"
                 failures++
             }
+            # And nothing lost in the middle. This is the exact half of the
+            # check: a vehicle that booted late shifts the first sequence number
+            # it hears, but it never leaves a hole between two it did hear.
+            if (value["gaps"] != 0) {
+                printf "vm%s %s: %s readings missing between ones that did arrive\n",
+                    value["vm"], value["role"], value["gaps"] > "/dev/stderr"
+                failures++
+            }
             reported++
         }
         END {
@@ -126,4 +142,4 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
     exit 1
 fi
 
-echo "fleet: $EXPECTED components each took the readings of all $(((VM_COUNT - 1) * COMPONENTS)) remote components"
+echo "fleet: $EXPECTED components each took the readings of all $(((VM_COUNT - 1) * COMPONENTS)) remote components, with no sequence gaps"
