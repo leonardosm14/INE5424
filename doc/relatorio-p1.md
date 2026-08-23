@@ -495,6 +495,9 @@ Registrados porque ele pergunta, e porque esconder é pior.
    juntas e ninguém espera ninguém. Não há `sleep` — que é o que ele penaliza. A defasagem de boot
    e a perda de quadro produzem o mesmo sintoma num total, e por isso o teste separa as duas coisas:
    `scarcest` é o piso tolerante (a defasagem custa leituras iniciais) e **`gaps` é a metade exata**
+   — e a mesma leitura vale para o intervalo entre a pilha existir e a aplicação abrir o seu
+   end-point, em que um quadro para uma porta ainda não registrada volta ao pool: isso também só
+   move a primeira sequência ouvida, nunca abre buraco
    — cada componente confere que, entre a primeira e a última leitura que ouviu de cada par, não
    falta nenhuma sequência no meio. Defasagem de boot move a primeira; **ela nunca abre um buraco**.
    O `make` falha se qualquer um dos 25 componentes reportar `gaps` diferente de zero.
