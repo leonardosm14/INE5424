@@ -324,7 +324,13 @@ antes de o veículo desligar —, daí 357 em vez de 360.
 
 **A conclusão honesta, e ela é curta: este número não se transfere.** A dispersão vem do ambiente,
 não da biblioteca — as sete execuções acima vão de **6,8 a 13,4 ms**, e as duas piores são
-exatamente as que rodaram com a máquina ocupada. Uma campanha anterior nesta mesma máquina, com o
+exatamente as que rodaram com a máquina ocupada.
+
+**A demonstração mais direta disso:** uma execução do **mesmo commit**, num clone limpo, com a
+máquina sob carga pesada, mediu **média de 72,435 ms, p95 de 300,256 ms e máximo de 2098,483 ms** —
+dez vezes a média das outras sete, com o mesmo código e o mesmo comando. O `make` passou igual, com
+`gaps=0` nos 25 componentes: **a corretude não depende da carga, o número depende inteiramente
+dela**. Uma campanha anterior nesta mesma máquina, com o
 mesmo código, mediu **catorze** execuções com médias de **4,9 a 16,5 ms**. Sob emulação TCG a carga
 da máquina domina o resultado, e **nenhuma afirmação sobre o alvo pode ser derivada daqui**. O número que vale para a avaliação é o de
 uma execução em **Linux x86_64 nativo**, com o ambiente anotado ao lado — é o que falta fazer antes
