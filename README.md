@@ -12,8 +12,9 @@ make
 ```
 
 That compiles the library, runs the checks that need no network, boots the fleet,
-asserts that every component heard every other vehicle, and prints the latency
-measured from the captures the run produced. It fails if anything fails.
+asserts that every component heard every remote component with no gap in the
+sequence it heard from each of them, and prints the latency measured from the
+captures the run produced. It fails if anything fails.
 
 Requirements on the evaluating machine: `g++`, `make`, `qemu-system-x86`, `cpio`,
 `file`. Nothing else — no network access, no root, no capture permissions.
