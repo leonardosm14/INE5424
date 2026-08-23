@@ -20,8 +20,13 @@
 #include "lib/include/protocol.h"
 
 // NIC and Protocol have protected constructors: specialising them is how the
-// library instantiates its own stack without letting anyone else do it.
-class Network_Interface : public NIC<Engine> {};
+// library instantiates its own stack without letting anyone else do it. This
+// class is ours, so exposing the NIC's own start() here costs the specification
+// nothing.
+class Network_Interface : public NIC<Engine> {
+ public:
+    using NIC::start;  // Engine is a private base of NIC, so name it by the class
+};
 
 class Channel : public Protocol<Network_Interface> {
  public:

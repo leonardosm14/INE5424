@@ -43,7 +43,7 @@ sequenceDiagram
     autonumber
     participant Ker as kernel do guest
     participant Sig as handler SIGIO<br/>(engine.cpp:151)
-    participant Rx as thread da NIC<br/>(nic.h:179)
+    participant Rx as thread da NIC<br/>(nic.h:183)
     participant Pro as Protocol<br/>(protocol.h)
     participant Obs as Concurrent_Observer<br/>(observer.h)
     participant App as thread da aplicacao<br/>(component.cpp:134)
@@ -53,9 +53,9 @@ sequenceDiagram
     Ker->>Sig: SIGIO (socket em O_ASYNC, dono definido)  :79-80
     Note over Sig: faz UMA coisa: sem_post.<br/>salva/restaura errno, le um atomic~Engine*~.<br/>pthread_mutex_lock NAO e async-signal-safe,<br/>por isso a notificacao nao pode rodar aqui
     Sig->>Rx: V no semaforo (signal_event)  :157
-    Rx->>Rx: acorda de wait_event() e drena tudo o que estiver pendente  :189
+    Rx->>Rx: acorda de wait_event() e drena tudo o que estiver pendente  :193
     Rx->>Rx: alloc do pool, recvfrom. o quadro do proprio MAC e<br/>descartado no ponto mais barato  :engine.cpp:136
-    Rx->>Pro: notify(ethertype, Buffer*)  :209
+    Rx->>Pro: notify(ethertype, Buffer*)  :213
     Note over Pro: par CONDICIONAL, sincrono:<br/>quem observa nao guarda o buffer
     Pro->>Pro: le a porta de destino do Protocol::Header  :191
     Pro->>Obs: notify_all(PORT_ANY, Buffer*)  :198
@@ -120,8 +120,8 @@ sequenceDiagram
     Eng->>Eng: instala o handler ANTES de ligar O_ASYNC<br/>(a acao default de SIGIO e terminar o processo)
     So2->>Pro: constroi Channel(&nic)
     Pro->>Nic: attach(this, PROTO)
-    Nic->>Nic: SO AGORA sobe a thread de recepcao  :155-160
-    Note over Nic: se a thread subisse no construtor, drenaria<br/>com a lista de observadores vazia e jogaria fora<br/>quadros que o kernel ja tinha enfileirado
+    So2->>Nic: SO AGORA start(), com a pilha inteira montada  :so2.cpp:22
+    Note over Nic: no construtor a thread drenaria com a lista de<br/>observadores vazia. dentro do attach ela estaria<br/>rodando com o construtor de Channel inacabado
     Com->>Pro: attach(this, porta do papel)
     end
 

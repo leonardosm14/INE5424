@@ -48,6 +48,7 @@ classDiagram
         +statistics() Statistics
         +attach(obs, prot)
         +detach(obs, prot)
+        #start()
         -receive_loop()
         -drain()
         -_statistics : Statistics

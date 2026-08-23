@@ -147,19 +147,23 @@ class NIC : public Ethernet,
         return _statistics;
     }
 
-    // The specification declares this member as "possibly inherited"; here it
-    // has work of its own. The thread starts after the first observer is
-    // registered, never in the constructor: the socket is bound before the
-    // constructor returns, so a thread draining earlier would find an empty
-    // observer list and throw away frames the kernel had already queued.
-    void attach(Observer *obs, Protocol_Number prot) {
-        Observed::attach(obs, prot);
+    using Observed::attach;
+    using Observed::detach;
+
+ protected:
+    // Starting the receive thread is a step of its own, and the caller is the
+    // facade, once the whole stack is built. Neither end of that is arbitrary:
+    // the socket is bound before this constructor returns, so a thread that ran
+    // earlier would drain with an empty observer list and throw away frames the
+    // kernel had already queued; and a thread started from inside attach() would
+    // be running while the constructor that called it - Protocol's, which the
+    // specification writes that way - had not finished, and could dispatch on a
+    // half-built object. Idempotent, so the facade can call it on every entry.
+    void start() {
         std::call_once(_started, [this] {
             _receive_thread = std::thread(&NIC::receive_loop, this);
         });
     }
-
-    using Observed::detach;
 
  private:
     Buffer *allocate_buffer() {
