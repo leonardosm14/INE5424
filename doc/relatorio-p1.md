@@ -296,19 +296,21 @@ desenvolvimento produziu, e ele existe para dar a **dispersão**, não um valor 
 
 **Sete execuções do `make` completo, com o código exatamente como está entregue:**
 
-| Execução | amostras | mín | **média** | p95 | máx | desvio |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 360 | 1,144 | 6,287 | 13,701 | 22,211 | 3,728 |
-| 2 | 360 | 1,591 | 6,072 | 11,761 | 26,333 | 3,184 |
-| 3 | 360 | 1,646 | 6,591 | 14,394 | 29,330 | 3,751 |
-| 4 | 360 | 1,401 | 6,382 | 13,156 | 37,570 | 4,174 |
-| 5 | 360 | 1,398 | 5,675 | 11,596 | 16,654 | 2,911 |
-| 6 | 360 | 1,542 | 7,124 | 14,431 | 21,340 | 3,859 |
-| 7 | 359 | 1,607 | 5,693 | 11,662 | 15,988 | 2,953 |
+| Execução | amostras | mín | **média** | p95 | máx | desvio | `gaps` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 360 | 1,504 | 7,981 | 17,604 | 31,192 | 4,637 | 0 |
+| 2 | 360 | 2,008 | 6,843 | 14,236 | 19,820 | 3,612 | 0 |
+| 3 | 360 | 1,608 | 8,641 | 19,237 | 144,008 | 8,926 | 0 |
+| 4 | 360 | 1,672 | 6,795 | 14,007 | 24,490 | 3,637 | 0 |
+| 5 | 360 | 2,019 | 7,889 | 15,263 | 22,388 | 3,948 | 0 |
+| 6 | 360 | 1,781 | 13,448 | 37,926 | 88,453 | 12,724 | 0 |
+| 7 | 357 | 2,777 | 10,932 | 23,092 | 33,796 | 6,210 | 0 |
 
-Valores em milissegundos, ida-e-volta, aquecimento descartado. A execução 7 perdeu **um** par na
-cauda — o último `KIND_REPLY` de um sensor não chegou antes de o veículo desligar —, daí 359 em vez
-de 360; a asserção da frota passou nas sete.
+Valores em milissegundos, ida-e-volta, aquecimento descartado. A coluna `gaps` é a asserção de
+recepção completa: **zero nos 25 componentes, nas sete execuções**. As execuções 6 e 7 rodaram com a
+máquina ocupada por outro trabalho pesado, e é por isso que estão ali: mesmo código, mesmo comando,
+o dobro da média. A execução 7 perdeu três pares na cauda — os últimos `KIND_REPLY` não chegaram
+antes de o veículo desligar —, daí 357 em vez de 360.
 
 **Ambiente — obrigatório ao lado do número:**
 
@@ -321,10 +323,10 @@ de 360; a asserção da frota passou nas sete.
 | Compilação do guest | `x86_64-linux-gnu-g++ 11.4` (cross), `-O2 -static` |
 
 **A conclusão honesta, e ela é curta: este número não se transfere.** A dispersão vem do ambiente,
-não da biblioteca. Uma campanha anterior nesta mesma máquina, com o mesmo código, mediu **catorze**
-execuções com médias de **4,9 a 16,5 ms** — a mesma biblioteca, o mesmo comando, três vezes de
-diferença entre a melhor e a pior. Sob emulação TCG a carga da máquina domina o resultado, e
-**nenhuma afirmação sobre o alvo pode ser derivada daqui**. O número que vale para a avaliação é o de
+não da biblioteca — as sete execuções acima vão de **6,8 a 13,4 ms**, e as duas piores são
+exatamente as que rodaram com a máquina ocupada. Uma campanha anterior nesta mesma máquina, com o
+mesmo código, mediu **catorze** execuções com médias de **4,9 a 16,5 ms**. Sob emulação TCG a carga
+da máquina domina o resultado, e **nenhuma afirmação sobre o alvo pode ser derivada daqui**. O número que vale para a avaliação é o de
 uma execução em **Linux x86_64 nativo**, com o ambiente anotado ao lado — é o que falta fazer antes
 de submeter, e está registrado como pendência em §11.3.
 
