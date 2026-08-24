@@ -50,12 +50,22 @@ fi
 # the host has no such thing to hand over and every VM says so on stderr. The
 # guest runs no virtual machine of its own, so with KVM the honest model is the
 # processor actually underneath.
-ACCEL=tcg
-CPU=qemu64
-if [ -r /dev/kvm ] && [ -w /dev/kvm ] &&
-    qemu-system-x86_64 -accel help 2>/dev/null | grep -qx kvm; then
-    ACCEL=kvm
-    CPU=host
+# Both are overridable, because when a machine misbehaves the first thing worth
+# knowing is whether it still misbehaves under plain emulation.
+ACCEL="${SO2_ACCEL:-}"
+CPU="${SO2_CPU:-}"
+if [ -z "$ACCEL" ]; then
+    ACCEL=tcg
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ] &&
+        qemu-system-x86_64 -accel help 2>/dev/null | grep -qx kvm; then
+        ACCEL=kvm
+    fi
+fi
+if [ -z "$CPU" ]; then
+    CPU=qemu64
+    if [ "$ACCEL" = kvm ]; then
+        CPU=host
+    fi
 fi
 
 stop_fleet() {
