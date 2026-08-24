@@ -15,7 +15,7 @@ sequenceDiagram
     participant Eng as Engine<br/>(engine.cpp)
     participant Ker as kernel do guest
 
-    App->>Com: send(Message*)  :164
+    App->>Com: send(Message*)  :166
     Note over Com: destino = {ff:ff:ff:ff:ff:ff, PORT_ANY}<br/>quem age e decidido em cima, nunca pela rede
     Com->>Pro: send(from, BROADCAST, data, size)  :42
     Pro->>Nic: alloc(paddr, PROTO, sizeof(Header)+size)  :142
@@ -42,30 +42,30 @@ buffer só**, do pool da NIC, sem cópia de payload por camada.
 sequenceDiagram
     autonumber
     participant Ker as kernel do guest
-    participant Sig as handler SIGIO<br/>(engine.cpp:151)
-    participant Rx as thread da NIC<br/>(nic.h:183)
+    participant Sig as handler SIGIO<br/>(engine.cpp:155)
+    participant Rx as thread da NIC<br/>(nic.h:182)
     participant Pro as Protocol<br/>(protocol.h)
     participant Obs as Concurrent_Observer<br/>(observer.h)
-    participant App as thread da aplicacao<br/>(component.cpp:134)
+    participant App as thread da aplicacao<br/>(component.cpp:138)
 
     Note over App: bloqueada em receive() desde antes de o quadro chegar
     Ker->>Ker: quadro chega. o ethertype 0x88B5 e o nosso,<br/>entao vai para o nosso socket e nao para a pilha IP
     Ker->>Sig: SIGIO (socket em O_ASYNC, dono definido)  :79-80
     Note over Sig: faz UMA coisa: sem_post.<br/>salva/restaura errno, le um atomic~Engine*~.<br/>pthread_mutex_lock NAO e async-signal-safe,<br/>por isso a notificacao nao pode rodar aqui
-    Sig->>Rx: V no semaforo (signal_event)  :157
-    Rx->>Rx: acorda de wait_event() e drena tudo o que estiver pendente  :193
-    Rx->>Rx: alloc do pool, recvfrom. o quadro do proprio MAC e<br/>descartado no ponto mais barato  :engine.cpp:136
-    Rx->>Pro: notify(ethertype, Buffer*)  :213
+    Sig->>Rx: V no semaforo (signal_event)  :161
+    Rx->>Rx: acorda de wait_event() e drena tudo o que estiver pendente  :192
+    Rx->>Rx: alloc do pool, recvfrom. o quadro do proprio MAC e<br/>descartado no ponto mais barato  :engine.cpp:140
+    Rx->>Pro: notify(ethertype, Buffer*)  :215
     Note over Pro: par CONDICIONAL, sincrono:<br/>quem observa nao guarda o buffer
     Pro->>Pro: le a porta de destino do Protocol::Header  :191
     Pro->>Obs: notify_all(PORT_ANY, Buffer*)  :198
     Note over Obs: par CONCORRENTE: enfileira e da V.<br/>e aqui que a pilha vira assincrona
-    Obs->>App: V no semaforo  :164
+    Obs->>App: V no semaforo  :187
     App->>App: updated() devolve o Buffer*  :communicator.h:58
     App->>Pro: receive(buf, &from, data, MAX_SIZE)  :66
     Pro->>Pro: unmarshal para uma copia local e free(buf)  :158-159
     Pro-->>App: bytes de payload
-    App-->>App: Message pronta, serve() reage  :component.cpp:136
+    App-->>App: Message pronta, serve() reage  :component.cpp:138
 ```
 
 **Nenhum rendez-vous:** ninguém avisa ninguém de que vai enviar. Quem envia envia; quem recebe está

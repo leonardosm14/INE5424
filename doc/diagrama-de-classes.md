@@ -110,6 +110,9 @@ classDiagram
         +frame() T*
         +size() uint
         +busy() bool
+        +take()
+        +hold(extra)
+        +release() uint
     }
     class Message {
         +MAX_SIZE = Traits::MAX_SIZE
@@ -178,6 +181,7 @@ classDiagram
         +Vehicle(id, messages)
         +run() int
         -run_component(index) int
+        -announce() uint
     }
     class Component {
         +Component(role, port, vehicle)
@@ -204,6 +208,7 @@ classDiagram
     so2 ..> Channel : monta a pilha, uma por processo
 
     Vehicle ..> Component : fork, 1 processo por componente
+    Vehicle *-- Endpoint : o veiculo tambem e um agente
     Sensor --|> Component
     Powertrain --|> Component
     ECU --|> Component
@@ -211,7 +216,8 @@ classDiagram
     Fusor --|> Component
     Component *-- Endpoint
 
-    note for so2 "a aplicacao inclui SO este header.<br/>nao nomeia NIC, Protocol nem Engine"
+    note for so2 "a aplicacao inclui SO este header.<br/>nao nomeia camada nenhuma abaixo do end-point"
+    note for Vehicle "abre o end-point SO depois do fork:<br/>antes dele os filhos herdariam o socket,<br/>o dono do SIGIO e o once_flag do pai"
     note for Network_Interface "NIC e Protocol tem construtor PROTEGIDO:<br/>especializar e a unica forma de instanciar,<br/>e e por isso que a fachada existe"
 ```
 
@@ -229,5 +235,5 @@ classDiagram
 ```
 
 Todos os campos multibyte vão em **ordem de rede**: o ethertype (`nic.h:92`), os três campos do
-`Protocol::Header` (`protocol.h:82`) e os do `Payload` (`component.cpp:114-116`; `kind`, `vehicle` e
+`Protocol::Header` (`protocol.h:82`) e os do `Payload` (`component.cpp:120-122`; `kind`, `vehicle` e
 `origin` têm um byte e não convertem).

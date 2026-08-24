@@ -13,7 +13,8 @@ make
 
 That compiles the library, runs the checks that need no network, boots the fleet,
 asserts that every component heard every remote component with no gap in the
-sequence it heard from each of them, and prints the latency measured from the
+sequence it heard from each of them and that every vehicle reached the other
+four through its own end-point, and prints the latency measured from the
 captures the run produced. It fails if anything fails.
 
 Requirements on the evaluating machine: `g++`, `make`, `qemu-system-x86`, `cpio`,
@@ -34,10 +35,12 @@ vm/      the starter archive supplied by the course, unmodified
 
 There are two kinds of test, and they have different rights over the library.
 `tests/run-fleet.sh` is the acceptance test: it runs the application, and the
-application only ever names its end-point. `tests/unit-tests.cpp` and
-`tests/analyze-capture.cpp` are tests of the library itself, so they do name the
-layers below - one to exercise them without a network, the other to read the wire
-format from the same declarations that write it, instead of a second copy of it.
+application - the vehicle included, since it is an agent of its own - only ever
+names its end-point. `tests/unit-tests.cpp` and `tests/analyze-capture.cpp` are
+tests of the library itself, so they do name the layers below. The unit tests
+build the real stack and replace only the wire, so no layer of the library has a
+stand-in; the analyser reads the wire format from the same declarations that
+write it, instead of a second copy of it.
 
 ## The supplied virtual machine
 
