@@ -280,7 +280,10 @@ Summary summarise(std::vector<double> *samples) {
         squares += (sample - summary.mean) * (sample - summary.mean);
     }
     summary.deviation = summary.count > 1 ? std::sqrt(squares / (summary.count - 1)) : 0;
-    summary.percentile = (*samples)[(summary.count * 95) / 100];
+    // Nearest rank: the smallest sample at or above 95% of them, which is
+    // ceil(0.95n) counting from one. Taking floor(0.95n) as a zero-based index
+    // lands one place higher, and on a small sample that is simply the maximum.
+    summary.percentile = (*samples)[(summary.count * 95 + 99) / 100 - 1];
     return summary;
 }
 

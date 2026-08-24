@@ -18,7 +18,11 @@ four through its own end-point, and prints the latency measured from the
 captures the run produced. It fails if anything fails.
 
 Requirements on the evaluating machine: `g++`, `make`, `qemu-system-x86`, `cpio`,
-`file`. Nothing else — no network access, no root, no capture permissions.
+`file`, and the **static** libc and libstdc++ — the guest has no dynamic loader,
+so the application is linked with `-static`. Debian and Ubuntu ship those inside
+`libstdc++-*-dev`, which comes with `g++`; Fedora and RHEL package them apart, as
+`glibc-static` and `libstdc++-static`. The build checks for them before compiling
+and says so. Nothing else — no network access, no root, no capture permissions.
 
 Other targets: `make app`, `make image`, `make fleet`, `make latency`, `make clean`.
 

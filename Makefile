@@ -52,6 +52,13 @@ latency: $(ANALYZER)
 # measured here, with and without it the binary is byte for byte the same.
 $(APP): $(SOURCES) $(HEADERS)
 	mkdir -p $(BUILD)
+	@echo 'int main(){}' | $(CXX) -static -x c++ - -o /dev/null 2>/dev/null || { \
+	    echo "This application is linked statically, and this compiler cannot:"; \
+	    echo "the static libc and libstdc++ are packaged apart from g++ on some"; \
+	    echo "distributions."; \
+	    echo "  Debian/Ubuntu: apt-get install libstdc++-*-dev, which normally comes with g++"; \
+	    echo "  Fedora/RHEL:   dnf install glibc-static libstdc++-static"; \
+	    exit 1; }
 	$(CXX) $(CXXFLAGS) -static $(SOURCES) -Wl,-u,pthread_join -o $@
 
 $(IMAGE): $(APP) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh

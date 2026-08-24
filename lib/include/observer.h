@@ -61,16 +61,21 @@ class Conditionally_Data_Observed {
     // Holding it is safe because the locks on this path are only ever taken
     // outwards-in - this one, then the one of the layer above, then the buffer
     // pool - and nothing on it waits for another thread.
+    // One observer per condition, and the loop stops at it. Demultiplexing by
+    // ethertype is 1:1 by design - a protocol owns its number - and this pair
+    // has no holder count to lend a buffer to a second reader the way the
+    // concurrent one does: two of them on the same condition would each release
+    // the same slot. Stopping makes that a stated policy instead of a silent
+    // double release.
     bool notify(Condition c, T *d) {
         std::lock_guard<std::mutex> lock(_mutex);
-        bool notified = false;
         for (auto o = _observers.begin(); o != _observers.end(); ++o) {
             if (o->rank() == c) {
                 o->object()->update(this, c, d);
-                notified = true;
+                return true;
             }
         }
-        return notified;
+        return false;
     }
 
  protected:

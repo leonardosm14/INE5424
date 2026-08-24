@@ -86,7 +86,20 @@ int Vehicle::run() {
     // kernel records for its SIGIO and the flag saying its receive thread is up
     // would all be inherited by every child, and no child would start a receive
     // thread of its own.
-    unsigned int peers = complete ? announce() : 0;
+    unsigned int peers = 0;
+    if (complete) {
+        try {
+            peers = announce();
+        } catch (const std::exception &error) {
+            // The same treatment the children get. Without it a socket that
+            // cannot be opened aborts this process, the children already forked
+            // are never waited for, and the machine never powers itself off:
+            // the fleet would sit there until the timeout kills it, blaming the
+            // wrong thing.
+            std::fprintf(stderr, "vm%u: %s\n", _id, error.what());
+            complete = false;
+        }
+    }
 
     // The components already created are waited for even when the fork of a
     // later one failed: leaving them running would outlive the vehicle.

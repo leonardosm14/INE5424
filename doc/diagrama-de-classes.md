@@ -235,5 +235,5 @@ classDiagram
 ```
 
 Todos os campos multibyte vão em **ordem de rede**: o ethertype (`nic.h:92`), os três campos do
-`Protocol::Header` (`protocol.h:82`) e os do `Payload` (`component.cpp:120-122`; `kind`, `vehicle` e
+`Protocol::Header` (`protocol.h:87`) e os do `Payload` (`component.cpp:120-122`; `kind`, `vehicle` e
 `origin` têm um byte e não convertem).

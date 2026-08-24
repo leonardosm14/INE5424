@@ -76,8 +76,9 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
         // Only now, with a handler in place and the engine reachable from it:
         // until then the default action for SIGIO is to terminate the process,
         // and a peer already on the bus can deliver one at any moment.
-        if (fcntl(_socket, F_SETOWN, getpid()) < 0 ||
-            fcntl(_socket, F_SETFL, fcntl(_socket, F_GETFL) | O_ASYNC) < 0) {
+        int flags = fcntl(_socket, F_GETFL);
+        if (flags < 0 || fcntl(_socket, F_SETOWN, getpid()) < 0 ||
+            fcntl(_socket, F_SETFL, flags | O_ASYNC) < 0) {
             _instance.store(nullptr);
             throw std::runtime_error("failed to enable asynchronous notification");
         }
@@ -89,9 +90,13 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
 
 Engine::~Engine() {
     // Disarm before the semaphore the handler posts to goes away: the socket
-    // leaves asynchronous mode, then SIGIO is ignored. What this cannot close is
-    // a handler already past its _instance.load() - that needs a second thread
-    // still running, and the receive thread is joined before this runs.
+    // leaves asynchronous mode, then SIGIO is ignored. F_SETOWN aimed the signal
+    // at the process, and signal(7) says a process-directed signal reaches "any
+    // one of the threads that does not currently have the signal blocked" - this
+    // one included, so a pending SIGIO can be delivered inside this destructor.
+    // The order below is what makes that harmless: until SIG_IGN takes effect
+    // the handler still finds _instance pointing here, and _event is still alive
+    // because member destructors only run after this body returns.
     int flags = fcntl(_socket, F_GETFL);
     if (flags != -1) {
         fcntl(_socket, F_SETFL, flags & ~O_ASYNC);

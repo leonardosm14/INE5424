@@ -27,10 +27,10 @@ O que existe no repositório:
 | Veículo como macro-objeto | `class Vehicle`, `app/vehicle.h:18` |
 | API unificada para todo agente | o veículo abre o **mesmo `Endpoint`** que os componentes (`app/vehicle.cpp`, `Vehicle::announce`), e a frota assere que cada um alcançou os outros quatro |
 | 5 componentes por veículo, cada um um processo POSIX | `app/vehicle.cpp:39-40` (tabela de montagem) e `:65` (`fork`) |
-| Rede virtual privada | barramento multicast do QEMU, `run-fleet.sh:59`, `SO2_MCAST` |
+| Rede virtual privada | barramento multicast do QEMU, `run-fleet.sh:95`, `SO2_MCAST` |
 | Raw socket Ethernet confinado na `Engine` | toda chamada de `AF_PACKET`, `sendto` e `recvfrom` do projeto está em `lib/source/engine.cpp`; fora dele o nome só aparece num comentário de `engine.h` |
 | `M = {.*}` | `class Message`, `lib/include/message.h` — array opaco de bytes |
-| Destino sempre broadcast | `communicator.h:42` mira `Channel::Address::BROADCAST`; asserido em `tests/analyze-capture.cpp:315-317` |
+| Destino sempre broadcast | `communicator.h:42` mira `Channel::Address::BROADCAST`; asserido em `tests/analyze-capture.cpp:318-320` |
 | Latência automática ao fim do `make` | `Makefile:30-33` |
 
 ---
@@ -126,11 +126,11 @@ tipo completo. O que o recado de veterano pede é sobre **uso**, e o uso está c
 |---|---|---|
 | 1 | `app/component.cpp:166` | o componente monta um `Payload` e chama `Endpoint::send` |
 | 2 | `communicator.h:41-44` | endereça `Channel::Address::BROADCAST` — MAC de broadcast + `PORT_ANY` |
-| 3 | `protocol.h:142` | `NIC::alloc` reserva **um** buffer do pool e escreve o cabeçalho Ethernet |
-| 4 | `protocol.h:146-147` | o cabeçalho do protocolo (`from`, `to`, `size`) é escrito **sobre o payload do frame**, e os dados logo depois |
-| 5 | `protocol.h:150` → `nic.h:97` | `NIC::send(Buffer*)` entrega o frame inteiro à Engine e contabiliza |
-| 6 | `engine.cpp:112-123` | `sendto` sobre o `AF_PACKET`; o frame vai ao fio como está |
-| 7 | `protocol.h:151` | o buffer volta ao pool |
+| 3 | `protocol.h:147` | `NIC::alloc` reserva **um** buffer do pool e escreve o cabeçalho Ethernet |
+| 4 | `protocol.h:151-152` | o cabeçalho do protocolo (`from`, `to`, `size`) é escrito **sobre o payload do frame**, e os dados logo depois |
+| 5 | `protocol.h:155` → `nic.h:97` | `NIC::send(Buffer*)` entrega o frame inteiro à Engine e contabiliza |
+| 6 | `engine.cpp:117-128` | `sendto` sobre o `AF_PACKET`; o frame vai ao fio como está |
+| 7 | `protocol.h:156` | o buffer volta ao pool |
 
 **Nenhuma cópia de payload por camada.** O mesmo `Buffer` que a NIC alocou é o que carrega a
 mensagem — é o que a aula pediu (*"o buffer deve ser o mesmo que vai conter nossas mensagens"*) e o
@@ -141,13 +141,13 @@ que sustenta o `Buffer *` atravessando `alloc`/`send`/`update`/`receive`/`free` 
 | Passo | Onde | O que acontece |
 |---|---|---|
 | 1 | kernel do guest | o quadro chega; o ethertype é o nosso, então o kernel o entrega ao nosso socket |
-| 2 | kernel do guest | o socket está em `O_ASYNC` com dono definido (`engine.cpp:79-80`), então o kernel **levanta `SIGIO`** |
-| 3 | `engine.cpp:155-164` | o handler faz **uma coisa só**: `sem_post`. Salva e restaura `errno`, e lê um `std::atomic<Engine*>` |
+| 2 | kernel do guest | o socket está em `O_ASYNC` com dono definido (`engine.cpp:80-81`), então o kernel **levanta `SIGIO`** |
+| 3 | `engine.cpp:160-169` | o handler faz **uma coisa só**: `sem_post`. Salva e restaura `errno`, e lê um `std::atomic<Engine*>` |
 | 4 | `nic.h:182-190` | a thread de recepção da NIC acorda do `wait_event()` e drena **todos** os quadros pendentes |
-| 5 | `engine.cpp:125-141` | quadro do próprio MAC é descartado **aqui**, no ponto mais barato possível |
+| 5 | `engine.cpp:130-150` | quadro do próprio MAC é descartado **aqui**, no ponto mais barato possível |
 | 6 | `nic.h:215` | `Observed::notify(ethertype, buf)` — o par **condicional**, síncrono |
-| 7 | `protocol.h:185-201` | `Protocol::update` lê a porta de destino e notifica o end-point |
-| 8 | `observer.h:185-188` | `Concurrent_Observer::update` enfileira o buffer e dá **V** no semáforo |
+| 7 | `protocol.h:190-208` | `Protocol::update` lê a porta de destino e notifica o end-point |
+| 8 | `observer.h:190-193` | `Concurrent_Observer::update` enfileira o buffer e dá **V** no semáforo |
 | 9 | `communicator.h:58` | a thread da aplicação, bloqueada em `updated()`, acorda com o buffer na mão |
 
 É exatamente a cadeia que a aula descreve: *"a minha aplicação observa uma thread, essa thread
@@ -166,7 +166,7 @@ exatamente isso: quem acorda o processo é a interrupção, não um `poll`.
 
 **Por que o handler só dá `sem_post`.** `signal-safety(7)` lista as funções que podem rodar dentro
 de um handler. `sem_post` está lá; **`pthread_mutex_lock` não está**. Notificar o observador toma
-`std::mutex` (`observer.h:65` no par condicional, `:131` no concorrente) e alocar buffer toma outro (`nic.h:169`) — logo a notificação
+`std::mutex` (`observer.h:71` no par condicional, `:136` no concorrente) e alocar buffer toma outro (`nic.h:169`) — logo a notificação
 **não pode** rodar no handler. Daí a thread de recepção: o handler acorda, ela trabalha.
 
 > Cuidado com a versão fácil desse argumento, que é **falsa**: `recvfrom` **está** na lista de
@@ -191,7 +191,7 @@ deadline absoluto e não sincroniza nada.
 
 ## 6. Endereçamento
 
-**`Protocol::Address = {Physical_Address, Port}`** — `protocol.h:42-72`.
+**`Protocol::Address = {Physical_Address, Port}`** — `protocol.h:42-77`.
 
 - **A metade física é o MAC da Ethernet**, como a aula exige (*"o endereço físico visto pelo
   protocolo tem que ser o da ethernet"*). Vem de `SIOCGIFHWADDR` sobre a interface nomeada em
@@ -226,7 +226,7 @@ carrega `vehicle`, `origin` e `port` (`app/component.h:37-44`) —, nunca pela r
 buffer, and when is it released?"*.
 
 **A regra: quem aceita o buffer libera, e o último a liberar devolve o slot ao pool.** Um buffer que
-ninguém aceita volta direto (`protocol.h:198-200`). **A política é a dele, a linha não é inteira
+ninguém aceita volta direto (`protocol.h:205-207`). **A política é a dele, a linha não é inteira
 dele:** o esboço escreve `if(!_observed.notify(buf)) _nic->free(buf);`, e a nossa acrescenta o ramo
 `notify_all` para o broadcast lógico (§10.2). O `if` e o que ele decide continuam sendo os dele.
 
@@ -290,7 +290,7 @@ não existe relógio comum entre as VMs**, e comparar dois timestamps de guests 
 nada. A §8 diz isso com todas as letras.
 
 A captura é feita **no host, fora de todas as VMs**, como a §8 exige, com o
-**`-object filter-dump` do próprio QEMU** (`run-fleet.sh:61`), um pcap por veículo.
+**`-object filter-dump` do próprio QEMU** (`run-fleet.sh:97`), um pcap por veículo.
 
 > **Esta é uma decisão do grupo e precisa estar escrita.** A §8 sugere `dumpcap`/TShark
 > nominalmente. Escolhemos `filter-dump` porque ele cumpre a mesma exigência (roda no host, fora dos
@@ -310,19 +310,22 @@ respostas chegando —, onde o relógio é um só e qualquer deslocamento de ép
 feitas durante o desenvolvimento, e existe para dar a **dispersão**, não um valor de referência:
 o `make` recalcula tudo do zero a cada vez, e é a saída dele que vale.
 
-**Sete execuções do `make` completo, com o código exatamente como está entregue:**
+**Sete execuções do `make` completo, feitas durante o desenvolvimento:**
 
-| Execução | amostras | mín | **média** | p95 | máx | desvio | `gaps` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 360 | 1,504 | 7,981 | 17,604 | 31,192 | 4,637 | 0 |
-| 2 | 360 | 2,008 | 6,843 | 14,236 | 19,820 | 3,612 | 0 |
-| 3 | 360 | 1,608 | 8,641 | 19,237 | 144,008 | 8,926 | 0 |
-| 4 | 360 | 1,672 | 6,795 | 14,007 | 24,490 | 3,637 | 0 |
-| 5 | 360 | 2,019 | 7,889 | 15,263 | 22,388 | 3,948 | 0 |
-| 6 | 360 | 1,781 | 13,448 | 37,926 | 88,453 | 12,724 | 0 |
-| 7 | 357 | 2,777 | 10,932 | 23,092 | 33,796 | 6,210 | 0 |
+| Execução | amostras | mín | **média** | máx | desvio | `gaps` |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 360 | 1,504 | 7,981 | 31,192 | 4,637 | 0 |
+| 2 | 360 | 2,008 | 6,843 | 19,820 | 3,612 | 0 |
+| 3 | 360 | 1,608 | 8,641 | 144,008 | 8,926 | 0 |
+| 4 | 360 | 1,672 | 6,795 | 24,490 | 3,637 | 0 |
+| 5 | 360 | 2,019 | 7,889 | 22,388 | 3,948 | 0 |
+| 6 | 360 | 1,781 | 13,448 | 88,453 | 12,724 | 0 |
+| 7 | 357 | 2,777 | 10,932 | 33,796 | 6,210 | 0 |
 
-Valores em milissegundos, ida-e-volta, aquecimento descartado. A coluna `gaps` é a asserção de
+Valores em milissegundos, ida-e-volta, aquecimento descartado. **A coluna p95 saiu desta tabela de
+propósito:** estas execuções são anteriores à correção do percentil para posto mais próximo, e um
+número que o código de hoje não reproduz não deve estar aqui. A tabela existe para dar dispersão, e a
+média com o desvio já a dão. A coluna `gaps` é a asserção de
 recepção completa: **zero nos 25 componentes, nas sete execuções**. As execuções 6 e 7 rodaram com a
 máquina ocupada por outro trabalho pesado, e é por isso que estão ali: mesmo código, mesmo comando,
 1,8 e 1,4 vezes a média das outras cinco. A execução 7 perdeu três pares na cauda — os últimos `KIND_REPLY` não chegaram
@@ -353,7 +356,7 @@ não da biblioteca — as sete execuções acima vão de **6,8 a 13,4 ms**, e as
 exatamente as que rodaram com a máquina ocupada.
 
 **A demonstração mais direta disso:** uma execução do **mesmo commit**, num clone limpo, com a
-máquina sob carga pesada, mediu **média de 72,435 ms, p95 de 300,256 ms e máximo de 2098,483 ms** —
+máquina sob carga pesada, mediu **média de 72,435 ms e máximo de 2098,483 ms** —
 **oito vezes** a média das outras sete, com o mesmo código e o mesmo comando. O `make` passou igual, com
 `gaps=0` nos 25 componentes: **a corretude não depende da carga, o número depende inteiramente
 dela**. Sob emulação TCG a carga da máquina domina o
@@ -483,6 +486,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `Ordered_List::insert(T*, C)` recebe a condição | o `attach` dele descarta o `c` e o `notify` dele compara `obs->rank()`, que não é declarado em lugar nenhum. O `typedef Ordered_List<Concurrent_Observer<D,C>, C>` dele indica que a condição pertence à lista, que é o que fazemos |
 | `Communicator::receive` tem `return` no caminho de falha | a versão dele cai fora da função sem retornar |
 | `typename` em `NIC::Protocol_Number prot` no `update` | nome dependente exige `typename` |
+| `Address::operator==` ganha `const`, e é a única diferença para a linha dele | sem ele o operador **não é viável** para um operando constante, a resolução cai na conversão para `bool` — que é `const` — e dois endereços diferentes comparam **iguais**, compilando limpo sob `-Wall -Wextra -pedantic`. Medido: `const Address a(…,7), b(…,9); a == b` devolve **true**; com o `const`, false. A assinatura por valor e o corpo são os dele |
 | `Address::operator bool()` compara em vez de `return (_paddr \|\| _port)` | a linha dele **não compila**: `Physical_Address` é `Ethernet::Address`, que não converte para `bool`. Medido: *"no match for 'operator\|\|' (operand types are 'const Ethernet::Address' and 'const short unsigned int')"* |
 | `NIC` declara `typedef ::Buffer<Ethernet::Frame> Buffer;` | é o `typedef typename NIC::Buffer Buffer` do `Protocol` **dele** que exige esse nome dentro da `NIC`, e o esboço da `NIC` não o declara |
 | `Concurrent_Observer` ganha um `update` de **três** argumentos, virtual, e é por ele que a notificação entra | o esboço escreve os dois: o de **dois** argumentos em `Concurrent_Observer` e o de **três** em `Communicator`. Sem algo que os ligue, o de `Communicator` — que ele destacou em azul — não teria como ser chamado por nada, porque o `notify` dele chama `update(c, d)` e o de dois não é virtual. O virtual de três é o que os junta, na mesma forma que o par condicional já usa, e o padrão de `Communicator` é exatamente o corpo que ele escreveu (`Observer::update(c, buf)`). O `override` na assinatura é o que faz o compilador provar que o caminho é esse: tirando o `virtual`, o build **para de compilar** |
@@ -517,7 +521,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | **O `update` do `Protocol` ganhou duas coisas dentro do corpo dele:** uma guarda de tamanho mínimo e o ramo `notify_all` | são as outras duas alterações em texto dele, e as duas são acréscimos dentro da função, não troca de assinatura. A guarda devolve ao pool um quadro curto demais para conter os dois cabeçalhos, em vez de lê-lo; o ramo `notify_all` é o que faz o broadcast lógico alcançar quem não se registrou naquela porta. O `if` e o que ele decide continuam sendo os dele |
 | **A aridade de `Ordered_List` e de `List` mudou para carregar a capacidade** | o esboço escreve `Ordered_List<Concurrent_Observer<D,C>, C>` e `List<D>`; aqui são `Ordered_List<Observer, C, MAX_OBSERVERS>` e `List<D, QUEUE_SIZE>`. É o preço de não alocar memória no caminho de dados: a capacidade tem de estar no tipo. Em compensação, **as quatro declarações de template Observer/Observed dele continuam com dois parâmetros**, que era o que se perdia na outra direção |
 | **Todo membro que ele declarou fica** — `NIC::send(Address,…)`, `NIC::receive(Address*,…)`, `NIC::address(Address)` e `NIC::statistics()` | é uma regra só, e ela responde *"por que você manteve um método sem uso e apagou outro?"* antes de a pergunta vir. **Nenhum dos quatro é chamado pelo caminho de dados nem pela aplicação, e é a consequência que os separa:** `send(Address,…)` e `statistics()` apenas compõem primitivas públicas e são seguros — tanto que o **teste unitário os chama**, que é como o corpo deles chega a ser compilado e como os contadores são conferidos; `receive(Address*,…)` e `address(Address)` **carregam pré-condição escrita no código** e por isso ficam **sem definição** (`nic.h:77-78`). `NIC` é template de classe, então membro não usado nunca é instanciado: dá para ter a assinatura dele com corpo nenhum, e quem chamar descobre no link. O quinto membro dessa família, o `update` de três argumentos do `Communicator`, **deixou de ser inalcançável**: ver §10.1 |
-| `NIC::receive(Address*,…)` e `NIC::address(Address)` **declarados sem definição** | escrever corpo seria ir **além** do que ele escreveu, e cada corpo custaria caro: `receive` criaria um **segundo consumidor do socket**, disputando quadros com a thread de recepção; `address(Address)` escreveria, sem sincronização, num valor que a thread de recepção lê a **cada quadro** (`engine.cpp:140`) e o envio lê a cada `alloc` (`nic.h:91`) — e faria aparecer um **sexto MAC de origem** nas capturas, derrubando o nosso próprio teste de aceitação. Sem corpo, o risco não existe; quem chamar descobre no link |
+| `NIC::receive(Address*,…)` e `NIC::address(Address)` **declarados sem definição** | escrever corpo seria ir **além** do que ele escreveu, e cada corpo custaria caro: `receive` criaria um **segundo consumidor do socket**, disputando quadros com a thread de recepção; `address(Address)` escreveria, sem sincronização, num valor que a thread de recepção lê a **cada quadro** (`engine.cpp:145`) e o envio lê a cada `alloc` (`nic.h:91`) — e faria aparecer um **sexto MAC de origem** nas capturas, derrubando o nosso próprio teste de aceitação. Sem corpo, o risco não existe; quem chamar descobre no link |
 | **`unmarshal` é o `receive` do caminho de dados** | o esboço é internamente inconsistente aqui: o comentário do `Protocol::receive` dele chama `NIC::receive(buf, &from.paddr, &to.paddr, data, size)` com **cinco** argumentos, que é a assinatura do `unmarshal`, não a do `receive` de quatro que ele declara. O caminho de dados usa a família orientada a buffer — `alloc` → `send(Buffer*)` → `unmarshal` → `free` —, que é o que o comentário do `Protocol::send` do **próprio esboço** prescreve e o que mantém **um** buffer da NIC até a aplicação |
 | **A thread de recepção da NIC sobe num passo próprio, `NIC::start()` (`nic.h:161-165`), chamado pela fachada (`so2.cpp:22`), e não no construtor nem no `attach`** | é acréscimo à classe dele, e os dois extremos que ele fecha são reais. **No construtor não pode:** o socket já está *bound* quando o construtor da `NIC` retorna, então uma thread drenando antes de haver observador encontraria a lista vazia e jogaria fora quadros **que o kernel já tinha enfileirado**. **Dentro do `attach` também não:** quem chama `attach` é o construtor do `Protocol` — na forma que o esboço escreve —, e uma thread subindo ali estaria rodando enquanto o construtor de `Channel` ainda não terminou, podendo despachar virtualmente sobre um objeto meio-construído. Subindo pela fachada, depois da pilha inteira montada, os dois somem. `attach` volta a ser a forma herdada, que é o que o `// possibly inherited` do esboço prevê |
 | **O primeiro `drain()` da thread é incondicional** (`nic.h:182-190`) | pelo mesmo motivo, do outro lado: a notificação é *edge-triggered* e o `bind()` acontece **antes** de o `O_ASYNC` ser ligado (`engine.cpp:48` contra `:79-80`). O que o kernel enfileirou nessa fresta não levanta `SIGIO` nenhum, e só sairia de lá por causa de um quadro **posterior**. Drenar uma vez antes do primeiro `wait_event()` custa uma chamada que devolve `-1` de imediato e fecha o caso |
@@ -525,6 +529,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | EtherType `0x88B5` | é o *"IEEE Std 802 – Local Experimental Ethertype"* do registro IANA, que é exatamente o que um protocolo de casa deve usar. O socket é aberto **já com esse número** (`engine.cpp:33`), então o kernel descarta o resto — inclusive o IPv6 que o próprio kernel do guest gera ao subir `eth0` — antes de acordar o processo |
 | Captura por `-object filter-dump` em vez de `dumpcap` | §8.2 acima |
 | `MAX_OBSERVERS = 8` e `QUEUE_SIZE = 64` são constantes **internas** das quatro classes Observer/Observed, e não parâmetros de template delas | é o que mantém as **quatro declarações dele com dois parâmetros**, que é como ele as escreve. As constantes seguem daí para as listas como argumento de template, e é essa aridade que muda — a linha acima. `so2.h:43-44` tem um `static_assert(Endpoint::QUEUE_SIZE - 1 >= Network_Interface::BUFFER_SIZE)`, com o `- 1` porque a fila é um anel e uma posição se gasta separando cheia de vazia: 63 comporta o pool de 32 |
+| **`Conditionally_Data_Observed::notify` para no primeiro observador que casa** | a demultiplexação por EtherType é 1:1 por desenho — um protocolo é dono do seu número — e este par não tem contagem de holders para emprestar o buffer a um segundo leitor, como o concorrente tem: dois observadores na mesma condição liberariam o mesmo slot duas vezes. Parar no primeiro transforma liberação dupla silenciosa em política declarada, e não muda comportamento nenhum da pilha entregue, onde há um protocolo só |
 | **`Ordered_List` não ordena**, apesar do nome | o nome é do esboço dele. `remove()` troca o elemento com o último, então a ordem de inserção não sobrevive. Não faz falta: a única consulta é por igualdade de condição (`rank() == c`), tanto no `notify` dele quanto no nosso. *Ordenada* aqui significa **indexada pela condição**, e é essa a resposta se ele perguntar |
 | O socket é aberto **já com o EtherType**, então a demultiplexação por EtherType da `NIC` só pode ver um número | é troca deliberada: o kernel descarta o resto antes de acordar o processo, que é o mais barato possível. O par `Conditionally_Data_Observed<..., Ethernet::Protocol>` que ele desenha existe para suportar **mais de um** protocolo, e essa possibilidade fica dormente na P1. Se uma etapa futura trouxer um segundo EtherType, desfaz-se abrindo o socket com `ETH_P_ALL` e filtrando na `Engine`, ou com um socket por protocolo — o resto da pilha não muda |
 | Guarda de tamanho mínimo no `Protocol::update` e `override` na assinatura | acréscimos dentro de uma função dele: um quadro curto demais para conter os dois cabeçalhos volta ao pool em vez de ser lido, e o `override` faz o compilador conferir que a assinatura ainda casa com a do observador |
@@ -565,7 +570,7 @@ Registrados porque ele pergunta, e porque esconder é pior.
    subiu, de modo que **nenhum filho subiria a sua**. Está escrito no código, em `app/vehicle.cpp`,
    ao lado da chamada.
 6. **Componente não recebe o irmão da mesma VM, e isso é escolha, não fatalidade.** O descarte do
-   próprio eco é por **MAC de origem** (`engine.cpp:140`), e o MAC é da VM inteira, então barra junto
+   próprio eco é por **MAC de origem** (`engine.cpp:145`), e o MAC é da VM inteira, então barra junto
    os processos irmãos. Dava para deixar o irmão passar: o `Protocol::Header` já carrega a porta de
    origem, e o critério viraria *{MAC meu **e** porta minha}*, decidido acima da `Engine`. Não é o
    que fazemos, por três motivos: a proposta põe a comunicação intra-veículo na **etapa 2**, e por
@@ -589,8 +594,10 @@ Registrados porque ele pergunta, e porque esconder é pior.
    nos seis processos de uma VM, sempre no encerramento. O `-Wl,-u,pthread_join` do `Makefile` é o
    que resolve, e da 2.34 em diante não custa nada — medido: com e sem, o binário sai byte a byte
    igual.
-10. **O p95 é por índice, não interpolado** (`analyze-capture.cpp`). Com 360 amostras a diferença é
-    irrelevante; com poucas amostras ele coincidiria com o máximo.
+10. **O p95 é por posto mais próximo, sem interpolação** (`analyze-capture.cpp`). É a menor amostra
+    igual ou acima de 95% delas — `ceil(0,95n)`, contando de um. Interpolar é outro método,
+    igualmente legítimo, e daria um valor entre dois vizinhos; com 360 amostras a diferença é
+    irrelevante.
 11. **O intervalo de sequências vem do fio, e o cálculo do buraco confia nele.** `span = last -
     first + 1` usa números que o remetente escolheu: um par malicioso poderia mandar sequência
     `0xFFFFFFFF` e fazer o `span` transbordar, escondendo um buraco. Não é alcançável aqui — as duas

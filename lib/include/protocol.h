@@ -53,7 +53,12 @@ class Protocol : private NIC::Observer {
         operator bool() const {
             return (_paddr != Physical_Address() || _port != PORT_NONE);
         }
-        bool operator==(Address a) {
+        // const, e a assinatura do esboço no resto. Sem ele o operador não é
+        // viável para um operando constante, a resolução cai na conversão para
+        // bool - que é const - e dois endereços diferentes comparam iguais, sem
+        // aviso nenhum. Medido: `const Address a(...,7), b(...,9); a == b` dá
+        // true. É a única mudança nesta linha dele.
+        bool operator==(Address a) const {
             return (_paddr == a._paddr) && (_port == a._port);
         }
 
@@ -191,10 +196,12 @@ class Protocol : private NIC::Observer {
         Port to = packet->header()->to();
 
         // Whoever accepts the buffer releases it, and one nobody accepts comes
-        // straight back to the pool. That is a precondition, not a guarantee: it
-        // holds because a component is a process and a process has one
-        // end-point. With two, notify_all would hand the same buffer to both and
-        // the first receive would return it to the pool under the second.
+        // straight back to the pool - the line below is his, and it still says
+        // exactly that. It holds with any number of end-points: the reference
+        // the pool took is handed to the first taker, deliver() counts the ones
+        // that match and adds the rest before waking anybody, and the last to
+        // release is the one that returns the slot. Counting afterwards would
+        // let a quick reader free it while the others had not been told yet.
         if (!((to == PORT_ANY) ? _observed.notify_all(to, buf) : _observed.notify(to, buf))) {
             _nic->free(buf);
         }

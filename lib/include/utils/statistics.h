@@ -19,12 +19,14 @@ struct Statistics {
     std::atomic<unsigned int> tx_errors{0};
     std::atomic<unsigned int> rx_packets{0};
     std::atomic<unsigned int> rx_bytes{0};
-    // Frames read from the wire that no protocol claimed. The receive thread
-    // only starts once a protocol has attached, so the window is the one at the
-    // other end: between the protocol detaching and the thread being stopped. A
-    // frame that finds no free buffer is not one of these: it stays in the socket.
-    // Neither is one the protocol accepted and no end-point wanted - that one is
-    // counted here as received, and the protocol returns it to the pool.
+    // Frames read from the wire that no protocol claimed. With a socket bound
+    // to a single ethertype, as the production Engine binds it, the only window
+    // is at the far end: between the protocol detaching and the thread being
+    // stopped. A transport that hands up other ethertypes lands here directly,
+    // which is what the unit tests do on purpose. A frame that finds no free
+    // buffer is not one of these: it stays in the socket. Neither is one the
+    // protocol accepted and no end-point wanted - that one is counted here as
+    // received, and the protocol returns it to the pool.
     std::atomic<unsigned int> rx_dropped{0};
     // Reads that failed on the socket itself, as opposed to finding it empty.
     // The receive thread cannot report a fault upwards - there is no error path

@@ -55,9 +55,16 @@ fi
 ACCEL="${SO2_ACCEL:-}"
 CPU="${SO2_CPU:-}"
 if [ -z "$ACCEL" ]; then
+    # Asking what QEMU supports is not the same as asking whether it works here:
+    # -accel help lists what the binary was built with, and /dev/kvm being
+    # readable says nothing about virtualisation being available underneath. So
+    # start KVM once and quit. Where all of that looks right and KVM still fails
+    # to initialise - a VM inside a VM without nesting, a container handed the
+    # device, WSL2 - the fleet would otherwise ask for -cpu host, which requires
+    # KVM, and all five machines would die at once on the evaluator's computer.
     ACCEL=tcg
-    if [ -r /dev/kvm ] && [ -w /dev/kvm ] &&
-        qemu-system-x86_64 -accel help 2>/dev/null | grep -qx kvm; then
+    if printf 'quit\n' | timeout 20 qemu-system-x86_64 -machine q35,accel=kvm \
+        -display none -monitor stdio -nodefaults >/dev/null 2>&1; then
         ACCEL=kvm
     fi
 fi
