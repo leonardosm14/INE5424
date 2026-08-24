@@ -15,14 +15,22 @@
 #include <cstring>
 #include <thread>
 
-namespace {
+void advance(timespec *deadline, long nanoseconds) {
+    deadline->tv_nsec += nanoseconds;
+    while (deadline->tv_nsec >= 1000L * 1000 * 1000) {
+        deadline->tv_nsec -= 1000L * 1000 * 1000;
+        ++deadline->tv_sec;
+    }
+}
 
-constexpr long PERIOD_NS = 1000 * 1000 * 1000;
-
+// clock_nanosleep reports the error in its return value rather than in errno,
+// and an absolute sleep interrupted by a signal is never restarted on its own.
 void wait_until(const timespec &deadline) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr) == EINTR) {
     }
 }
+
+namespace {
 
 std::int32_t to_network(std::int32_t value) {
     return static_cast<std::int32_t>(htonl(static_cast<std::uint32_t>(value)));
@@ -101,8 +109,6 @@ void Component::report() const {
                 _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, peers);
 }
 
-// An absolute deadline is immune to being interrupted by a signal - and SIGIO
-// arrives on every frame - and does not drift, unlike sleeping for an interval.
 void Component::publish(unsigned int messages) {
     timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -119,11 +125,7 @@ void Component::publish(unsigned int messages) {
             ++_sent;
         }
 
-        deadline.tv_nsec += PERIOD_NS;
-        while (deadline.tv_nsec >= 1000 * 1000 * 1000) {
-            deadline.tv_nsec -= 1000 * 1000 * 1000;
-            ++deadline.tv_sec;
-        }
+        advance(&deadline, PERIOD_NS);
         wait_until(deadline);
     }
 

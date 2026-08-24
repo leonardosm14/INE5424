@@ -14,6 +14,8 @@
 #ifndef APP_COMPONENT_H_
 #define APP_COMPONENT_H_
 
+#include <time.h>
+
 #include <cstdint>
 #include <random>
 
@@ -45,11 +47,25 @@ struct Payload {
 // attribute really does apply - and the assertion is what says it did.
 static_assert(sizeof(Payload) == 13, "the payload goes to the wire without padding");
 
-enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2 };
+enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2, KIND_HELLO = 3 };
 
 // Room for the readings of every component of every vehicle the fleet can have.
 const unsigned int MAX_VEHICLES = 16;
 const unsigned int MAX_ROLES = ROLE_FUSOR + 1;
+
+// The vehicle is an agent in its own right, and it needs a port like any other.
+// It sits past the component roles, so nothing indexes the readings table with
+// it and a vehicle's announcement is never mistaken for a reading.
+const Port PORT_VEHICLE = ROLE_FUSOR + 1;
+
+// One reading, and one announcement, per second.
+const long PERIOD_NS = 1000L * 1000 * 1000;
+
+// An absolute deadline is immune to being interrupted by a signal - and SIGIO
+// arrives on every frame - and does not drift, unlike sleeping for an interval.
+// Both agents that publish periodically use these.
+void advance(timespec *deadline, long nanoseconds);
+void wait_until(const timespec &deadline);
 
 class Component {
  public:

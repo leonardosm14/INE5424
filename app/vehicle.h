@@ -25,6 +25,10 @@ class Vehicle {
  private:
     int run_component(unsigned int index);
 
+    // The vehicle is an agent too, and it reaches the other vehicles through the
+    // same end-point its components use. Returns how many of them it heard.
+    unsigned int announce();
+
     unsigned int _id;
     unsigned int _messages;
 };

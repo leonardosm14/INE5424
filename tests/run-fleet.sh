@@ -91,7 +91,7 @@ fi
 
 ready=$(grep -ho 'READY vm=' "$LOGS"/vm*.log | wc -l)
 if [ "$ready" -ne "$EXPECTED" ]; then
-    echo "fleet: $ready components came up, and $VM_COUNT vehicles of $COMPONENTS were expected" >&2
+    echo "fleet: $ready components came up, and $EXPECTED were expected: $VM_COUNT vehicles of $COMPONENTS components each" >&2
     exit 1
 fi
 
@@ -158,4 +158,35 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
     exit 1
 fi
 
+# The vehicles are agents too, and they reach each other through the same
+# end-point their components use - which is what one API for every agent means,
+# shown rather than claimed. Each one has to have heard the other four.
+if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
+    awk -v vehicles="$VM_COUNT" '
+        {
+            delete value
+            for (i = 1; i <= NF; i++) {
+                split($i, pair, "=")
+                value[pair[1]] = pair[2]
+            }
+            if (value["peers"] != vehicles - 1) {
+                printf "vm%s: the vehicle itself heard %s of the %d other vehicles\n",
+                    value["vm"], value["peers"], vehicles - 1 > "/dev/stderr"
+                failures++
+            }
+            reported++
+        }
+        END {
+            if (reported != vehicles) {
+                printf "only %d of %d vehicles reported as an agent of their own\n",
+                    reported, vehicles > "/dev/stderr"
+                failures++
+            }
+            exit failures > 0 ? 1 : 0
+        }'; then
+    echo "fleet: the vehicles did not all reach one another" >&2
+    exit 1
+fi
+
 echo "fleet: $EXPECTED components each took the readings of all $(((VM_COUNT - 1) * COMPONENTS)) remote components, with no sequence gaps"
+echo "fleet: and each of the $VM_COUNT vehicles reached the other $((VM_COUNT - 1)) on the same API"

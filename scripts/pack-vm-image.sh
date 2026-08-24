@@ -15,6 +15,13 @@ if ! command -v cpio >/dev/null; then
     exit 1
 fi
 
+# Checked like cpio above: without it the two tests below fail, and their message
+# would blame the executable for a tool that is not installed.
+if ! command -v file >/dev/null; then
+    echo "file is required to check the executable before packing it (apt-get install file)" >&2
+    exit 1
+fi
+
 APP="$(readlink -f -- "$APP_INPUT")"
 if ! file "$APP" | grep -q 'x86-64'; then
     echo "$APP_INPUT is not an x86-64 executable" >&2

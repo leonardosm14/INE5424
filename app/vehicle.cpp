@@ -11,11 +11,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <time.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <thread>
 
 namespace {
 
@@ -78,6 +82,12 @@ int Vehicle::run() {
         ++started;
     }
 
+    // Only now, and never before the fork: this process's socket, the owner the
+    // kernel records for its SIGIO and the flag saying its receive thread is up
+    // would all be inherited by every child, and no child would start a receive
+    // thread of its own.
+    unsigned int peers = complete ? announce() : 0;
+
     // The components already created are waited for even when the fork of a
     // later one failed: leaving them running would outlive the vehicle.
     int failures = complete ? 0 : 1;
@@ -88,7 +98,58 @@ int Vehicle::run() {
             ++failures;
         }
     }
+
+    std::printf("VEHICLE vm=%u port=%u peers=%u\n", _id, PORT_VEHICLE, peers);
     return failures == 0 ? 0 : 1;
+}
+
+// Publishes this vehicle's presence and listens for the other vehicles doing the
+// same, on the very API the components use: the same Endpoint, the same
+// Message, the same broadcast. Like every other agent, it names no layer below
+// its own end-point.
+unsigned int Vehicle::announce() {
+    Endpoint endpoint(channel(), local(PORT_VEHICLE));
+
+    std::uint32_t heard = 0;
+    std::thread listener([&endpoint, &heard] {
+        Message message;
+        while (endpoint.receive(&message)) {
+            if (message.size() < sizeof(Payload)) {
+                continue;
+            }
+            Payload data;
+            std::memcpy(&data, message.data(), sizeof(data));
+            if (data.kind == KIND_HELLO && data.vehicle < 32) {
+                heard |= 1u << data.vehicle;
+            }
+        }
+    });
+
+    timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    for (unsigned int seq = 0; seq < _messages; ++seq) {
+        Payload hello = {};
+        hello.kind = KIND_HELLO;
+        hello.vehicle = static_cast<std::uint8_t>(_id);
+        hello.origin = static_cast<std::uint8_t>(_id);
+        hello.port = htons(PORT_VEHICLE);
+        hello.seq = htonl(seq);
+
+        Message message(&hello, sizeof(hello));
+        endpoint.send(&message);
+
+        advance(&deadline, PERIOD_NS);
+        wait_until(deadline);
+    }
+
+    endpoint.stop();
+    listener.join();  // nothing else touches `heard`, and this is where it settles
+
+    unsigned int count = 0;
+    for (unsigned int bit = 0; bit < 32; ++bit) {
+        count += (heard >> bit) & 1u;
+    }
+    return count;
 }
 
 int Vehicle::run_component(unsigned int index) {
