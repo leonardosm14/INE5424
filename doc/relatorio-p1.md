@@ -582,14 +582,21 @@ Registrados porque ele pergunta, e porque esconder é pior.
    drenando — e o teste `a_socket_that_fails_is_counted_and_the_thread_carries_on` mostra as duas
    coisas. `EINTR` não é alcançável: a leitura é `MSG_DONTWAIT`, e sem bloqueio o kernel devolve
    `EAGAIN`.
-9. **O p95 é por índice, não interpolado** (`analyze-capture.cpp`). Com 360 amostras a diferença é
+9. **A ligação estática precisa nomear um símbolo do libpthread.** Antes da glibc 2.34 o
+   libpthread é um arquivo separado, e um link estático só traz os objetos para os quais enxerga
+   referência: o resto do suporte a threads fica como símbolo fraco valendo zero, e o programa morre
+   saltando para o endereço zero na primeira vez que usa um. Apareceu com `g++ 9` sobre glibc 2.31,
+   nos seis processos de uma VM, sempre no encerramento. O `-Wl,-u,pthread_join` do `Makefile` é o
+   que resolve, e da 2.34 em diante não custa nada — medido: com e sem, o binário sai byte a byte
+   igual.
+10. **O p95 é por índice, não interpolado** (`analyze-capture.cpp`). Com 360 amostras a diferença é
     irrelevante; com poucas amostras ele coincidiria com o máximo.
-10. **O intervalo de sequências vem do fio, e o cálculo do buraco confia nele.** `span = last -
+11. **O intervalo de sequências vem do fio, e o cálculo do buraco confia nele.** `span = last -
     first + 1` usa números que o remetente escolheu: um par malicioso poderia mandar sequência
     `0xFFFFFFFF` e fazer o `span` transbordar, escondendo um buraco. Não é alcançável aqui — as duas
     pontas são nossas e a sequência vai de 0 a 19 —, e a guarda `if (span > count)` impede que
     `gaps` fique negativo em qualquer caso. Autenticidade de mensagem é o que a **etapa 6** traz.
-11. **O número de componentes aparece em dois lugares:** a tabela de montagem em `app/vehicle.cpp` e
+12. **O número de componentes aparece em dois lugares:** a tabela de montagem em `app/vehicle.cpp` e
     a constante do `tests/run-fleet.sh`. Um sexto papel não passa despercebido — a contagem de
     `READY` deixa de bater e o `make` falha —, mas a mensagem só faz sentido lendo os dois.
 

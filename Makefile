@@ -42,9 +42,17 @@ latency: $(ANALYZER)
 	./$(ANALYZER) $(LOGS)/vm*.pcap
 
 # The VMs have no dynamic loader, so the application must be linked statically.
+#
+# -u pthread_join is what makes that work before glibc 2.34, where libpthread is
+# still an archive of its own: a static link only pulls in the objects it can see
+# a reference to, the rest of the thread support stays behind as weak symbols
+# that resolve to zero, and the program dies jumping to address zero the moment
+# it uses one. Naming a symbol from that archive drags the implementation in.
+# From 2.34 on libpthread is merged into libc and the flag costs nothing -
+# measured here, with and without it the binary is byte for byte the same.
 $(APP): $(SOURCES) $(HEADERS)
 	mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -static $(SOURCES) -o $@
+	$(CXX) $(CXXFLAGS) -static $(SOURCES) -Wl,-u,pthread_join -o $@
 
 $(IMAGE): $(APP) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
 	./scripts/pack-vm-image.sh $(APP) $@
