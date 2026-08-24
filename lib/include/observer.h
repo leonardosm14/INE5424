@@ -129,14 +129,29 @@ class Concurrent_Observed {
     // the destruction that follows it must not overlap a notification.
     bool deliver(C c, D *d, bool everyone) {
         std::lock_guard<std::mutex> lock(_mutex);
-        bool notified = false;
+        unsigned int takers = 0;
         for (auto o = _observers.begin(); o != _observers.end(); ++o) {
             if (everyone || o->rank() == c) {
-                o->object()->update(c, d);
-                notified = true;
+                ++takers;
             }
         }
-        return notified;
+        if (takers == 0) {
+            return false;
+        }
+        // The reference the pool took when it handed the buffer out is passed on
+        // to the first taker, so only the extra ones add to the count - and they
+        // are added before anybody is woken. An observer released early would
+        // otherwise read, free, and return the buffer to the pool while the ones
+        // after it in the list had not been told about it yet.
+        if (takers > 1) {
+            d->hold(takers - 1);
+        }
+        for (auto o = _observers.begin(); o != _observers.end(); ++o) {
+            if (everyone || o->rank() == c) {
+                o->object()->update(this, c, d);
+            }
+        }
+        return true;
     }
 
     Observers _observers;
@@ -157,6 +172,14 @@ class Concurrent_Observer {
     static const unsigned int QUEUE_SIZE = 64;
 
     Concurrent_Observer() : _semaphore(0) {
+    }
+
+    // Where a notification arrives. The specification writes this three-argument
+    // form in Communicator and the two-argument one here, and this is what joins
+    // them - the same shape the conditional pair already uses. Without it the
+    // member it declares in Communicator could never be called by anything.
+    virtual void update(Concurrent_Observed<D, C> *, C c, D *d) {
+        update(c, d);
     }
 
     void update(C, D *d) {

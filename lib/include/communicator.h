@@ -73,16 +73,15 @@ class Communicator
     }
 
  private:
-    // Declared by the specification, and unreachable in the specification's own
-    // design: its notify() calls update(c, d), of two arguments, and the two
-    // argument one it lands on is not virtual. Kept because every member the
-    // specification declares is kept.
+    // Written by the specification, and this is the notification entry point:
+    // the protocol's observed calls it, and it forwards to the queueing update
+    // the specification writes in Concurrent_Observer. `override` is what makes
+    // the compiler prove the two still line up.
     void update(typename Channel::Observed *, typename Channel::Observer::Observing_Condition c,
-                Buffer *buf) {
+                Buffer *buf) override {
         Observer::update(c, buf);  // releases the thread waiting for data
     }
 
- private:
     Channel *_channel;
     Address _address;
 };

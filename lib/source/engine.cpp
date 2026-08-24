@@ -126,7 +126,11 @@ int Engine::receive(void *frame, unsigned int size) {
     for (;;) {
         int received = recvfrom(_socket, frame, size, MSG_DONTWAIT, nullptr, nullptr);
         if (received == -1) {
-            return -1;
+            // An empty socket is the ordinary end of a drain; anything else is a
+            // fault, and the layer above acts differently on the two. EINTR is
+            // not among the possibilities: the read never blocks, so the kernel
+            // has nothing to interrupt.
+            return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
         }
         if (static_cast<unsigned int>(received) < sizeof(Ethernet::Header)) {
             continue;

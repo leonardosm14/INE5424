@@ -27,10 +27,11 @@ class Engine {
 
     int send(const void *frame, unsigned int size);
 
-    // Returns the size of the next frame from a peer, or -1 when none is
-    // pending. Frames this host itself put on the wire are dropped here, which is
-    // the single point every incoming frame passes through before any layer above
-    // is told about it - and therefore where a range criterion would go.
+    // Returns the size of the next frame from a peer, 0 when the socket has
+    // nothing pending, and -1 when the socket itself failed. Frames this host
+    // put on the wire are dropped here, which is the single point every incoming
+    // frame passes through before any layer above is told about it - and
+    // therefore where a range criterion would go.
     int receive(void *frame, unsigned int size);
 
     const Ethernet::Address &address() const;

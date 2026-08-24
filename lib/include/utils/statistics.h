@@ -26,6 +26,10 @@ struct Statistics {
     // Neither is one the protocol accepted and no end-point wanted - that one is
     // counted here as received, and the protocol returns it to the pool.
     std::atomic<unsigned int> rx_dropped{0};
+    // Reads that failed on the socket itself, as opposed to finding it empty.
+    // The receive thread cannot report a fault upwards - there is no error path
+    // in the specified API - so it counts it where statistics() can be read.
+    std::atomic<unsigned int> rx_errors{0};
 };
 
 #endif  // UTILS_STATISTICS_H_

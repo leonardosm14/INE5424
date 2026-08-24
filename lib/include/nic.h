@@ -106,12 +106,11 @@ class NIC : public Ethernet,
     }
 
     void free(Buffer *buf) {
-        {
-            std::lock_guard<std::mutex> lock(_pool_mutex);
-            if (!buf->busy()) {
-                return;  // already back in the pool, so this release is a no-op
-            }
-            buf->busy(false);
+        // One release per holder, and the slot comes back only on the last of
+        // them. A fan-out gave the same buffer to several end-points, and each
+        // of them releases it exactly once when it is done reading.
+        if (buf->release() != 0) {
+            return;
         }
         // Arrival is edge-triggered: with the pool empty the drain loop gave up
         // with frames still queued in the socket, and if traffic stops no further
@@ -170,7 +169,7 @@ class NIC : public Ethernet,
         std::lock_guard<std::mutex> lock(_pool_mutex);
         for (unsigned int i = 0; i < BUFFER_SIZE; ++i) {
             if (!_buffer[i].busy()) {
-                _buffer[i].busy(true);
+                _buffer[i].take();
                 return &_buffer[i];
             }
         }
@@ -202,7 +201,10 @@ class NIC : public Ethernet,
                 _pool_exhausted.store(false);
             }
             int received = Engine::receive(buf->frame(), sizeof(Ethernet::Frame));
-            if (received < 0) {
+            if (received <= 0) {
+                if (received < 0) {
+                    _statistics.rx_errors++;
+                }
                 free(buf);
                 return;
             }
