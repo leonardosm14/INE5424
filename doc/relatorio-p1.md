@@ -341,9 +341,12 @@ antes de o veículo desligar —, daí 357 em vez de 360.
 **O acelerador sai ao lado do número, e o motivo é este.** O QEMU **emula por padrão** — o manual
 dele é textual: *"By default, tcg is used"*. Um lançador que não pede nada roda x86 sobre x86 pelo
 interpretador mesmo numa máquina x86 nativa, e o número medido passa a ser o do emulador. O
-`run-fleet.sh` pede `kvm` quando `/dev/kvm` está disponível e cai para `tcg` quando não está, e
-**imprime qual dos dois usou** na linha da frota. Um número de latência sem essa palavra ao lado não
-quer dizer nada.
+`run-fleet.sh` pede `kvm` quando a máquina tem o dispositivo **e** o QEMU foi compilado com ele, cai
+para `tcg` quando não, e **imprime qual dos dois usou** na linha da frota. Um número de latência sem
+essa palavra ao lado não quer dizer nada. O modelo de CPU acompanha: o padrão do QEMU é `qemu64`, que
+anuncia virtualização aninhada (`svm`) — sob emulação isso não custa nada, sob KVM o host não tem o
+que entregar e cada VM avisa no stderr. Como o guest não roda VM nenhuma dentro dele, com KVM vale o
+processador que está de fato embaixo (`host`).
 
 **A conclusão honesta, e ela é curta: este número não se transfere.** A dispersão vem do ambiente,
 não da biblioteca — as sete execuções acima vão de **6,8 a 13,4 ms**, e as duas piores são
@@ -541,7 +544,8 @@ Registrados porque ele pergunta, e porque esconder é pior.
    submeter:** rodar `make` limpo uma vez num **Linux x86_64 nativo** (sem `CXX=`, porque lá o `g++`
    padrão já produz x86-64) e usar **esse** número, com o ambiente ao lado, no relatório e no slide.
    A linha da frota tem de dizer `accelerator kvm`: com `tcg` a medição continua sendo a do
-   emulador, mesmo num host x86, e não vale para o alvo. Se com KVM também passar do alvo, aí sim há
+   emulador, mesmo num host x86, e não vale para o alvo. Medido pela colega de grupo na máquina
+   dela, um Linux x86_64 nativo: **11,4 ms de média com `tcg`, 1,27 ms com `kvm`**, mesmo commit. Se com KVM também passar do alvo, aí sim há
    o que otimizar — e só então.
 4. **Nenhuma barreira explícita de prontidão antes de o emissor transmitir.** As cinco VMs sobem
    juntas e ninguém espera ninguém. Não há `sleep` — que é o que ele penaliza. A defasagem de boot

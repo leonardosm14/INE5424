@@ -45,9 +45,17 @@ fi
 # x86 on x86 through the interpreter, and the latency measured would be the
 # emulator's rather than this library's. The accelerator is printed next to the
 # fleet, because a latency number without it means nothing.
+# The CPU model goes with it. QEMU's default is qemu64, which advertises AMD
+# nested virtualisation (svm); under emulation that costs nothing, but under KVM
+# the host has no such thing to hand over and every VM says so on stderr. The
+# guest runs no virtual machine of its own, so with KVM the honest model is the
+# processor actually underneath.
 ACCEL=tcg
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+CPU=qemu64
+if [ -r /dev/kvm ] && [ -w /dev/kvm ] &&
+    qemu-system-x86_64 -accel help 2>/dev/null | grep -qx kvm; then
     ACCEL=kvm
+    CPU=host
 fi
 
 stop_fleet() {
@@ -64,7 +72,7 @@ for id in $(seq 1 "$VM_COUNT"); do
     timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic \
-        -accel "$ACCEL" \
+        -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
         -append "console=ttyS0 root=/dev/ram rdinit=/init so2.vm_id=$id" \
         -netdev socket,id=net0,mcast="$MCAST" \
@@ -73,7 +81,7 @@ for id in $(seq 1 "$VM_COUNT"); do
         -serial "file:$LOGS/vm$id.log" -monitor none &
     PIDS+=($!)
 done
-echo "fleet: $VM_COUNT vehicles running on $MCAST, accelerator $ACCEL"
+echo "fleet: $VM_COUNT vehicles running on $MCAST, accelerator $ACCEL, cpu $CPU"
 
 unfinished=0
 for index in "${!PIDS[@]}"; do
