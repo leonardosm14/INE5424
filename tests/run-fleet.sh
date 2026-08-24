@@ -40,6 +40,16 @@ if [ "$VM_COUNT" -gt 16 ]; then
     exit 1
 fi
 
+# QEMU emulates unless it is told otherwise - its manual is explicit that "by
+# default, tcg is used". Left at that, a machine that can virtualise would run
+# x86 on x86 through the interpreter, and the latency measured would be the
+# emulator's rather than this library's. The accelerator is printed next to the
+# fleet, because a latency number without it means nothing.
+ACCEL=tcg
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+    ACCEL=kvm
+fi
+
 stop_fleet() {
     for pid in ${PIDS[@]+"${PIDS[@]}"}; do
         kill "$pid" 2>/dev/null || true
@@ -54,6 +64,7 @@ for id in $(seq 1 "$VM_COUNT"); do
     timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic \
+        -accel "$ACCEL" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
         -append "console=ttyS0 root=/dev/ram rdinit=/init so2.vm_id=$id" \
         -netdev socket,id=net0,mcast="$MCAST" \
@@ -62,7 +73,7 @@ for id in $(seq 1 "$VM_COUNT"); do
         -serial "file:$LOGS/vm$id.log" -monitor none &
     PIDS+=($!)
 done
-echo "fleet: $VM_COUNT vehicles running on $MCAST"
+echo "fleet: $VM_COUNT vehicles running on $MCAST, accelerator $ACCEL"
 
 unfinished=0
 for index in "${!PIDS[@]}"; do

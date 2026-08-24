@@ -338,6 +338,13 @@ antes de o veículo desligar —, daí 357 em vez de 360.
 | QEMU | 6.2.0 |
 | Compilação do guest | `x86_64-linux-gnu-g++ 11.4` (cross), `-O2 -static` |
 
+**O acelerador sai ao lado do número, e o motivo é este.** O QEMU **emula por padrão** — o manual
+dele é textual: *"By default, tcg is used"*. Um lançador que não pede nada roda x86 sobre x86 pelo
+interpretador mesmo numa máquina x86 nativa, e o número medido passa a ser o do emulador. O
+`run-fleet.sh` pede `kvm` quando `/dev/kvm` está disponível e cai para `tcg` quando não está, e
+**imprime qual dos dois usou** na linha da frota. Um número de latência sem essa palavra ao lado não
+quer dizer nada.
+
 **A conclusão honesta, e ela é curta: este número não se transfere.** A dispersão vem do ambiente,
 não da biblioteca — as sete execuções acima vão de **6,8 a 13,4 ms**, e as duas piores são
 exatamente as que rodaram com a máquina ocupada.
@@ -533,7 +540,9 @@ Registrados porque ele pergunta, e porque esconder é pior.
 3. **A latência não é conclusível deste ambiente de desenvolvimento** — §8.3. **Pendência antes de
    submeter:** rodar `make` limpo uma vez num **Linux x86_64 nativo** (sem `CXX=`, porque lá o `g++`
    padrão já produz x86-64) e usar **esse** número, com o ambiente ao lado, no relatório e no slide.
-   Se lá também passar do alvo, aí sim há o que otimizar — e só então.
+   A linha da frota tem de dizer `accelerator kvm`: com `tcg` a medição continua sendo a do
+   emulador, mesmo num host x86, e não vale para o alvo. Se com KVM também passar do alvo, aí sim há
+   o que otimizar — e só então.
 4. **Nenhuma barreira explícita de prontidão antes de o emissor transmitir.** As cinco VMs sobem
    juntas e ninguém espera ninguém. Não há `sleep` — que é o que ele penaliza. A defasagem de boot
    e a perda de quadro produzem o mesmo sintoma num total, e por isso o teste separa as duas coisas:
