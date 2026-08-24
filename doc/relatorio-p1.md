@@ -23,7 +23,7 @@ O que existe no repositório:
 
 | Pedido | Onde |
 |---|---|
-| 5 veículos, cada um uma VM QEMU | `tests/run-fleet.sh:37-48` (`SO2_VM_COUNT`, padrão 5) |
+| 5 veículos, cada um uma VM QEMU | `tests/run-fleet.sh:13` (`SO2_VM_COUNT`, padrão 5), e o laço que os sobe em `:37-48` |
 | Veículo como macro-objeto | `class Vehicle`, `app/vehicle.h:18` |
 | 5 componentes por veículo, cada um um processo POSIX | `app/vehicle.cpp:35-36` (tabela de montagem) e `:65` (`fork`) |
 | Rede virtual privada | barramento multicast do QEMU, `run-fleet.sh:43`, `SO2_MCAST` |
@@ -150,14 +150,15 @@ que sustenta o `Buffer *` atravessando `alloc`/`send`/`update`/`receive`/`free` 
 | 9 | `communicator.h:58` | a thread da aplicação, bloqueada em `updated()`, acorda com o buffer na mão |
 
 É exatamente a cadeia que a aula descreve: *"a minha aplicação observa uma thread, essa thread
-observa um semáforo. O notify chama update, o update coloca o dado numa fila, e dá V no semáforo."*
+observa um semáforo, […] o notify chama update, o update coloca o dado numa fila, e dá V no
+semáforo"*
 
 ---
 
 ## 5. Por que sinal, por que semáforo, e por que ainda existe uma thread
 
 **Por que sinal e não uma thread bloqueada em `recvfrom`.** A proposta exige que os eventos de
-recepção *"sejam imediatamente propagados às camadas superiores"*, e a aula é explícita: *"a
+recepção *"devem ser imediatamente propagados às camadas superiores da pilha de protocolos"*, e a aula é explícita: *"a
 propagação deve ser imediata, e a solução de threads não é imediata (embora seja rápida) → programar
 o kernel para dizer 'quando chegar pacotes do meu tipo, suba um sinal'"*. `O_ASYNC` + `SIGIO` é
 exatamente isso: quem acorda o processo é a interrupção, não um `poll`.
@@ -221,7 +222,7 @@ carrega `vehicle`, `origin` e `port` (`app/component.h:35-42`) —, nunca pela r
 ## 7. Posse do buffer — a premissa, escrita
 
 Regra de hoje: **quem aceita o buffer, libera**. Um buffer que ninguém aceita volta direto ao pool
-(`protocol.h:198`). **A política é a dele, a linha não é inteira dele:** o esboço escreve
+(`protocol.h:198-200`). **A política é a dele, a linha não é inteira dele:** o esboço escreve
 `if(!_observed.notify(buf)) _nic->free(buf);`, e a nossa acrescenta o ramo `notify_all` para o
 broadcast lógico (§10.2). O `if` e o que ele decide continuam sendo os dele.
 
@@ -291,8 +292,9 @@ respostas chegando —, onde o relógio é um só e qualquer deslocamento de ép
 
 ### 8.3 O número, com o ambiente ao lado
 
-**O número sai da execução, não deste documento.** O que segue é o que **este** ambiente de
-desenvolvimento produziu, e ele existe para dar a **dispersão**, não um valor de referência.
+**O número sai da execução, não deste documento.** A tabela abaixo é o registro de sete execuções
+feitas durante o desenvolvimento, e existe para dar a **dispersão**, não um valor de referência:
+o `make` recalcula tudo do zero a cada vez, e é a saída dele que vale.
 
 **Sete execuções do `make` completo, com o código exatamente como está entregue:**
 
@@ -309,7 +311,7 @@ desenvolvimento produziu, e ele existe para dar a **dispersão**, não um valor 
 Valores em milissegundos, ida-e-volta, aquecimento descartado. A coluna `gaps` é a asserção de
 recepção completa: **zero nos 25 componentes, nas sete execuções**. As execuções 6 e 7 rodaram com a
 máquina ocupada por outro trabalho pesado, e é por isso que estão ali: mesmo código, mesmo comando,
-o dobro da média. A execução 7 perdeu três pares na cauda — os últimos `KIND_REPLY` não chegaram
+1,8 e 1,4 vezes a média das outras cinco. A execução 7 perdeu três pares na cauda — os últimos `KIND_REPLY` não chegaram
 antes de o veículo desligar —, daí 357 em vez de 360.
 
 **Ambiente — obrigatório ao lado do número:**
@@ -328,11 +330,10 @@ exatamente as que rodaram com a máquina ocupada.
 
 **A demonstração mais direta disso:** uma execução do **mesmo commit**, num clone limpo, com a
 máquina sob carga pesada, mediu **média de 72,435 ms, p95 de 300,256 ms e máximo de 2098,483 ms** —
-dez vezes a média das outras sete, com o mesmo código e o mesmo comando. O `make` passou igual, com
+**oito vezes** a média das outras sete, com o mesmo código e o mesmo comando. O `make` passou igual, com
 `gaps=0` nos 25 componentes: **a corretude não depende da carga, o número depende inteiramente
-dela**. Uma campanha anterior nesta mesma máquina, com o
-mesmo código, mediu **catorze** execuções com médias de **4,9 a 16,5 ms**. Sob emulação TCG a carga
-da máquina domina o resultado, e **nenhuma afirmação sobre o alvo pode ser derivada daqui**. O número que vale para a avaliação é o de
+dela**. Sob emulação TCG a carga da máquina domina o
+resultado, e **nenhuma afirmação sobre o alvo pode ser derivada daqui**. O número que vale para a avaliação é o de
 uma execução em **Linux x86_64 nativo**, com o ambiente anotado ao lado — é o que falta fazer antes
 de submeter, e está registrado como pendência em §11.3.
 
@@ -393,10 +394,11 @@ Nenhum "imprime aviso e segue".
 **Dois tipos de teste, com direitos diferentes sobre a biblioteca:**
 
 - `tests/run-fleet.sh` é o **teste de aceitação**: roda a aplicação, e a aplicação só nomeia o
-  end-point. Ele assere quatro coisas, e a segunda e a terceira são as que importam: os cinco
-  veículos bootaram o kernel 6.15.5 PREEMPT_RT e desligaram sozinhos com **todos** os componentes
-  terminando limpos; **cada um dos 25 componentes ouviu os 20 componentes remotos**; e **nenhum
-  deles tem buraco na sequência** do que ouviu de cada par. Isso é bem mais forte do que o item 12
+  end-point. São cinco blocos de verificação e oito asserções, e duas delas são as que importam:
+  os cinco veículos bootaram o kernel 6.15.5 PREEMPT_RT, desligaram sozinhos e reportaram todos os
+  componentes terminando limpos; os 25 componentes subiram; **cada um deles ouviu os 20 componentes
+  remotos**; **nenhum tem buraco na sequência** do que ouviu de cada par; nenhum ficou abaixo do
+  piso de volume; e os 25 reportaram. Isso é bem mais forte do que o item 12
   do checklist §9 pede, e é a resposta ao aviso da §8 de que *"one outgoing multicast datagram
   visible on the host is not proof that every guest application processed it"*.
 - `tests/unit-tests.cpp` e `tests/analyze-capture.cpp` testam **a biblioteca**, e por isso **nomeiam
@@ -405,11 +407,13 @@ Nenhum "imprime aviso e segue".
   duas vezes, sobre dois transportes de mentira. Um deles não entrega nada, e serve para o caminho
   de saída: é assim que `NIC::send(Address,…)` — declarado por ele e não usado pelo caminho de dados
   — chega a ser compilado, já que membro de template que ninguém chama nunca é instanciado, e é
-  assim que os contadores de `Statistics` são conferidos. O outro entrega **um** quadro e depois
-  reporta socket vazio, e com ele o caminho de recepção roda de verdade sem socket nenhum: a thread
-  que o `start()` cria, o `drain()` que ela faz, a demultiplexação por EtherType, e o `join` que o
-  destrutor espera. A espera do teste é **limitada**, para um caminho de recepção quebrado reprovar
-  o `make` em vez de travá-lo. O analisador lê o
+  assim que os contadores de transmissão são conferidos. O outro entrega **dois** quadros e depois
+  reporta socket vazio — um deles com um EtherType que ninguém registrou —, e com ele o caminho de
+  recepção roda de verdade sem socket nenhum: a thread que o `start()` cria, o `drain()` que ela
+  faz, a demultiplexação por EtherType **com o quadro que ela tem de recusar**, os três contadores
+  de recepção, e o `join` que o destrutor espera. A espera do teste é **limitada**, para um caminho
+  de recepção quebrado reprovar o `make` em vez de travá-lo. Entre os dois, **os seis contadores de
+  `Statistics` são lidos e conferidos**. O analisador lê o
   formato de fio pelas **mesmas declarações que o escrevem** (`#include "app/component.h"`), para
   não existir uma segunda cópia do layout que possa divergir.
 
@@ -457,7 +461,7 @@ Cada linha aqui foi testada: a forma dele foi compilada, e a mensagem de erro é
 | `Vehicle` e `Component` | o esboço não os declara; os requisitos globais exigem os dois como macro-objetos |
 | Thread de recepção própria da `NIC` | a notificação toma `std::mutex` e `pthread_mutex_lock` **não** é async-signal-safe, então ela não pode rodar no handler. Sancionada por escrito pela Aula Prática §6 |
 | `Address::paddr()` / `port()` | o esboço não dá acessores e o comentário dele acessa `to.paddr` direto. Testamos trocar por `friend class Protocol<NIC>`: a biblioteca compila, mas o teste unitário deixa de compilar porque lê `Address::BROADCAST.port()`. Como não substituem nada dele, ficam |
-| `Protocol::Header` com `from`/`to`/`size` | ele só escreve `class Header;`. O tamanho é carregado porque **hardware Ethernet real** enche o quadro até 60 bytes, e o padding é indistinguível de payload (revisão de Ethernet dele, p. 42: *"Padding: minimum payload of 46 bytes"*). Neste barramento emulado não há padding, mas a biblioteca não pode depender disso |
+| `Protocol::Header` com `from`/`to`/`size` | ele só escreve `class Header;`. O tamanho é carregado porque **hardware Ethernet real** enche o quadro até 60 bytes, e o padding é indistinguível de payload (revisão de Ethernet dele, p. 43: *"Padding: minimum payload of 46 bytes"*). Neste barramento emulado não há padding, mas a biblioteca não pode depender disso |
 | `Buffer::busy()` | ele escreve `Buffer _buffer[BUFFER_SIZE]` e não diz como se aloca; guardar o estado no próprio slot evita um array paralelo |
 | `class Ethernet` inteira | ele escreve só `class Ethernet; // all necessary definitions and formats` |
 | `class Message` inteira | mesma situação: o esboço escreve só `class Message;`. Em P1 ela é `M = {.*}`, um array opaco de bytes, e a biblioteca nunca olha dentro |

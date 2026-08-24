@@ -211,29 +211,34 @@ class Idle_Engine {
 // way to get one - which is exactly what the library's own facade does.
 class Idle_NIC : public NIC<Idle_Engine> {};
 
-// A transport that hands over exactly one frame and then reports an empty
-// socket, so the receive side of the real NIC runs without one: the thread that
-// start() creates, the drain it does, the demultiplexing by ethertype, and the
-// join the destructor waits for. Nothing else in this file reaches them.
-class One_Frame_Engine {
+// A transport that hands over two frames and then reports an empty socket, so
+// the receive side of the real NIC runs without one: the thread that start()
+// creates, the drain it does, the demultiplexing by ethertype - including the
+// frame it has to reject - and the join the destructor waits for. Nothing else
+// in this file reaches them. The rejected frame comes first, so by the time the
+// observer is woken the drop has already been counted.
+class Two_Frame_Engine {
  protected:
-    One_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B), _pending(true) {
+    Two_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B), _delivered(0) {
     }
-    ~One_Frame_Engine() {
+    ~Two_Frame_Engine() {
     }
+
+    static const unsigned short FOREIGN_PROTOCOL = 0x88B6;
 
     int send(const void *, unsigned int size) {
         return static_cast<int>(size);
     }
 
     int receive(void *frame, unsigned int size) {
-        if (size < sizeof(Ethernet::Frame) || !_pending.exchange(false)) {
+        unsigned int order = _delivered++;
+        if (size < sizeof(Ethernet::Frame) || order > 1) {
             return -1;
         }
         Ethernet::Frame *arriving = static_cast<Ethernet::Frame *>(frame);
         arriving->header.dst = Ethernet::Address::BROADCAST;
         arriving->header.src = Ethernet::Address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0C);
-        arriving->header.prot = htons(Channel::PROTO);
+        arriving->header.prot = htons(order == 0 ? FOREIGN_PROTOCOL : Channel::PROTO);
         return static_cast<int>(sizeof(Ethernet::Header));
     }
 
@@ -249,11 +254,11 @@ class One_Frame_Engine {
 
  private:
     Ethernet::Address _address;
-    std::atomic<bool> _pending;
+    std::atomic<unsigned int> _delivered;
     Semaphore _event;
 };
 
-class Arrival_NIC : public NIC<One_Frame_Engine> {
+class Arrival_NIC : public NIC<Two_Frame_Engine> {
  public:
     using NIC::start;
 };
@@ -300,7 +305,11 @@ void the_receive_thread_delivers_what_was_already_queued() {
         check(arrived->size() == sizeof(Ethernet::Header), "with the length it arrived with");
         nic.free(arrived);
     }
-    check(nic.statistics().rx_packets.load() == 1, "and the NIC counted one frame in");
+    check(nic.statistics().rx_packets.load() == 2 &&
+                  nic.statistics().rx_bytes.load() == 2 * sizeof(Ethernet::Header),
+          "the NIC counted both frames in");
+    check(nic.statistics().rx_dropped.load() == 1,
+          "and counted the one whose ethertype nobody had attached for");
 
     nic.detach(&observer, Channel::PROTO);
     // Leaving this scope destroys the NIC, which stops the thread and joins it.

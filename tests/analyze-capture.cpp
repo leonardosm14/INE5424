@@ -53,6 +53,7 @@ struct Layout {
     unsigned int ours = 0;
     unsigned int not_broadcast = 0;
     unsigned int malformed = 0;
+    unsigned int misaddressed = 0;
     unsigned int addressed_by_ip = 0;
     std::map<std::string, unsigned int> sources;
 };
@@ -147,6 +148,14 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     Payload payload;
     std::memcpy(&payload, frame + sizeof(Ethernet::Header) + sizeof(Channel::Header),
                 sizeof(payload));
+
+    // The launcher gives vehicle N the address 02:00:00:00:00:N, and the guest
+    // reads its own from the interface. So the last byte of the source address
+    // has to be the vehicle the message says it came from: that is what ties the
+    // identity the application uses to the one that went on the wire.
+    if (ethernet.src.bytes()[Ethernet::ADDRESS_SIZE - 1] != payload.vehicle) {
+        ++layout->misaddressed;
+    }
 
     // Only the vehicle that sent a frame sees it twice, so the first repetition
     // names the owner of this capture and nothing after it can change that.
@@ -316,6 +325,13 @@ int main(int argc, char *argv[]) {
     if (layout.addressed_by_ip != 0) {
         std::fprintf(stderr, "analyze-capture: %u frames carried IPv4 or ARP\n",
                      layout.addressed_by_ip);
+        return 1;
+    }
+    if (layout.misaddressed != 0) {
+        std::fprintf(stderr,
+                     "analyze-capture: %u frames came from an address that is not the one of the "
+                     "vehicle the message says sent them\n",
+                     layout.misaddressed);
         return 1;
     }
     // Every capture records the whole bus, so this is the set of addresses that
