@@ -162,17 +162,17 @@ classDiagram
     direction LR
 
     class Network_Interface {
-        <<so2.h>>
+        <<stack.h>>
     }
     class Channel {
-        <<so2.h>>
+        <<stack.h>>
         +Channel(nic)
     }
     class Endpoint {
-        <<so2.h: typedef>>
+        <<stack.h: typedef>>
     }
-    class so2 {
-        <<lib/include/so2.h>>
+    class Stack {
+        <<lib/include/stack.h>>
         +channel() Channel*
         +local(port) Address
     }
@@ -205,7 +205,7 @@ classDiagram
     Network_Interface --|> NIC : especializa para instanciar
     Channel --|> Protocol : especializa para instanciar
     Endpoint ..> Channel : Communicator~Channel~
-    so2 ..> Channel : monta a pilha, uma por processo
+    Stack ..> Channel : monta a pilha, uma por processo
 
     Vehicle ..> Component : fork, 1 processo por componente
     Vehicle *-- Endpoint : o veiculo tambem e um agente
@@ -216,7 +216,7 @@ classDiagram
     Fusor --|> Component
     Component *-- Endpoint
 
-    note for so2 "a aplicacao inclui SO este header.<br/>nao nomeia camada nenhuma abaixo do end-point"
+    note for Stack "a aplicacao inclui SO este header.<br/>nao nomeia camada nenhuma abaixo do end-point"
     note for Vehicle "abre o end-point SO depois do fork:<br/>antes dele os filhos herdariam o socket,<br/>o dono do SIGIO e o once_flag do pai"
     note for Network_Interface "NIC e Protocol tem construtor PROTEGIDO:<br/>especializar e a unica forma de instanciar,<br/>e e por isso que a fachada existe"
 ```

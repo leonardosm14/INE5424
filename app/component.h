@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <random>
 
-#include "lib/include/so2.h"
+#include "lib/include/stack.h"
 
 // One port per role, identical on every vehicle, so any vehicle can address any
 // component of any other without looking anything up.

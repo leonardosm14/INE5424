@@ -13,7 +13,7 @@ IMAGE := $(BUILD)/initramfs.cpio
 UNIT_TESTS := $(BUILD)/unit-tests
 ANALYZER := $(BUILD)/analyze-capture
 
-SOURCES := app/vehicle.cpp app/component.cpp lib/source/engine.cpp lib/source/so2.cpp
+SOURCES := app/vehicle.cpp app/component.cpp lib/source/engine.cpp lib/source/stack.cpp
 HEADERS := $(shell find app lib/include -name '*.h')
 
 # A rule that dies half way leaves a truncated target with a fresh timestamp,

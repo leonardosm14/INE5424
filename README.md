@@ -30,7 +30,7 @@ Other targets: `make app`, `make image`, `make fleet`, `make latency`, `make cle
 
 ```
 app/     the vehicle application: Vehicle, Component and its five roles
-lib/     the communication library; an application includes only lib/include/so2.h
+lib/     the communication library; an application includes only lib/include/stack.h
 tests/   the fleet test, the unit tests and the capture analysis
 scripts/ builds the initramfs the VMs boot
 doc/     the report and the diagrams

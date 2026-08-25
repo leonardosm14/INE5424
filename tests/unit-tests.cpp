@@ -23,7 +23,7 @@
 #include <thread>
 #include <vector>
 
-#include "lib/include/so2.h"
+#include "lib/include/stack.h"
 #include "lib/include/utils/list.h"
 
 namespace {

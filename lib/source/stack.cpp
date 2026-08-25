@@ -1,11 +1,11 @@
 /**
- * so2.cpp
+ * stack.cpp
  * INE5424
  *
  * Copyright (c) 2026. All rights reserved.
  */
 
-#include "lib/include/so2.h"
+#include "lib/include/stack.h"
 
 namespace {
 

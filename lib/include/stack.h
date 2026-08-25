@@ -1,5 +1,5 @@
 /**
- * so2.h
+ * stack.h
  * INE5424
  *
  * The library's entry point, and the only header an application includes. It
@@ -10,8 +10,8 @@
  * Copyright (c) 2026. All rights reserved.
  */
 
-#ifndef SO2_H_
-#define SO2_H_
+#ifndef STACK_H_
+#define STACK_H_
 
 #include "lib/include/communicator.h"
 #include "lib/include/engine.h"
@@ -50,4 +50,4 @@ Channel *channel();
 // which is the library's business and not the application's.
 Address local(Port port);
 
-#endif  // SO2_H_
+#endif  // STACK_H_

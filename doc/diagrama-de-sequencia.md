@@ -107,26 +107,26 @@ perguntou, o deslocamento de época cancela.
 ```mermaid
 sequenceDiagram
     autonumber
-    participant So2 as so2.cpp (fachada)
+    participant Stack as stack.cpp (fachada)
     participant Nic as NIC
     participant Eng as Engine
     participant Pro as Protocol
     participant Com as Communicator
 
     rect rgb(238, 246, 238)
-    Note over So2,Com: subida — a ordem importa
-    So2->>Nic: constroi Network_Interface
+    Note over Stack,Com: subida — a ordem importa
+    Stack->>Nic: constroi Network_Interface
     Nic->>Eng: socket(AF_PACKET, ..., 0x88B5), bind, SIOCGIFHWADDR
     Eng->>Eng: instala o handler ANTES de ligar O_ASYNC<br/>(a acao default de SIGIO e terminar o processo)
-    So2->>Pro: constroi Channel(&nic)
+    Stack->>Pro: constroi Channel(&nic)
     Pro->>Nic: attach(this, PROTO)
-    So2->>Nic: SO AGORA start(), com a pilha inteira montada  :so2.cpp:22
+    Stack->>Nic: SO AGORA start(), com a pilha inteira montada  :stack.cpp:22
     Note over Nic: no construtor a thread drenaria com a lista de<br/>observadores vazia. dentro do attach ela estaria<br/>rodando com o construtor de Channel inacabado
     Com->>Pro: attach(this, porta do papel)
     end
 
     rect rgb(250, 240, 238)
-    Note over So2,Com: descida — o inverso, e sem sleep
+    Note over Stack,Com: descida — o inverso, e sem sleep
     Com->>Pro: stop(): detach primeiro, depois libera o leitor
     Com->>Pro: ~Communicator: detach
     Pro->>Nic: ~Protocol: detach(this, PROTO)
