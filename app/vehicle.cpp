@@ -23,9 +23,9 @@
 
 namespace {
 
-// Readings published by each component before it reports and leaves. With five
-// components on each of five vehicles this yields a few hundred paired
-// request/response samples, enough to discard the warm-up and still measure.
+// How many readings each component publishes before reporting and leaving.
+// Five components on five vehicles gives a few hundred request/response pairs,
+// enough to throw away the warm-up and still have something to measure.
 constexpr unsigned int MESSAGES = 20;
 
 typedef std::unique_ptr<Component> (*Assembly)(unsigned int);
@@ -35,17 +35,16 @@ std::unique_ptr<Component> assemble(unsigned int vehicle) {
     return std::unique_ptr<Component>(new T(vehicle));
 }
 
-// One entry, one process: which specialisation of Component each child becomes.
+// One entry per process: which kind of Component each child turns into.
 const Assembly ASSEMBLY[] = {&assemble<Sensor>, &assemble<Powertrain>, &assemble<ECU>,
                              &assemble<Actuator>, &assemble<Fusor>};
 
 constexpr unsigned int COMPONENTS = sizeof(ASSEMBLY) / sizeof(*ASSEMBLY);
 
-// The vehicle is the virtual machine, so when it is done the machine stops -
-// that is what lets the fleet test wait on the QEMU processes themselves instead
-// of watching their console output. Guarded by the boot parameter our own
-// launcher passes, so running this binary anywhere else can never power a
-// machine off.
+// The vehicle is the machine, so when it finishes the machine goes down. That
+// is what lets the fleet test wait on the QEMU processes instead of scraping
+// their console. Guarded by the boot parameter our launcher passes, so running
+// this binary anywhere else can never power anything off.
 bool booted_as_vehicle() {
     std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
     if (cmdline == nullptr) {
@@ -68,10 +67,10 @@ int Vehicle::run() {
     for (unsigned int index = 0; index < COMPONENTS; ++index) {
         child[index] = fork();
         if (child[index] == 0) {
-            // exit() and not _exit(): the stack of this component is built on
-            // function-local statics, and only exit() destroys them - stopping
-            // the receive thread and closing the socket. Nothing is buffered at
-            // this point, so flushing an inherited buffer cannot duplicate output.
+            // exit() rather than _exit(): this component's stack lives in
+            // function-local statics and only exit() destroys them, which stops
+            // the receive thread and closes the socket. Nothing is buffered
+            // here, so flushing an inherited buffer cannot duplicate output.
             std::exit(run_component(index));
         }
         if (child[index] < 0) {
@@ -82,27 +81,25 @@ int Vehicle::run() {
         ++started;
     }
 
-    // Only now, and never before the fork: this process's socket, the owner the
-    // kernel records for its SIGIO and the flag saying its receive thread is up
-    // would all be inherited by every child, and no child would start a receive
-    // thread of its own.
+    // Only now, never before the fork. The socket, the SIGIO owner the kernel
+    // records for it, and the flag saying the receive thread is up would all be
+    // inherited by every child, and no child would start a thread of its own.
     unsigned int peers = 0;
     if (complete) {
         try {
             peers = announce();
         } catch (const std::exception &error) {
-            // The same treatment the children get. Without it a socket that
-            // cannot be opened aborts this process, the children already forked
-            // are never waited for, and the machine never powers itself off:
-            // the fleet would sit there until the timeout kills it, blaming the
-            // wrong thing.
+            // Same treatment the children get. Without it, a socket that fails
+            // to open aborts this process, the children already forked are never
+            // waited for, and the machine never powers off. The fleet would then
+            // hang until the timeout kills it, blaming the wrong thing.
             std::fprintf(stderr, "vm%u: %s\n", _id, error.what());
             complete = false;
         }
     }
 
-    // The components already created are waited for even when the fork of a
-    // later one failed: leaving them running would outlive the vehicle.
+    // Wait for the components already started even if a later fork failed,
+    // otherwise they outlive the vehicle.
     int failures = complete ? 0 : 1;
     for (unsigned int index = 0; index < started; ++index) {
         int status = 0;
@@ -116,10 +113,9 @@ int Vehicle::run() {
     return failures == 0 ? 0 : 1;
 }
 
-// Publishes this vehicle's presence and listens for the other vehicles doing the
-// same, on the very API the components use: the same Endpoint, the same
-// Message, the same broadcast. Like every other agent, it names no layer below
-// its own end-point.
+// Announces this vehicle and listens for the others doing the same, over the
+// same API the components use: same Endpoint, same Message, same broadcast.
+// Like any other agent, it names no layer below its own end-point.
 unsigned int Vehicle::announce() {
     Endpoint endpoint(channel(), local(PORT_VEHICLE));
 
@@ -156,7 +152,7 @@ unsigned int Vehicle::announce() {
     }
 
     endpoint.stop();
-    listener.join();  // nothing else touches `heard`, and this is where it settles
+    listener.join();  // nothing else touches `heard`, so it is final after this
 
     unsigned int count = 0;
     for (unsigned int bit = 0; bit < 32; ++bit) {

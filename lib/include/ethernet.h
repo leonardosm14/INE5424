@@ -51,10 +51,11 @@ class Ethernet {
         unsigned char _bytes[ADDRESS_SIZE];
     };
 
-    // Wire header: destination/source MAC addresses plus the ethertype used to
-    // demultiplex frames to the protocol interested in them. The static
-    // assertions below are the layout guarantee: a packed attribute would be
-    // ignored here anyway, since Address has constructors.
+    // Wire header: destination and source MAC, then the ethertype that says
+    // which protocol the frame belongs to. Two six-byte arrays and a 16-bit
+    // field pack tight on their own, so there is no padding for an attribute to
+    // remove; the assertions at the bottom of the file are what hold the layout
+    // to the fourteen bytes Ethernet expects.
     struct Header {
         Address dst;
         Address src;

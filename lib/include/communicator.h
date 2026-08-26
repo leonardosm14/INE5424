@@ -2,10 +2,11 @@
  * communicator.h
  * INE5424
  *
- * The communication end-point the application sees, and the only class of this
- * library it needs. It observes the protocol on its own port and sleeps on a
- * semaphore until a message for it arrives, so reception never needs a
- * rendezvous with the sender.
+ * The end-point the application sees. It observes the protocol on its own port
+ * and sleeps on a semaphore until something arrives for it, so receiving never
+ * has to be arranged with the sender beforehand. With Message, Port and the
+ * channel() and local() of stack.h, it is the whole surface an application
+ * touches.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -36,18 +37,19 @@ class Communicator
         Channel::detach(this, _address);
     }
 
-    // Every message goes to the link-layer broadcast address: who should act on
-    // it is decided above, never by the network.
+    // Everything goes to the link-layer broadcast address. Who acts on a message
+    // is decided above this layer, never by the network.
     bool send(const Message *message) {
         return (_channel->send(_address, Channel::Address::BROADCAST, message->data(),
                                message->size()) > 0);
     }
 
-    // Leaves the protocol first, so nothing else is delivered here, and only
-    // then releases the reader: what is already queued is still drained by it,
-    // and no buffer is left held by an end-point that stopped reading. It is a
-    // one-way door: a receive() after it would wait for a release that is not
-    // coming again.
+    // Detaches first so nothing more is delivered here, then posts the semaphore
+    // once. What was already queued still comes out of receive() normally, and
+    // the extra post is what makes the call after the last of them return false
+    // instead of blocking. No buffer stays stuck in an end-point that stopped
+    // reading. There is no way back: an end-point that reads past that false
+    // would block for good.
     void stop() {
         _channel->detach(this, _address);
         Observer::stop();
@@ -59,13 +61,13 @@ class Communicator
             if (buf == nullptr) {
                 return false;  // released by Concurrent_Observer::stop()
             }
-            // The protocol reports who sent it, and this end-point drops it: an
-            // end-point uses no explicit addressing, so identifying the origin is
-            // the message's own business.
+            // The protocol reports the sender and this end-point throws it
+            // away. End-points carry no explicit addressing, so identifying the
+            // origin is the message's own job.
             Address from;
             int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
             if (size < 0) {
-                continue;  // a packet this end-point cannot read is not an end of stream
+                continue;  // unreadable packet, not the end of the stream
             }
             message->size(size);
             return true;
@@ -73,10 +75,9 @@ class Communicator
     }
 
  private:
-    // Written by the specification, and this is the notification entry point:
-    // the protocol's observed calls it, and it forwards to the queueing update
-    // the specification writes in Concurrent_Observer. `override` is what makes
-    // the compiler prove the two still line up.
+    // The specification writes this, and it is where a notification lands: the
+    // protocol's observed calls it and it forwards to the queueing update in
+    // Concurrent_Observer. `override` makes the compiler check the two match.
     void update(typename Channel::Observed *, typename Channel::Observer::Observing_Condition c,
                 Buffer *buf) override {
         Observer::update(c, buf);  // releases the thread waiting for data

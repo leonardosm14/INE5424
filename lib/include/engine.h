@@ -2,12 +2,10 @@
  * engine.h
  * INE5424
  *
- * Transport for the NIC: an AF_PACKET raw socket carrying complete Ethernet
- * frames, plus the asynchronous arrival notification. The kernel raises SIGIO
- * when a frame of our ethertype arrives; the handler only posts a semaphore,
- * which is the one thread-synchronisation primitive signal-safety(7) lists, and
- * the NIC's receive thread does the work - notifying takes a mutex, and
- * pthread_mutex_lock is not on that list.
+ * Transport for the NIC: an AF_PACKET raw socket carrying whole Ethernet frames,
+ * plus the arrival notification. The kernel raises SIGIO when a frame of our
+ * ethertype shows up, the handler posts a semaphore and nothing else, and the
+ * NIC's receive thread does the actual work.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -27,11 +25,9 @@ class Engine {
 
     int send(const void *frame, unsigned int size);
 
-    // Returns the size of the next frame from a peer, 0 when the socket has
-    // nothing pending, and -1 when the socket itself failed. Frames this host
-    // put on the wire are dropped here, which is the single point every incoming
-    // frame passes through before any layer above is told about it - and
-    // therefore where a range criterion would go.
+    // Size of the next frame from a peer, 0 when the socket is empty, -1 when
+    // the socket failed. Frames this host sent are dropped here. Every incoming
+    // frame passes through this one point, so a range check would go here.
     int receive(void *frame, unsigned int size);
 
     const Ethernet::Address &address() const;

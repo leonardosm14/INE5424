@@ -2,11 +2,9 @@
  * semaphore.h
  * INE5424
  *
- * Counting semaphore over POSIX sem_t, with the p()/v() names the project's API
- * specification uses. sem_post() is the only thread-synchronisation primitive
- * that signal-safety(7) lists as async-signal-safe - sem_wait() and the whole
- * pthread_mutex family are absent - which is why the SIGIO handler can use it to
- * hand work over to a thread.
+ * Counting semaphore over POSIX sem_t, named p() and v() after the API
+ * specification. It wraps sem_t and not a mutex because sem_post is
+ * async-signal-safe, and the SIGIO handler has to call it.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -18,13 +16,9 @@
 
 #include <cerrno>
 
-// The only returns the library does not check, while the Engine checks all six
-// of its syscalls. The asymmetry is deliberate: none of these three can fail
-// here. sem_init rejects an initial value above SEM_VALUE_MAX, and every
-// semaphore in the project is built with the default 0; sem_post fails only when
-// the count would pass that same ceiling, which POSIX floors at 32767 against a
-// queue bounded at 64; sem_destroy only for a semaphore never initialised.
-// sem_wait is the one that does fail in practice, on EINTR, and p() handles it.
+// sem_init, sem_post and sem_destroy go unchecked. None of them can fail the
+// way this project uses them: every semaphore is built with 0, and the counts
+// stay in the tens, nowhere near SEM_VALUE_MAX.
 class Semaphore {
  public:
     explicit Semaphore(unsigned int value = 0) {
@@ -38,8 +32,8 @@ class Semaphore {
     Semaphore(const Semaphore &) = delete;
     Semaphore &operator=(const Semaphore &) = delete;
 
-    // A signal delivered to the blocked thread returns EINTR without consuming a
-    // unit, so the wait has to be resumed rather than treated as an acquisition.
+    // A signal delivered to the blocked thread returns EINTR without taking a
+    // unit, so resume the wait instead of treating it as an acquisition.
     void p() {
         while (sem_wait(&_semaphore) == -1 && errno == EINTR) {
         }

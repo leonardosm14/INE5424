@@ -28,8 +28,8 @@ static_assert(std::atomic<Engine *>::is_always_lock_free,
 std::atomic<Engine *> Engine::_instance{nullptr};
 
 Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
-    // Binding the socket to our own ethertype makes the kernel discard every
-    // other frame - the guest's own IPv6, ARP - before it ever wakes us up.
+    // Bound to our own ethertype, so the kernel drops everything else, the
+    // guest's own IPv6 included, before waking this process.
     _socket = socket(AF_PACKET, SOCK_RAW, htons(Traits<Engine>::PROTOCOL));
     if (_socket == -1) {
         throw std::runtime_error("failed to create the raw socket");
@@ -65,17 +65,17 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
             throw std::runtime_error("failed to install the SIGIO handler");
         }
 
-        // One engine per process, because the handler has one process-wide
-        // semaphore to hand the frame over to. A second transport arrives with
-        // the next stage, and with it a table indexed by descriptor.
+        // One engine per process: the handler has a single process-wide
+        // semaphore to hand the frame over to. Stage 2 brings a second
+        // transport, and with it a table indexed by descriptor.
         Engine *unclaimed = nullptr;
         if (!_instance.compare_exchange_strong(unclaimed, this)) {
             throw std::runtime_error("this process already has a socket engine");
         }
 
-        // Only now, with a handler in place and the engine reachable from it:
-        // until then the default action for SIGIO is to terminate the process,
-        // and a peer already on the bus can deliver one at any moment.
+        // Only now, with the handler installed and the engine reachable from
+        // it. Until then SIGIO would terminate the process, and a peer already
+        // talking on the bus can trigger one at any moment.
         int flags = fcntl(_socket, F_GETFL);
         if (flags < 0 || fcntl(_socket, F_SETOWN, getpid()) < 0 ||
             fcntl(_socket, F_SETFL, flags | O_ASYNC) < 0) {
@@ -89,14 +89,12 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
 }
 
 Engine::~Engine() {
-    // Disarm before the semaphore the handler posts to goes away: the socket
-    // leaves asynchronous mode, then SIGIO is ignored. F_SETOWN aimed the signal
-    // at the process, and signal(7) says a process-directed signal reaches "any
-    // one of the threads that does not currently have the signal blocked" - this
-    // one included, so a pending SIGIO can be delivered inside this destructor.
-    // The order below is what makes that harmless: until SIG_IGN takes effect
-    // the handler still finds _instance pointing here, and _event is still alive
-    // because member destructors only run after this body returns.
+    // Disarm before the semaphore the handler posts to disappears: drop
+    // O_ASYNC first, then ignore SIGIO. F_SETOWN aimed the signal at the
+    // process, so a pending one can still land inside this destructor. The order
+    // below keeps that harmless: until SIG_IGN takes hold the handler still
+    // finds _instance pointing here, and _event outlives this body because
+    // members are destroyed only after it returns.
     int flags = fcntl(_socket, F_GETFL);
     if (flags != -1) {
         fcntl(_socket, F_SETFL, flags & ~O_ASYNC);
@@ -131,17 +129,17 @@ int Engine::receive(void *frame, unsigned int size) {
     for (;;) {
         int received = recvfrom(_socket, frame, size, MSG_DONTWAIT, nullptr, nullptr);
         if (received == -1) {
-            // An empty socket is the ordinary end of a drain; anything else is a
-            // fault, and the layer above acts differently on the two. EINTR is
-            // not among the possibilities: the read never blocks, so the kernel
-            // has nothing to interrupt.
+            // An empty socket is how a drain normally ends; anything else is a
+            // fault, and the layer above treats the two differently. EINTR
+            // cannot happen: the read never blocks, so there is nothing to
+            // interrupt.
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
         }
         if (static_cast<unsigned int>(received) < sizeof(Ethernet::Header)) {
             continue;
         }
-        // QEMU's multicast bus echoes a broadcast back to its own sender as an
-        // ordinary incoming frame, which no kernel flag distinguishes.
+        // QEMU's multicast bus echoes a broadcast back to whoever sent it, as
+        // an ordinary incoming frame that no kernel flag sets apart.
         if (static_cast<const Ethernet::Header *>(frame)->src == _address) {
             continue;
         }
@@ -158,8 +156,8 @@ void Engine::signal_event() {
 }
 
 void Engine::handle_sigio(int) {
-    // signal-safety(7) requires a handler to leave errno as it found it: the
-    // interrupted code may be between a failed syscall and its errno test.
+    // A handler has to leave errno as it found it: the code it interrupted may
+    // be sitting between a failed syscall and the test of errno.
     int saved = errno;
     Engine *engine = _instance.load();
     if (engine != nullptr) {

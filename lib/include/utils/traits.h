@@ -2,8 +2,8 @@
  * traits.h
  * INE5424
  *
- * Per-class configuration constants, referenced by name so each class can
- * pick up its own settings (e.g. NIC's buffer pool size)
+ * Per-class configuration constants, looked up by type so each class reads its
+ * own settings (the NIC its pool sizes, the Protocol its ethertype).
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -23,6 +23,9 @@ class NIC;
 template <typename NIC>
 class Protocol;
 
+// Two halves rather than one pool, so a burst of arrivals cannot leave the
+// sending side with nothing. The size bounds how many frames can sit between
+// the drain and the reader; stack.h asserts an end-point queue holds the lot.
 template <typename Engine>
 struct Traits<NIC<Engine>> {
     static const unsigned int SEND_BUFFERS = 16;
@@ -31,20 +34,24 @@ struct Traits<NIC<Engine>> {
 
 template <typename NIC>
 struct Traits<Protocol<NIC>> {
-    // IANA's IEEE 802 Numbers registry reserves 88B5 as "IEEE Std 802 - Local
-    // Experimental Ethertype", which is what an in-house protocol is meant to use.
+    // IANA's IEEE 802 registry reserves 88B5 and 88B6 as local experimental
+    // ethertypes, for in-house protocols like this one. The unit tests use the
+    // other one as the number nobody registered for.
     static const unsigned short ETHERNET_PROTOCOL_NUMBER = 0x88B5;
 };
 
 template <>
 struct Traits<Engine> {
     static constexpr const char *INTERFACE = "eth0";
-    // The socket is bound to the ethertype of the protocol running above it, so
-    // the kernel drops everything else before waking this process up.
+    // The socket binds to this, so the kernel drops every other ethertype
+    // before the process is woken.
     static const unsigned short PROTOCOL =
             Traits<Protocol<NIC<Engine>>>::ETHERNET_PROTOCOL_NUMBER;
 };
 
+// The payload the application sends today is 13 bytes. 64 leaves room for the
+// timestamp and coordinates the next stages add, and stays far below the MTU,
+// which is what keeps messages from ever being fragmented.
 template <>
 struct Traits<Message> {
     static const unsigned int MAX_SIZE = 64;

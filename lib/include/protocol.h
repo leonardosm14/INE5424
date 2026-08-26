@@ -2,10 +2,19 @@
  * protocol.h
  * INE5424
  *
- * Protocol<NIC>: the layer that turns Ethernet addresses into logical ones. An
- * address is {MAC of the vehicle, port of the component}, which every vehicle
- * can form for every other without asking anyone. It observes the NIC by
- * ethertype and is itself observed by the communicators, by port.
+ * Protocol<NIC> turns Ethernet addresses into logical ones. An address is
+ * {vehicle MAC, component port}, which any vehicle can build for any other
+ * without looking anything up. It observes the NIC by ethertype, and the
+ * communicators observe it by port.
+ *
+ * The observed list is static, as the specification writes it. The NIC pointer
+ * was made static to match, because the send/receive/attach/detach entry points
+ * the specification declares are static and have to reach it; that is also why
+ * the constructor assigns it in the body where the specification uses an
+ * initialiser list. Two protocols of the same type in one process therefore
+ * share both. The general unit test gets around that by giving each of its
+ * hosts a different engine type, which yields a different Protocol type with
+ * its own statics.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -32,8 +41,7 @@ class Protocol : private NIC::Observer {
     typedef unsigned short Port;
 
     static const Port PORT_NONE = 0;
-    // Logical broadcast: a message addressed here reaches every communicator,
-    // whatever port it registered for.
+    // Logical broadcast: reaches every communicator, whatever port it took.
     static const Port PORT_ANY = 0xFFFF;
 
     typedef Concurrent_Observer<Buffer, Port> Observer;
@@ -53,11 +61,10 @@ class Protocol : private NIC::Observer {
         operator bool() const {
             return (_paddr != Physical_Address() || _port != PORT_NONE);
         }
-        // const, and his signature otherwise. Without it the operator is not
-        // viable for a const operand, resolution falls back on the conversion
-        // to bool - which is const - and two different addresses compare equal
-        // with no warning at all. Measured: `const Address a(...,7), b(...,9);
-        // a == b` gives true. The const is the only change to his line.
+        // The specification's signature plus const. Without const this is not
+        // viable for a const operand, overload resolution falls back on the
+        // conversion to bool, and two different addresses compare equal with no
+        // warning at all.
         bool operator==(Address a) const {
             return (_paddr == a._paddr) && (_port == a._port);
         }
@@ -76,9 +83,9 @@ class Protocol : private NIC::Observer {
         Port _port;
     };
 
-    // Ports of both ends plus the payload length. The length is carried and not
-    // deduced from the frame size because real Ethernet hardware pads every
-    // frame up to 60 bytes, and the padding is indistinguishable from payload.
+    // Both ports plus the payload length. The length travels instead of being
+    // derived from the frame size because Ethernet pads short frames to 60
+    // bytes, and the padding looks exactly like payload on the other side.
     class Header {
      public:
         Header() : _from(0), _to(0), _size(0) {
@@ -124,8 +131,8 @@ class Protocol : private NIC::Observer {
         Data _data;
     } __attribute__((packed));
 
-    // What send() and update() rely on when they lay a Packet over the frame's
-    // payload: header first, data right after it, nothing in between.
+    // send() and update() lay a Packet straight over the frame payload, so the
+    // header has to come first with the data right behind it.
     static_assert(sizeof(Header) == 6, "protocol header is three 16-bit fields");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "packet must be header plus data");
 
@@ -166,6 +173,9 @@ class Protocol : private NIC::Observer {
         if (unmarshalled < static_cast<int>(sizeof(Header))) {
             return -1;
         }
+        // A header claiming more payload than arrived is either a truncated
+        // frame or a peer that is not one of ours. Take what is really there
+        // instead of reading past the buffer.
         unsigned int available = unmarshalled - sizeof(Header);
         unsigned int payload = packet.header()->size();
         if (payload > available) {
@@ -195,13 +205,9 @@ class Protocol : private NIC::Observer {
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
         Port to = packet->header()->to();
 
-        // Whoever accepts the buffer releases it, and one nobody accepts comes
-        // straight back to the pool - the line below is his, and it still says
-        // exactly that. It holds with any number of end-points: the reference
-        // the pool took is handed to the first taker, deliver() counts the ones
-        // that match and adds the rest before waking anybody, and the last to
-        // release is the one that returns the slot. Counting afterwards would
-        // let a quick reader free it while the others had not been told yet.
+        // Whoever takes the buffer releases it, and one nobody takes goes
+        // straight back to the pool. Holds for any number of end-points, because
+        // deliver() counts them before waking anybody.
         if (!((to == PORT_ANY) ? _observed.notify_all(to, buf) : _observed.notify(to, buf))) {
             _nic->free(buf);
         }
@@ -209,7 +215,7 @@ class Protocol : private NIC::Observer {
 
     static NIC *_nic;
     // Channel protocols are usually singletons, and this one is: the library
-    // builds a single stack per process and hands it out.
+    // builds one stack per process and hands it out.
     static Observed _observed;
 };
 

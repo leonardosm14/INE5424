@@ -2,11 +2,10 @@
  * component.h
  * INE5424 - P1 (Stage 1)
  *
- * A component of a vehicle - sensor, powertrain, ECU, actuator, fusor - each
- * one a POSIX process with its own communication end-point. Every component
- * publishes its reading periodically; the ECU is the one that acknowledges the
- * readings of other vehicles' sensors, and it is that request/response pair the
- * latency measurement is taken from.
+ * A component of a vehicle: sensor, powertrain, ECU, actuator or fusor, each a
+ * POSIX process with its own end-point. They all publish a reading on a period.
+ * The ECU also answers the sensor readings of other vehicles, and that
+ * question/answer pair is what the latency measurement is taken from.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -21,8 +20,11 @@
 
 #include "lib/include/stack.h"
 
-// One port per role, identical on every vehicle, so any vehicle can address any
-// component of any other without looking anything up.
+// One port per role, the same number on every vehicle. Here it serves as the
+// key an end-point registers under and as the sender's identity in the header;
+// every frame still goes to the logical broadcast port. Keeping the numbering
+// uniform is what would let one vehicle form another's address directly, with
+// no lookup, once anything needs to.
 enum Role : Port {
     ROLE_SENSOR = 1,
     ROLE_POWERTRAIN = 2,
@@ -31,9 +33,9 @@ enum Role : Port {
     ROLE_FUSOR = 5
 };
 
-// The payload is opaque to the library: in this stage a message is M = {.*}, so
-// identifying who sent what is the application's job, and it travels in these
-// bytes. Multibyte fields go in network order.
+// The library sees this as opaque bytes, since a message is M = {.*} at this
+// stage. Saying who sent what is the application's job, and it rides in here.
+// Multibyte fields are in network order.
 struct Payload {
     std::uint8_t kind;
     std::uint8_t vehicle;
@@ -43,28 +45,28 @@ struct Payload {
     std::int32_t value;
 } __attribute__((packed));
 
-// Unlike the frame layouts of the library, this one is a plain aggregate, so the
-// attribute really does apply - and the assertion is what says it did.
+// This one is a plain aggregate, unlike the library's frame layouts, so packed
+// really does apply. The assertion is what proves it did.
 static_assert(sizeof(Payload) == 13, "the payload goes to the wire without padding");
 
 enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2, KIND_HELLO = 3 };
 
-// Room for the readings of every component of every vehicle the fleet can have.
+// Room for a reading from every component of every vehicle in the fleet.
 const unsigned int MAX_VEHICLES = 16;
 const unsigned int MAX_ROLES = ROLE_FUSOR + 1;
 
-// The vehicle is an agent in its own right, and it needs a port like any other.
-// It sits past the component roles, so nothing indexes the readings table with
-// it and a vehicle's announcement is never mistaken for a reading.
+// The vehicle is an agent too and needs a port like anyone else. It sits past
+// the component roles so it never indexes the readings table, which keeps an
+// announcement from being counted as a reading.
 const Port PORT_VEHICLE = ROLE_FUSOR + 1;
 
 // One reading, and one announcement, per second.
 const long PERIOD_NS = 1000L * 1000 * 1000;
 
-// An absolute deadline does not drift, unlike sleeping for an interval, and a
-// signal - SIGIO arrives on every frame - costs it nothing: the deadline is
-// still the same on the way back in, which is what the EINTR loop in
-// wait_until() relies on. Both agents that publish periodically use these.
+// An absolute deadline does not drift the way sleeping for an interval does,
+// and a signal costs it nothing, which matters here because SIGIO arrives on
+// every frame: the deadline is unchanged on the way back in, and that is what
+// the EINTR loop in wait_until() counts on. Both periodic agents use these.
 void advance(timespec *deadline, long nanoseconds);
 void wait_until(const timespec &deadline);
 
@@ -74,14 +76,14 @@ class Component {
     virtual ~Component() {
     }
 
-    // Publishes `messages` readings while answering whatever arrives, then
+    // Publishes `messages` readings while answering whatever shows up, then
     // reports what it heard and leaves.
     void run(unsigned int messages);
 
  protected:
     virtual std::int32_t produce() = 0;
 
-    // What this role does with a message from another vehicle. Most roles only
+    // What this role does with a message from another vehicle. Most only
     // listen; the one that answers overrides this.
     virtual void react(const Payload &) {
     }
@@ -104,9 +106,9 @@ class Component {
     void serve();
     void report() const;
 
-    // What was heard from one remote component. The span of sequence numbers is
-    // kept next to the count because a late start and a lost reading look the
-    // same in a total: starting late moves `first`, losing one leaves a hole.
+    // What was heard from one remote component. The span of sequence numbers
+    // sits next to the count because a late start and a lost reading look alike
+    // in a total: booting late moves `first`, a loss leaves a hole.
     struct Source {
         std::uint32_t first;
         std::uint32_t last;
@@ -146,9 +148,9 @@ class Powertrain : public Component {
     }
 };
 
-// The ECU acknowledges the sensor readings of the other vehicles. That pair -
-// one reading, one acknowledgement carrying the same sequence number - is what
-// the capture analysis matches to measure round-trip latency.
+// The ECU answers the sensor readings of the other vehicles. The capture
+// analysis pairs each reading with the answer carrying the same sequence number,
+// and the gap between them is the round-trip latency.
 class ECU : public Component {
  public:
     explicit ECU(unsigned int vehicle) : Component("ecu", ROLE_ECU, vehicle) {

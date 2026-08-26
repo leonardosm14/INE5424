@@ -2,11 +2,11 @@
  * observer.h
  * INE5424
  *
- * The two Observer x Observed pairs the API specification defines.
- * The conditional pair notifies synchronously and is how the NIC demultiplexes
- * frames by ethertype. The concurrent pair decouples the notifier from the
- * observer through a semaphore and a queue, and is how a frame crosses from the
- * receive thread to the application thread blocked in Communicator::receive.
+ * The two Observer x Observed pairs the API specification defines. The
+ * conditional pair notifies synchronously and is how the NIC demultiplexes
+ * frames by ethertype. The concurrent pair puts a queue and a semaphore between
+ * the two sides, and is how a frame crosses from the receive thread to the
+ * application thread sitting in Communicator::receive.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -29,8 +29,8 @@ class Conditional_Data_Observer {
     virtual void update(Conditionally_Data_Observed<T, Condition> *observed, Condition c, T *d) = 0;
 
  protected:
-    // Observers are never owned nor deleted through this interface; a protected
-    // destructor states that instead of paying for a virtual one.
+    // Nothing owns or deletes an observer through this interface, so a
+    // protected destructor says so without paying for a virtual one.
     ~Conditional_Data_Observer() {
     }
 };
@@ -38,6 +38,8 @@ class Conditional_Data_Observer {
 template <typename T, typename Condition>
 class Conditionally_Data_Observed {
  public:
+    // Observers here are protocols, keyed by ethertype, and this stage has one.
+    // The room is for the protocols the later stages layer on top of it.
     static const unsigned int MAX_OBSERVERS = 8;
 
     typedef Conditional_Data_Observer<T, Condition> Observer;
@@ -55,18 +57,14 @@ class Conditionally_Data_Observed {
         _observers.remove(o, c);
     }
 
-    // The notification happens under the same lock as detach(), so an observer
-    // that has left is never called: the layer above destroys its observer as
-    // soon as detach() returns, and frames keep arriving until the very end.
-    // Holding it is safe because the locks on this path are only ever taken
-    // outwards-in - this one, then the one of the layer above, then the buffer
-    // pool - and nothing on it waits for another thread.
-    // One observer per condition, and the loop stops at it. Demultiplexing by
-    // ethertype is 1:1 by design - a protocol owns its number - and this pair
-    // has no holder count to lend a buffer to a second reader the way the
-    // concurrent one does: two of them on the same condition would each release
-    // the same slot. Stopping makes that a stated policy instead of a silent
-    // double release.
+    // Notifying holds the same lock as detach(), so an observer that has left is
+    // never called. It may be destroyed as soon as detach() returns, and frames
+    // keep arriving until then. Safe to hold because this path locks
+    // outwards-in and never waits on another thread.
+    //
+    // The loop stops at the first match: demultiplexing by ethertype is
+    // one-to-one, and this pair has no holder count to share a buffer with a
+    // second reader, so two of them would each free the same slot.
     bool notify(Condition c, T *d) {
         std::lock_guard<std::mutex> lock(_mutex);
         for (auto o = _observers.begin(); o != _observers.end(); ++o) {
@@ -107,6 +105,9 @@ class Concurrent_Observed {
     ~Concurrent_Observed() {
     }
 
+    // Throws rather than returning a code: attaching happens while a process is
+    // building its stack, never on the data path, and an end-point constructor
+    // has nothing useful to do with a failure anyway.
     void attach(Observer *o, C c) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (!_observers.insert(o, c)) {
@@ -123,15 +124,15 @@ class Concurrent_Observed {
         return deliver(c, d, false);
     }
 
-    // Every observer, whatever condition it registered for: the logical
-    // broadcast address of the protocol above resolves to this.
+    // Every observer, whatever condition it took. The protocol's logical
+    // broadcast address ends up here.
     bool notify_all(C c, D *d) {
         return deliver(c, d, true);
     }
 
  private:
-    // Under the lock, for the same reason as the conditional pair: detach() and
-    // the destruction that follows it must not overlap a notification.
+    // Locked for the same reason as the conditional pair: detach(), and the
+    // destruction right behind it, must not overlap a notification.
     bool deliver(C c, D *d, bool everyone) {
         std::lock_guard<std::mutex> lock(_mutex);
         unsigned int takers = 0;
@@ -143,11 +144,10 @@ class Concurrent_Observed {
         if (takers == 0) {
             return false;
         }
-        // The reference the pool took when it handed the buffer out is passed on
-        // to the first taker, so only the extra ones add to the count - and they
-        // are added before anybody is woken. An observer released early would
-        // otherwise read, free, and return the buffer to the pool while the ones
-        // after it in the list had not been told about it yet.
+        // The first taker inherits the reference the pool took, so only the
+        // extra ones add to the count, and they are added before anybody wakes
+        // up. Otherwise an early reader could free the buffer back to the pool
+        // while the observers behind it had not been told yet.
         if (takers > 1) {
             d->hold(takers - 1);
         }
@@ -171,18 +171,16 @@ class Concurrent_Observer {
     typedef D Observed_Data;
     typedef C Observing_Condition;
 
-    // Has to exceed the pool the queued items come from. An insert that failed
-    // would drop the item while still ringing the bell, and the reader would
-    // read nothing and conclude that it had been told to stop.
+    // Must be larger than the pool these items come from, and stack.h asserts
+    // it: a failed insert would drop the item but still post the semaphore, and
+    // the reader would wake to an empty queue and take it for a stop.
     static const unsigned int QUEUE_SIZE = 64;
 
     Concurrent_Observer() : _semaphore(0) {
     }
 
-    // Where a notification arrives. The specification writes this three-argument
-    // form in Communicator and the two-argument one here, and this is what joins
-    // them - the same shape the conditional pair already uses. Without it the
-    // member it declares in Communicator could never be called by anything.
+    // Joins the two signatures the specification uses: three arguments in
+    // Communicator, two here. Without it nothing could call Communicator's.
     virtual void update(Concurrent_Observed<D, C> *, C c, D *d) {
         update(c, d);
     }
@@ -197,9 +195,9 @@ class Concurrent_Observer {
         return _data.remove();
     }
 
-    // Releases a thread blocked in updated(), which then finds no data and can
-    // leave. Only the semaphore is touched: the queue has a single producer, the
-    // notifying thread, and a second one inserting would race it.
+    // Wakes a thread blocked in updated(), which finds no data and can leave.
+    // Only the semaphore is touched: the queue has one producer, the notifying
+    // thread, and inserting here would race it.
     void stop() {
         _semaphore.v();
     }

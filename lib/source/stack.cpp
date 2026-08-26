@@ -16,9 +16,8 @@ struct Stack {
 
 Stack &stack() {
     static Stack stack;
-    // Only here, with the whole stack built. Inside the constructor of Channel
-    // the receive thread would already be able to notify a Protocol whose
-    // most-derived constructor had not finished.
+    // Only here, with the whole stack up. Started any earlier, the receive
+    // thread could notify a Protocol whose constructor had not finished.
     stack.nic.start();
     return stack;
 }

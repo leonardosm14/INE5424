@@ -2,10 +2,10 @@
  * list.h
  * INE5424
  *
- * The two containers the API specification names: Ordered_List, which keeps
- * observers indexed by the condition they registered for, and List, the queue a
- * Concurrent_Observer hands data through. Both have fixed capacity so no
- * allocation happens on the data path.
+ * The two containers the API specification names. Ordered_List holds observers
+ * indexed by the condition they registered for; List is the queue a
+ * Concurrent_Observer hands data through. Both have a fixed capacity, so the
+ * data path never allocates.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -68,9 +68,10 @@ class Ordered_List {
     unsigned int _size;
 };
 
-// Single-producer/single-consumer ring: the receive thread inserts, the
-// application thread removes, and the semaphore next to it counts the items, so
-// no lock is needed between them.
+// Single producer, single consumer ring. The receive thread inserts and the
+// application thread removes; the semaphore beside it does the counting, so the
+// two never need a lock between them. The release store on _tail is what
+// publishes the slot, paired with the acquire load the consumer does on it.
 template <typename T, unsigned int MAX>
 class List {
  public:

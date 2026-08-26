@@ -2,18 +2,18 @@
  * analyze-capture.cpp
  * INE5424 - P1 (Stage 1)
  *
- * Reads the captures QEMU writes for each vehicle and derives the numbers the
- * evaluation asks for. It runs on the host and is the only source of latency:
- * before clocks are synchronised there is no common time base inside the guests.
- * The capture also proves the frame layout, so a run whose frames are malformed
+ * Reads the per-vehicle captures QEMU writes and works out the numbers the
+ * evaluation asks for. It runs on the host, and it is the only place latency can
+ * come from: with clocks unsynchronised there is no common time base inside the
+ * guests yet. It also checks the frame layout, so a run with malformed frames
  * fails the build.
  *
- * The round trip of a vehicle is measured entirely inside that vehicle's own
- * capture - its question going out and the answers coming back - so it needs no
- * assumption about the captures sharing a clock. They do not: filter-dump stamps
- * a frame with that VM's QEMU_CLOCK_VIRTUAL plus a start_ts taken once from
- * mktime(), in whole seconds (net/dump.c), so each capture has an epoch of its
- * own and two of them drift by however far apart their VMs booted.
+ * A vehicle's round trip is measured inside that vehicle's own capture, its
+ * question going out and the answers coming back, so nothing here assumes the
+ * captures share a clock. They do not: filter-dump stamps each frame with that
+ * VM's QEMU_CLOCK_VIRTUAL plus a start_ts taken once from mktime() in whole
+ * seconds, so every capture has its own epoch and two of them sit apart by
+ * however far apart their VMs booted.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -30,21 +30,21 @@
 #include <utility>
 #include <vector>
 
-// The wire format is read through the same declarations that write it, so there
-// is one definition of it and not two that can drift apart.
+// Read through the same declarations that write it, so the layout is defined
+// once instead of twice in two places that can drift.
 #include "app/component.h"
 
 namespace {
 
-// Readings each sensor publishes before its measurements count: the first
-// exchanges pay for page faults and cold caches.
+// Readings each sensor publishes before anything counts. The first exchanges
+// pay for page faults and cold caches.
 const std::uint32_t WARMUP_MESSAGES = 2;
 
 const unsigned int MESSAGE_SIZE =
         sizeof(Ethernet::Header) + sizeof(Channel::Header) + sizeof(Payload);
 
-// Nothing this fleet puts on the bus is larger, so a record claiming more is a
-// damaged file and not a frame.
+// Nothing this fleet sends is bigger, so a record claiming more means a damaged
+// file rather than a frame.
 const std::uint32_t MAX_FRAME = sizeof(Ethernet::Frame);
 
 // What every capture, taken together, has to prove about the frames on the bus.
@@ -58,8 +58,8 @@ struct Layout {
     std::map<std::string, unsigned int> sources;
 };
 
-// A reading published by the sensor of `vehicle`, and - for an answer - which
-// vehicle acknowledged it.
+// A reading published by the sensor of `vehicle`, plus, on an answer, which
+// vehicle sent that answer.
 struct Exchange {
     std::uint8_t vehicle;
     std::uint32_t seq;
@@ -76,11 +76,10 @@ struct Exchange {
     }
 };
 
-// What makes a message unique on the bus, so the second sighting of one can be
-// recognised as the echo of a frame this capture's own vehicle sent. Every field
-// counts: an ECU answers the sensors of four vehicles with the same sequence
-// number, and leaving `origin` out would make those four look like one message
-// seen four times.
+// What makes a message unique on the bus, so a second sighting can be told
+// apart as the echo of a frame this capture's vehicle sent. Every field matters:
+// an ECU answers four vehicles with the same sequence number, and dropping
+// `origin` would collapse those four into one message seen four times.
 typedef std::pair<std::uint64_t, std::uint32_t> Identity;
 
 Identity identity(const Payload &payload) {
@@ -91,9 +90,9 @@ Identity identity(const Payload &payload) {
                     ntohl(payload.seq));
 }
 
-// One capture file. The vehicle it belongs to is the one whose frames appear
-// twice in it - once on the way out and once when the bus echoes them back - and
-// only that vehicle's exchanges are timed here.
+// One capture file. It belongs to the vehicle whose frames show up twice in it,
+// once outbound and once when the bus echoes them back, and only that vehicle's
+// exchanges get timed here.
 struct Capture {
     int owner = -1;
     std::map<Identity, unsigned int> occurrences;
@@ -125,8 +124,8 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     }
     Ethernet::Header ethernet;
     std::memcpy(&ethernet, frame, sizeof(ethernet));
-    // The guest kernel autoconfigures a link-local IPv6 address on its own; what
-    // would mean the application is using guest IP is IPv4 or ARP.
+    // The guest kernel brings up a link-local IPv6 address by itself. IPv4 or
+    // ARP is what would mean the application is using IP.
     if (ntohs(ethernet.prot) == 0x0800 || ntohs(ethernet.prot) == 0x0806) {
         ++layout->addressed_by_ip;
     }
@@ -149,16 +148,16 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     std::memcpy(&payload, frame + sizeof(Ethernet::Header) + sizeof(Channel::Header),
                 sizeof(payload));
 
-    // The launcher gives vehicle N the address 02:00:00:00:00:N, and the guest
-    // reads its own from the interface. So the last byte of the source address
-    // has to be the vehicle the message says it came from: that is what ties the
-    // identity the application uses to the one that went on the wire.
+    // The launcher hands vehicle N the address 02:00:00:00:00:N and the guest
+    // reads its own off the interface, so the last byte of the source has to
+    // match the vehicle the message claims. That ties the identity the
+    // application uses to the one that actually went on the wire.
     if (ethernet.src.bytes()[Ethernet::ADDRESS_SIZE - 1] != payload.vehicle) {
         ++layout->misaddressed;
     }
 
-    // Only the vehicle that sent a frame sees it twice, so the first repetition
-    // names the owner of this capture and nothing after it can change that.
+    // Only the sender sees its own frame twice, so the first repetition names
+    // the owner of this capture, and nothing later changes that.
     if (++capture->occurrences[identity(payload)] == 2 && capture->owner < 0) {
         capture->owner = payload.vehicle;
     }
@@ -209,11 +208,11 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
         std::int64_t at = static_cast<std::int64_t>(field[0]) * 1000000 +
                           (nanoseconds ? field[1] / 1000 : field[1]);
 
-        // incl_len comes from the file, so it is bounded here rather than
-        // handed to resize(): a length no frame of this fleet can have, or a
-        // record that ends early, means a damaged file. Both say so and fail the
-        // build, instead of dying in a bad_alloc nobody can read or, worse,
-        // quietly measuring the part that was readable.
+        // incl_len comes straight from the file, so bound it here instead of
+        // passing it to resize(). A length no frame of this fleet can have, or a
+        // record that ends early, means a damaged file: say so and fail, rather
+        // than dying in an unreadable bad_alloc or quietly measuring whatever
+        // part happened to parse.
         if (field[2] == 0 || field[2] > MAX_FRAME) {
             std::fprintf(stderr, "analyze-capture: %s claims a %u byte frame at record %u\n", path,
                          field[2], records);
@@ -235,8 +234,8 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
     return true;
 }
 
-// The question left this vehicle and the answer came back to it, both stamped by
-// the same capture, so whatever offset exists between captures cancels.
+// Question out and answer back, both stamped by the same capture, so any offset
+// between captures cancels out.
 void pair_exchanges(const Capture &capture, std::vector<double> *samples) {
     for (const auto &answer : capture.answers) {
         if (answer.first.seq < WARMUP_MESSAGES ||
@@ -280,9 +279,10 @@ Summary summarise(std::vector<double> *samples) {
         squares += (sample - summary.mean) * (sample - summary.mean);
     }
     summary.deviation = summary.count > 1 ? std::sqrt(squares / (summary.count - 1)) : 0;
-    // Nearest rank: the smallest sample at or above 95% of them, which is
-    // ceil(0.95n) counting from one. Taking floor(0.95n) as a zero-based index
-    // lands one place higher, and on a small sample that is simply the maximum.
+    // Nearest rank: the smallest sample at or above 95% of them, ceil(0.95n)
+    // counting from one, which is this index plus one. Where 0.95n is a whole
+    // number, and the fleet's sample count is, taking floor(0.95n) as the index
+    // instead would land one place higher.
     summary.percentile = (*samples)[(summary.count * 95 + 99) / 100 - 1];
     return summary;
 }
@@ -338,9 +338,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     // Every capture records the whole bus, so this is the set of addresses that
-    // transmitted on it, not one address per file. One capture is given per
-    // vehicle, so as many distinct sources as files means every vehicle
-    // transmitted and no two of them share a MAC.
+    // transmitted, not one per file. With one capture per vehicle, as many
+    // distinct sources as files means everybody transmitted and no two vehicles
+    // share a MAC.
     std::size_t fleet = static_cast<std::size_t>(argc - 1);
     if (layout.sources.size() != fleet) {
         std::fprintf(stderr,

@@ -2,9 +2,9 @@
  * message.h
  * INE5424
  *
- * What the application hands to and takes from a Communicator. In this stage a
- * message is M = {.*}: an opaque byte array. The library never looks inside it;
- * giving those bytes meaning is the application's business.
+ * What the application hands to a Communicator and gets back from it. At this
+ * stage a message is M = {.*}, an opaque array of bytes. The library never
+ * looks inside; what those bytes mean is up to the application.
  *
  * Copyright (c) 2026. All rights reserved.
  */

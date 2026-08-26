@@ -2,11 +2,10 @@
  * nic.h
  * INE5424
  *
- * NIC<Engine>: presents whatever transport Engine implements as an Ethernet
+ * NIC<Engine> dresses whatever transport Engine provides as an Ethernet
  * interface with a fixed buffer pool. Its own thread sleeps on the Engine's
- * arrival event, drains every pending frame and demultiplexes it by ethertype to
- * the protocol that attached for it, so nothing above ever blocks waiting for a
- * frame.
+ * arrival event, drains everything pending and hands each frame to the protocol
+ * registered for its ethertype, so no layer above ever waits on a read.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -47,8 +46,8 @@ class NIC : public Ethernet,
 
  public:
     ~NIC() {
-        // First statement of the destructor: the thread touches the pool and the
-        // observer list, which stop existing as soon as this body returns.
+        // Has to be the first thing here: the thread touches the pool and the
+        // observer list, and both die when this body returns.
         _running.store(false);
         if (_receive_thread.joinable()) {
             Engine::signal_event();
@@ -56,9 +55,8 @@ class NIC : public Ethernet,
         }
     }
 
-    // Declared by the specification. The data path uses the buffer-oriented
-    // family instead, which is what the Protocol's own comment prescribes and
-    // what keeps a single buffer from end to end.
+    // In the specification, but not on the data path. The buffer-oriented calls
+    // below are what the Protocol uses, and they keep one buffer end to end.
     int send(Address dst, Protocol_Number prot, const void *data, unsigned int size) {
         Buffer *buf = alloc(dst, prot, size);
         if (buf == nullptr) {
@@ -70,10 +68,10 @@ class NIC : public Ethernet,
         return sent;
     }
 
-    // Declared by the specification, like send() above. They have no definition
-    // on purpose: the data path is the buffer-oriented family, and a second
-    // consumer of the socket would race the receive thread. A caller finds out
-    // at link time, which is the answer to "why is nobody calling it?".
+    // Also in the specification, and left without a definition. A second reader
+    // of the socket would race the receive thread, and the address is whatever
+    // the interface reports, so there is nothing to set. Calling either of them
+    // fails at link time.
     int receive(Address *src, Protocol_Number *prot, void *data, unsigned int size);
     void address(Address address);
 
@@ -106,17 +104,15 @@ class NIC : public Ethernet,
     }
 
     void free(Buffer *buf) {
-        // One release per holder, and the slot comes back only on the last of
-        // them. A fan-out gave the same buffer to several end-points, and each
-        // of them releases it exactly once when it is done reading.
+        // One release per holder; see buffer.h for why the slot counts them.
         if (buf->release() != 0) {
             return;
         }
-        // Arrival is edge-triggered: with the receive half of the pool empty the
-        // drain gave up with frames still queued in the socket, and if traffic
-        // stops no further SIGIO would ever come to collect them. The flag is
-        // one for the whole pool, so returning a send buffer wakes the drain
-        // too - it finds the receive half still full and goes back to sleep.
+        // Arrival is edge-triggered. If the receive half ran out, the drain gave
+        // up with frames still in the socket, and no further SIGIO would come to
+        // collect them once traffic stops. The flag covers the whole pool, so a
+        // returning send buffer wakes the drain as well; it finds the receive
+        // half still full and goes back to sleep.
         if (_pool_exhausted.exchange(false)) {
             Engine::signal_event();
         }
@@ -152,14 +148,9 @@ class NIC : public Ethernet,
     using Observed::detach;
 
  protected:
-    // Starting the receive thread is a step of its own, and the caller is the
-    // facade, once the whole stack is built. Neither end of that is arbitrary:
-    // the socket is bound before this constructor returns, so a thread that ran
-    // earlier would drain with an empty observer list and throw away frames the
-    // kernel had already queued; and a thread started from inside attach() would
-    // be running while the constructor that called it - Protocol's, which the
-    // specification writes that way - had not finished, and could dispatch on a
-    // half-built object. Idempotent, so the facade can call it on every entry.
+    // Separate step, called by the facade once the whole stack exists. Any
+    // earlier and it drains with no observers attached, dropping frames the
+    // kernel already queued. Idempotent, so the facade can call it freely.
     void start() {
         std::call_once(_started, [this] {
             _receive_thread = std::thread(&NIC::receive_loop, this);
@@ -167,9 +158,9 @@ class NIC : public Ethernet,
     }
 
  private:
-    // Traits names two halves and the pool honours them, because the two ends
-    // fail differently: out of buffers the drain leaves the frame in the socket,
-    // while a send that cannot allocate drops the reading for good.
+    // Traits splits the pool in two halves and this honours them, because the
+    // two ends fail differently: out of buffers the drain leaves the frame in
+    // the socket, while a send that cannot allocate loses the reading.
     Buffer *allocate_buffer(unsigned int first, unsigned int last) {
         std::lock_guard<std::mutex> lock(_pool_mutex);
         for (unsigned int i = first; i < last; ++i) {
@@ -181,9 +172,8 @@ class NIC : public Ethernet,
         return nullptr;
     }
 
-    // The first drain is unconditional because arrival notification is
-    // edge-triggered and the socket is bound before it is armed: whatever the
-    // kernel queued in between raises no signal of its own.
+    // The first drain is unconditional. The socket is bound before the signal
+    // is armed, and whatever the kernel queued in that window raises no SIGIO.
     void receive_loop() {
         while (_running.load()) {
             drain();
@@ -202,7 +192,7 @@ class NIC : public Ethernet,
                 // a free() may have landed in between
                 buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
                 if (buf == nullptr) {
-                    return;  // nothing was dropped: the frame is still in the socket
+                    return;  // nothing lost, the frame stays in the socket
                 }
                 _pool_exhausted.store(false);
             }

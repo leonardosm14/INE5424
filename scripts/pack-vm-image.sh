@@ -1,8 +1,8 @@
 #!/bin/bash
-# Builds the initramfs the fleet boots: the image supplied by the course, byte
-# for byte, plus a second cpio archive holding our application. The kernel
-# unpacks concatenated archives in order and later entries win, so /student/app
-# is replaced without ever repacking - or modifying - the supplied one.
+# Builds the initramfs the fleet boots: the course image byte for byte, plus a
+# second cpio archive holding our application. The kernel unpacks concatenated
+# archives in order and later entries win, so /student/app gets replaced without
+# the supplied image ever being repacked or touched.
 set -euo pipefail
 
 APP_INPUT="${1:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image>}"
@@ -15,8 +15,8 @@ if ! command -v cpio >/dev/null; then
     exit 1
 fi
 
-# Checked like cpio above: without it the two tests below fail, and their message
-# would blame the executable for a tool that is not installed.
+# Checked like cpio above. Without it the two tests below fail, and the message
+# would blame the executable for a missing tool.
 if ! command -v file >/dev/null; then
     echo "file is required to check the executable before packing it (apt-get install file)" >&2
     exit 1
@@ -32,10 +32,10 @@ if ! file "$APP" | grep -q 'statically linked'; then
     exit 1
 fi
 
-# The staging directory is wiped before it is rebuilt, so it may not land inside
-# vm/: that holds the course starter, and its SHA256SUMS is the whole answer to
-# "did you touch the image?". The Makefile always passes build/, which never
-# trips this - it only fires on an IMAGE overridden on the command line.
+# The staging directory is wiped before being rebuilt, so it must not land in
+# vm/, which holds the course starter whose SHA256SUMS answers "did you touch the
+# image?". The Makefile always passes build/; this only fires when IMAGE is
+# overridden on the command line.
 VM_DIR="$(readlink -f -- vm)"
 STAGE_DIR="$(readlink -f -- "$(dirname "$IMAGE")")"
 case "$STAGE_DIR" in

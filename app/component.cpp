@@ -23,8 +23,8 @@ void advance(timespec *deadline, long nanoseconds) {
     }
 }
 
-// clock_nanosleep reports the error in its return value rather than in errno,
-// and an absolute sleep interrupted by a signal is never restarted on its own.
+// clock_nanosleep returns the error instead of setting errno, and an absolute
+// sleep cut short by a signal does not resume by itself.
 void wait_until(const timespec &deadline) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr) == EINTR) {
     }
@@ -60,8 +60,8 @@ void Component::run(unsigned int messages) {
     report();
 }
 
-// Five components share one serial console, so each report goes out as a single
-// line in a single write instead of being assembled by successive printfs.
+// Five components share one serial console, so a report goes out as one line in
+// one write rather than being built up by successive printfs.
 void Component::report() const {
     char peers[128];
     unsigned int length = 0;
@@ -69,9 +69,9 @@ void Component::report() const {
         if ((_peers & (1u << peer)) == 0) {
             continue;
         }
-        // snprintf reports the length the output would have had, not the length
-        // that fit, so a truncated write has to end the loop instead of moving
-        // the cursor past the end of the array.
+        // snprintf returns the length the output would have had, not what fit,
+        // so on truncation stop here instead of pushing the cursor past the end
+        // of the array.
         int written = std::snprintf(peers + length, sizeof(peers) - length, "%s%u",
                                     length == 0 ? "" : ",", peer);
         if (written < 0 || static_cast<unsigned int>(written) >= sizeof(peers) - length) {
@@ -94,11 +94,11 @@ void Component::report() const {
             if (scarcest == 0 || source.count < scarcest) {
                 scarcest = source.count;
             }
-            // Every sequence number between the first and the last one heard
-            // should have arrived, and boot skew cannot explain a missing one:
-            // it only ever moves the first. The count is what is compared, so a
-            // reading that arrived twice would offset one that never did - the
-            // wire here is a host loopback bus, which does not duplicate.
+            // Every sequence between the first and the last heard should be
+            // there. Boot skew cannot explain a hole, it only moves the first
+            // one. This compares counts, so a duplicate would hide a loss; the
+            // only frame that ever comes back twice is our own echo, and the
+            // Engine drops that one by source address.
             unsigned int span = source.last - source.first + 1;
             if (span > source.count) {
                 gaps += span - source.count;
@@ -132,7 +132,7 @@ void Component::publish(unsigned int messages) {
     }
 
     std::printf("DONE vm=%u port=%u sent=%u\n", _vehicle, _port, _sent);
-    _endpoint.stop();  // releases serve(), which is blocked in receive()
+    _endpoint.stop();  // wakes serve(), which is sitting in receive()
 }
 
 void Component::serve() {

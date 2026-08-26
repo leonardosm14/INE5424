@@ -2,17 +2,13 @@
  * buffer.h
  * INE5424
  *
- * Owns a single network frame plus the number of bytes actually in use, so it
- * can be passed around the stack (NIC -> Protocol -> Communicator) without
- * copies. The pool slot state lives here too, so a buffer carries its own
- * allocation status instead of the NIC keeping a parallel array.
+ * One network frame plus how many bytes of it are in use, passed up the stack
+ * (NIC to Protocol to Communicator) without being copied. Each buffer carries
+ * its own pool state, which saves the NIC a parallel array of flags.
  *
- * That status is a count of holders, not a flag, because a logical broadcast
- * hands the same buffer to every end-point registered on the condition. The
- * pool takes one reference when it hands the buffer out, a fan-out adds one per
- * extra taker, and the slot returns to the pool when the last holder releases
- * it: whoever reads last frees it, and nobody reads a slot that was already
- * handed out again.
+ * That state counts holders rather than being a busy flag, because a logical
+ * broadcast hands the same buffer to several end-points at once. The slot only
+ * goes back to the pool when the last of them releases it.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -40,27 +36,30 @@ class Buffer {
         _size = size;
     }
 
-    // A free slot has no holders. Read by the pool scan, which runs under the
-    // NIC's pool mutex, so no two allocations can claim the same slot.
+    // A free slot has no holders. This and take() run under the NIC's pool
+    // mutex, so two allocations cannot claim the same slot.
     bool busy() const {
         return _holders.load(std::memory_order_acquire) != 0;
     }
 
-    // The pool hands the slot out. Called only from that scan, so the slot is
-    // known to be free and the store cannot race another allocation.
+    // Called from that same scan, with the slot already known to be free.
     void take() {
         _holders.store(1, std::memory_order_release);
     }
 
-    // Extra takers of one notification. Called before any of them is woken:
-    // an observer released early could otherwise return the slot to the pool
-    // while the ones after it have not been told yet.
+    // Extra takers of one notification, added before any of them is woken. An
+    // observer woken early would otherwise read, release, and hand the slot back
+    // to the pool while the rest had not been told about it yet.
+    //
+    // Relaxed is enough: this runs under the observed's mutex, and the semaphore
+    // post that wakes each taker is what publishes the count to it.
     void hold(unsigned int extra) {
         _holders.fetch_add(extra, std::memory_order_relaxed);
     }
 
-    // Returns how many holders are left, so the caller knows whether it was the
-    // last one and the slot is now free.
+    // How many holders are left, so the caller can tell whether it was the last.
+    // acq_rel because the one that hits zero has to see every write the other
+    // holders made before the slot goes back to the pool.
     unsigned int release() {
         return _holders.fetch_sub(1, std::memory_order_acq_rel) - 1;
     }

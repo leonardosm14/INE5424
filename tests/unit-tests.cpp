@@ -2,11 +2,11 @@
  * unit-tests.cpp
  * INE5424 - P1 (Stage 1)
  *
- * The library checked without a socket. Two levels: the pieces on their own -
- * wire layouts, byte order, addressing, both Observer x Observed pairs and who
- * owns a buffer - and then the real stack, whole, with the wire replaced by a
- * bus this file provides. Nothing below Communicator is stood in for, so what
- * runs here is the same code the fleet runs; only the cable is different.
+ * The library checked without a socket, at two levels. First the pieces alone:
+ * wire layouts, byte order, addressing, both Observer x Observed pairs, and who
+ * owns a buffer. Then the whole stack, with the wire swapped for a bus this file
+ * provides. Only the transport is stood in for, so everything from the NIC up is
+ * the same code the fleet runs.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -126,8 +126,8 @@ void list_is_a_bounded_queue() {
     check(list.remove() == nullptr, "the queue is empty again");
 }
 
-// The destructor is protected on purpose: the observed half is always a base
-// class, never an object on its own.
+// Protected destructor on purpose: the observed half is always a base class,
+// never an object of its own.
 class Conditional_Observed : public Conditionally_Data_Observed<int, unsigned short> {};
 
 class Counting_Observer : public Conditional_Data_Observer<int, unsigned short> {
@@ -158,8 +158,10 @@ void conditional_observer_notifies_only_its_condition() {
     check(!observed.notify(1, &data), "a detached observer is no longer notified");
 }
 
-// The data a Concurrent_Observed carries is a buffer, here as everywhere else:
-// the specification writes the pair as Concurrent_Observed<Buffer<...>, Port>.
+// A Concurrent_Observed carries a buffer here as everywhere else. The
+// specification names Conditional_Data_Observer for the protocol's typedef, but
+// Communicator inherits Concurrent_Observer, so the two only line up if the
+// protocol is observed by the concurrent pair.
 typedef Buffer<int> Slot;
 
 class Queueing_Observer : public Concurrent_Observer<Slot, unsigned short> {};
@@ -188,8 +190,8 @@ void concurrent_observer_queues_and_releases() {
     check(sensor.updated() == nullptr, "stop releases the reader with no data");
 }
 
-// The question the practical class asks in so many words - who owns a received
-// buffer, and when is it released. One notification, two readers, one slot.
+// Who owns a received buffer, and when it is released. One notification, two
+// readers, one slot.
 void the_last_reader_of_a_buffer_is_the_one_that_frees_it() {
     Concurrent_Observed<Slot, unsigned short> observed;
     Queueing_Observer ecu;
@@ -199,7 +201,7 @@ void the_last_reader_of_a_buffer_is_the_one_that_frees_it() {
     observed.attach(&ecu, PORT_A);
     observed.attach(&actuator, PORT_B);
 
-    slot.take();  // what the pool does when it hands the slot out
+    slot.take();  // what the pool does when handing a slot out
     check(slot.busy(), "a slot handed out by the pool is busy");
 
     check(observed.notify_all(Channel::PORT_ANY, &slot),
@@ -212,18 +214,18 @@ void the_last_reader_of_a_buffer_is_the_one_that_frees_it() {
     check(slot.release() == 0, "the last reader is the one that returns it");
     check(!slot.busy(), "and only then is the slot free again");
 
-    // A notification nobody wanted leaves the pool's own reference in place, so
-    // the caller that allocated it is still the one that frees it.
+    // A notification nobody wanted leaves the pool's reference alone, so whoever
+    // allocated the slot is still the one who frees it.
     Slot unwanted;
     unwanted.take();
     check(!observed.notify(PORT_B + 1, &unwanted), "an unclaimed notification says so");
     check(unwanted.release() == 0, "and its buffer is released once, by whoever allocated it");
 }
 
-// A transport that goes nowhere, so the real NIC can be exercised without a
-// socket. It is also what makes the compiler check NIC::send(Address, ...): the
-// specification declares that member, the data path does not use it, and a
-// member of a class template that nobody calls is never instantiated.
+// A transport that goes nowhere, so the real NIC can run without a socket. It
+// is also what gets NIC::send(Address, ...) compiled at all: the specification
+// declares it, the data path never calls it, and an uncalled member of a class
+// template is never instantiated.
 class Idle_Engine {
  protected:
     Idle_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0A) {
@@ -235,7 +237,7 @@ class Idle_Engine {
         return static_cast<int>(size);
     }
     int receive(void *, unsigned int) {
-        return 0;  // an empty socket, which is not the same as a broken one
+        return 0;  // empty socket, which is not a broken one
     }
     const Ethernet::Address &address() const {
         return _address;
@@ -252,16 +254,16 @@ class Idle_Engine {
     Semaphore _idle;
 };
 
-// The constructor of NIC is protected on purpose, so specialising it is the only
-// way to get one - which is exactly what the library's own facade does.
+// NIC's constructor is protected, so specialising it is the only way to get
+// one, which is what the library's own facade does.
 class Idle_NIC : public NIC<Idle_Engine> {};
 
-// A transport that hands over two frames and then reports an empty socket, so
-// the receive side of the real NIC runs without one: the thread that start()
-// creates, the drain it does, the demultiplexing by ethertype - including the
-// frame it has to reject - and the join the destructor waits for. Nothing else
-// in this file reaches them. The rejected frame comes first, so by the time the
-// observer is woken the drop has already been counted.
+// Hands over two frames and then reports an empty socket, so the receive side of
+// the real NIC runs without one: the thread start() creates, the drain, the
+// demultiplexing by ethertype including a frame it has to reject, and the join
+// in the destructor. Reporting the socket empty after a fixed number of frames
+// is what this engine adds. The rejected frame goes first, so the drop is
+// already counted by the time the observer wakes up.
 class Two_Frame_Engine {
  protected:
     Two_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B), _delivered(0) {
@@ -308,8 +310,8 @@ class Arrival_NIC : public NIC<Two_Frame_Engine> {
     using NIC::start;
 };
 
-// The protocol's place in the chain: it is notified from the receive thread and
-// hands the buffer to whoever is waiting.
+// Where the protocol sits: notified from the receive thread, and passes the
+// buffer on to whoever is waiting.
 class Arrival_Observer : public Conditional_Data_Observer<Buffer<Ethernet::Frame>,
                                                           Ethernet::Protocol> {
  public:
@@ -320,8 +322,8 @@ class Arrival_Observer : public Conditional_Data_Observer<Buffer<Ethernet::Frame
         _ready.notify_one();
     }
 
-    // Bounded, so a receive path that stopped working fails the build instead of
-    // hanging it. Nothing here depends on the bound being generous.
+    // Bounded so a broken receive path fails the build instead of hanging it.
+    // Nothing here depends on the bound being generous.
     Buffer<Ethernet::Frame> *awaited() {
         std::unique_lock<std::mutex> lock(_mutex);
         _ready.wait_for(lock, std::chrono::seconds(5), [this] { return _arrived != nullptr; });
@@ -340,7 +342,7 @@ void the_receive_thread_delivers_what_was_already_queued() {
 
     nic.attach(&observer, Channel::PROTO);
     nic.start();
-    nic.start();  // idempotent: the facade calls it on every entry
+    nic.start();  // idempotent, the facade calls it on every entry
 
     Buffer<Ethernet::Frame> *arrived = observer.awaited();
     check(arrived != nullptr, "the first drain collects what was queued before any notification");
@@ -357,12 +359,12 @@ void the_receive_thread_delivers_what_was_already_queued() {
           "and counted the one whose ethertype nobody had attached for");
 
     nic.detach(&observer, Channel::PROTO);
-    // Leaving this scope destroys the NIC, which stops the thread and joins it.
+    // Leaving this scope destroys the NIC, stopping the thread and joining it.
 }
 
-// A socket that fails once and then behaves. The layer above has nowhere to
-// report the fault - the specified API has no error path - so what it has to do
-// is count it and carry on, and this is what shows it does both.
+// A socket that fails once and then behaves. The layer above has no error path
+// in the specified API, so all it can do is count the fault and carry on. This
+// checks that it does both.
 class Faulty_Engine {
  protected:
     Faulty_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0E), _calls(0) {
@@ -377,8 +379,8 @@ class Faulty_Engine {
     int receive(void *frame, unsigned int size) {
         unsigned int call = _calls++;
         if (call == 0) {
-            // The drain loop gives up on a fault, so wake it once more: a real
-            // socket would be woken by the next frame to arrive.
+            // The drain gives up on a fault, so wake it again; with a real
+            // socket the next frame to arrive would do that.
             signal_event();
             return -1;
         }
@@ -451,23 +453,23 @@ void the_nic_counts_what_it_sends_and_what_it_refuses() {
 // ---------------------------------------------------------------------------
 // The whole stack, with only the wire replaced.
 //
-// A frame handed to one engine turns up in the inbox of every other engine on
-// the bus, which is what QEMU's multicast socket does between VMs. A stack never
+// A frame given to one engine lands in the inbox of every other engine on the
+// bus, which is what QEMU's multicast socket does between VMs. A stack never
 // receives what it sent, the same rule the real Engine applies to QEMU's echo.
-// Membership changes only while this file's own thread is building or tearing a
-// stack down, never while one is transmitting.
+// Membership only changes while this file's thread is building or tearing down a
+// stack, never while one is transmitting.
 class Test_Bus {
  public:
-    // Puts a frame on the wire without a stack having built it. It is the only
-    // way to reach the frames a well-formed sender never produces.
+    // Puts a frame on the wire that no stack built, which is the only way to
+    // produce the ones a well-formed sender never would.
     static void plant(const void *frame, unsigned int size) {
         for (Test_Bus *member : members()) {
             member->deposit(frame, size);
         }
     }
 
-    // The last frame that went out, so the layout can be read off the bus
-    // instead of out of the code that wrote it.
+    // The last frame sent, so the layout can be read off the bus rather than out
+    // of the code that wrote it.
     static std::vector<unsigned char> last() {
         std::lock_guard<std::mutex> lock(wire_mutex());
         return wire();
@@ -505,7 +507,7 @@ class Test_Bus {
     int receive(void *frame, unsigned int size) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (_inbox.empty()) {
-            return 0;  // an empty wire, which is not a broken one
+            return 0;  // empty wire, which is not a broken one
         }
         std::vector<unsigned char> first = std::move(_inbox.front());
         _inbox.pop_front();
@@ -559,9 +561,9 @@ class Test_Bus {
 };
 
 // One engine type per host. Protocol keeps its NIC and its observed in statics,
-// so two stacks of the same type would share them - the consequence the report
-// records for that choice. Different engines give different NIC types, which
-// give different Protocol types, which is one set of statics each.
+// so two stacks of the same type would share them. Different engines give
+// different NIC types, which give different Protocol types, so each host ends up
+// with a set of statics of its own.
 template <unsigned char HOST>
 class Bus_Engine : public Test_Bus {
  protected:
@@ -585,7 +587,7 @@ class Bus_Channel : public Protocol<Bus_NIC<HOST>> {
 };
 
 // Bounded waiting, so a path that stopped working fails the build instead of
-// hanging it. Nothing here depends on the bound being generous.
+// hanging it. The exact bound does not matter, only that there is one.
 class Latch {
  public:
     void arrive() {
@@ -609,7 +611,8 @@ class Latch {
 };
 
 // What the hosts exchange. A kind and a sequence number is all the pairing
-// needs, and it keeps the payload a plain byte array, which is what M = {.*} is.
+// needs, and it keeps the payload a plain byte array, which is what M = {.*}
+// means.
 struct Exchange {
     std::uint8_t kind;
     std::uint32_t seq;
@@ -630,8 +633,8 @@ typedef Bus_NIC<0x13> Lone_NIC;
 typedef Bus_Channel<0x13> Lone_Channel;
 typedef Communicator<Lone_Channel> Lone_Endpoint;
 
-// Builds a frame the way a peer would, for the tests that need one the local
-// stack did not produce.
+// Builds a frame the way a peer would, for tests that need one the local stack
+// did not produce.
 unsigned int lay_out(Ethernet::Frame *frame, Ethernet::Protocol ethertype, unsigned short from,
                      unsigned short to, const Exchange &payload) {
     frame->header.dst = Ethernet::Address::BROADCAST;
@@ -643,11 +646,11 @@ unsigned int lay_out(Ethernet::Frame *frame, Ethernet::Protocol ethertype, unsig
     return sizeof(Ethernet::Header) + sizeof(header) + sizeof(payload);
 }
 
-// The general test: two hosts, three end-points, request and response in both
-// directions, run for four times the buffer pool so nothing can quietly keep a
-// slot. The second host has two end-points on purpose - every frame is addressed
-// to the logical broadcast port, so each one has to reach both of them, and that
-// is the fan-out the buffer's holder count exists for.
+// The general test: two hosts, three end-points, requests and responses both
+// ways, run for four times the buffer pool so nothing can quietly hold a slot.
+// The second host has two end-points on purpose. Every frame goes to the logical
+// broadcast port, so each has to reach both of them, and that fan-out is what
+// the buffer's holder count is for.
 void the_whole_stack_carries_messages_between_two_hosts() {
     One_NIC one;
     One_Channel channel_one(&one);
@@ -669,7 +672,7 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     std::atomic<unsigned int> malformed{0};
 
     // Each end-point is driven the way the application drives one: a thread
-    // blocked in receive() until the end-point is stopped.
+    // sitting in receive() until the end-point is stopped.
     std::thread ecu_thread([&] {
         Message message;
         while (ecu.receive(&message)) {
@@ -727,12 +730,11 @@ void the_whole_stack_carries_messages_between_two_hosts() {
         }
     });
 
-    // One reading at a time, each answered before the next goes out, which is the
-    // exchange the application makes. Firing all of them at once would instead
-    // measure the buffer pool: every frame still queued for a reader is a slot
-    // held, and the receive half would run dry. It cannot take the answer down
-    // with it - the send half is reserved - but it is the pool doing its job,
-    // and it is what the exhaustion test above is for.
+    // One reading at a time, each answered before the next goes out, the way the
+    // application does it. Sending them all at once would measure the buffer
+    // pool instead: every frame queued for a reader holds a slot, and the
+    // receive half would run dry. That is what
+    // a_pool_that_runs_out_is_woken_by_a_buffer_coming_back covers.
     bool round_trip = true;
     for (unsigned int seq = 0; seq < ROUNDS && round_trip; ++seq) {
         Exchange question = {ASK, seq};
@@ -754,8 +756,8 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     ecu_thread.join();
     actuator_thread.join();
 
-    // Four pools' worth of exchanges got through, so no slot was kept: one held
-    // back per round would have starved the run long before the last of them.
+    // Four pools' worth of exchanges got through, so nothing was kept: one slot
+    // held back per round would have starved the run long before the end.
     check(one.statistics().tx_packets.load() == ROUNDS,
           "the asking host counted one frame out per reading");
     check(two.statistics().rx_packets.load() == ROUNDS,
@@ -768,10 +770,10 @@ void the_whole_stack_carries_messages_between_two_hosts() {
           "and the wire never reported a fault");
 }
 
-// Frames a sender of ours would never build, planted straight onto the wire.
-// Each one has to come back to the pool, and the readable frame at the end is
-// what proves it: after three pools' worth of them, a single slot kept would
-// leave nothing to carry the last one.
+// Frames none of our senders would build, put straight onto the wire. Each has
+// to find its way back to the pool, and the readable frame at the end proves it:
+// three frames per round over three pools of rounds is nine pools' worth, so one
+// slot kept back would leave nothing to carry the last one.
 void frames_that_cannot_be_read_go_back_to_the_pool() {
     Lone_NIC nic;
     Lone_Channel channel(&nic);
@@ -783,14 +785,14 @@ void frames_that_cannot_be_read_go_back_to_the_pool() {
     Exchange payload = {ANSWER, 0};
 
     for (unsigned int i = 0; i < FLOOD; ++i) {
-        // Our ethertype, addressed to a port nobody registered for.
+        // Our ethertype, sent to a port nobody registered for.
         unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, PORT_B, payload);
         Test_Bus::plant(&frame, size);
 
-        // Our ethertype, but too short to hold a protocol header.
+        // Our ethertype, too short to hold a protocol header.
         Test_Bus::plant(&frame, sizeof(Ethernet::Header) + 1);
 
-        // Somebody else's ethertype, which the NIC refuses before the protocol.
+        // Someone else's ethertype, refused by the NIC before the protocol.
         size = lay_out(&frame, Lone_Channel::PROTO + 1, PORT_B, Lone_Channel::PORT_ANY, payload);
         Test_Bus::plant(&frame, size);
     }
@@ -814,8 +816,8 @@ void frames_that_cannot_be_read_go_back_to_the_pool() {
         }
     });
 
-    // And now one this end-point can read. The wire is first in, first out, so
-    // it is handled after every frame above it.
+    // Now one this end-point can read. The wire is first in, first out, so it
+    // arrives after all the frames above.
     unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY,
                                 payload);
     Test_Bus::plant(&frame, size);
@@ -832,18 +834,17 @@ void frames_that_cannot_be_read_go_back_to_the_pool() {
     check(nic.statistics().rx_errors.load() == 0, "none of which looked like a broken socket");
 }
 
-// The pool running dry is the one path with nothing else to fall back on:
-// arrival is edge-triggered, so once the drain loop gives up, only a buffer
-// coming back can wake it again.
+// The pool running dry has nothing to fall back on: arrival is edge-triggered,
+// so once the drain gives up, only a returning buffer can wake it.
 void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
     Lone_NIC nic;
     Lone_Channel channel(&nic);
     nic.start();
     Lone_Endpoint endpoint(&channel, Lone_Channel::Address(nic.address(), PORT_A));
 
-    // Twice the pool, with nobody reading yet: the drain loop fills every slot
-    // of the receive half, gives up with the rest still on the wire, and no
-    // further arrival is coming to tell it to try again.
+    // Twice the pool with nobody reading yet: the drain fills the receive half,
+    // gives up with the rest still on the wire, and no further arrival is coming
+    // to tell it to try again.
     const unsigned int FRAMES = Lone_NIC::BUFFER_SIZE * 2;
     Ethernet::Frame frame = {};
     for (unsigned int seq = 0; seq < FRAMES; ++seq) {
@@ -886,8 +887,8 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
 }
 
 // The layout on the wire, read off the bus rather than out of the code that
-// wrote it. This is the format the capture analyser decodes, so the two have to
-// agree, and the analyser reads it from these same declarations.
+// wrote it. The capture analyser decodes this same format, from these same
+// declarations, so the two cannot drift apart.
 void a_sent_frame_has_the_layout_the_capture_expects() {
     Lone_NIC nic;
     Lone_Channel channel(&nic);
@@ -919,8 +920,8 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
           "with the payload the application handed over, unchanged");
 }
 
-// Leaving is a one-way door, and it has to leave nothing behind: no buffer held
-// by a reader that stopped, and no delivery to an end-point that is gone.
+// Leaving is one way only, and has to leave nothing behind: no buffer held by a
+// reader that stopped, no delivery to an end-point that is gone.
 void a_stopped_end_point_stops_being_delivered_to() {
     Lone_NIC nic;
     Lone_Channel channel(&nic);
@@ -932,7 +933,7 @@ void a_stopped_end_point_stops_being_delivered_to() {
     check(!sensor.receive(&incoming), "receive returns after stop instead of blocking");
 
     // Frames keep arriving after it left. They have to go back to the pool, and
-    // the pool has to still be whole afterwards.
+    // the pool has to be intact afterwards.
     const unsigned int AFTERWARDS = Lone_NIC::BUFFER_SIZE * 2;
     Ethernet::Frame frame = {};
     Exchange payload = {ANSWER, 0};
@@ -942,8 +943,8 @@ void a_stopped_end_point_stops_being_delivered_to() {
         Test_Bus::plant(&frame, size);
     }
 
-    // A second end-point on the same port proves the pool survived: it only ever
-    // gets a buffer if there is one to give it.
+    // A second end-point on the same port shows the pool survived: it only gets
+    // a buffer if there is one left to give.
     Lone_Endpoint replacement(&channel, Lone_Channel::Address(nic.address(), PORT_A));
     Latch arrived;
     std::thread reader([&] {

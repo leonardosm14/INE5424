@@ -1,6 +1,6 @@
-# CXX builds the application that runs inside the VMs; CXX_FOR_BUILD builds the
-# tools that run on this machine. They are the same compiler unless the guest is
-# being cross-compiled, as happens on an ARM development host.
+# CXX builds the application that runs inside the VMs, CXX_FOR_BUILD the tools
+# that run on this machine. Same compiler, unless the guest is being
+# cross-compiled from an ARM development host.
 CXX := g++
 CXX_FOR_BUILD := $(CXX)
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -pedantic -pthread -I.
@@ -17,16 +17,16 @@ SOURCES := app/vehicle.cpp app/component.cpp lib/source/engine.cpp lib/source/st
 HEADERS := $(shell find app lib/include -name '*.h')
 
 # A rule that dies half way leaves a truncated target with a fresh timestamp,
-# and the next make would take it for finished work.
+# which the next make would mistake for finished work.
 .DELETE_ON_ERROR:
 
 .PHONY: all test app image fleet latency clean
 
 all: test
 
-# The evaluation path, in order, stopping at the first failure: the checks that
+# The evaluation path in order, stopping at the first failure: the checks that
 # need no network, then five vehicles talking over the virtual one, then the
-# latency derived from the captures that run produced.
+# latency worked out from the captures that run produced.
 test: $(UNIT_TESTS) $(IMAGE) $(ANALYZER)
 	./$(UNIT_TESTS)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
@@ -41,15 +41,15 @@ fleet: $(IMAGE)
 latency: $(ANALYZER)
 	./$(ANALYZER) $(LOGS)/vm*.pcap
 
-# The VMs have no dynamic loader, so the application must be linked statically.
+# The VMs have no dynamic loader, so the application has to be linked statically.
 #
 # -u pthread_join is what makes that work before glibc 2.34, where libpthread is
-# still an archive of its own: a static link only pulls in the objects it can see
-# a reference to, the rest of the thread support stays behind as weak symbols
-# that resolve to zero, and the program dies jumping to address zero the moment
-# it uses one. Naming a symbol from that archive drags the implementation in.
-# From 2.34 on libpthread is merged into libc and the flag has nothing left to
-# pull in, so it costs nothing to keep.
+# still a separate archive. A static link only pulls in objects it sees a
+# reference to; the rest of the thread support stays behind as weak symbols
+# resolving to zero, and the program dies jumping to address zero the first time
+# it uses one. Naming a symbol from the archive drags the implementation in. From
+# 2.34 on libpthread lives inside libc and the flag has nothing left to pull, so
+# keeping it costs nothing.
 $(APP): $(SOURCES) $(HEADERS)
 	mkdir -p $(BUILD)
 	@echo 'int main(){}' | $(CXX) -static -x c++ - -o /dev/null 2>/dev/null || { \
