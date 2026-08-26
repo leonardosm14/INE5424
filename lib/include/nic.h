@@ -112,7 +112,7 @@ class NIC : public Ethernet,
         if (buf->release() != 0) {
             return;
         }
-        // Arrival is edge-triggered: with the pool empty the drain loop gave up
+        // Arrival is edge-triggered: with its half of the pool empty the drain gave up
         // with frames still queued in the socket, and if traffic stops no further
         // SIGIO would ever come to collect them.
         if (_pool_exhausted.exchange(false)) {

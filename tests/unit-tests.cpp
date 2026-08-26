@@ -730,9 +730,9 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     // One reading at a time, each answered before the next goes out, which is the
     // exchange the application makes. Firing all of them at once would instead
     // measure the buffer pool: every frame still queued for a reader is a slot
-    // held, and with the pool full the answering host has nothing left to build
-    // an answer in. That is the pool doing its job, and it is what the exhaustion
-    // test above is for.
+    // held, and the receive half would run dry. It cannot take the answer down
+    // with it - the send half is reserved - but it is the pool doing its job,
+    // and it is what the exhaustion test above is for.
     bool round_trip = true;
     for (unsigned int seq = 0; seq < ROUNDS && round_trip; ++seq) {
         Exchange question = {ASK, seq};
@@ -841,9 +841,9 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
     nic.start();
     Lone_Endpoint endpoint(&channel, Lone_Channel::Address(nic.address(), PORT_A));
 
-    // Twice the pool, with nobody reading yet: the drain loop fills every slot,
-    // gives up with the rest still on the wire, and no further arrival is coming
-    // to tell it to try again.
+    // Twice the pool, with nobody reading yet: the drain loop fills every slot
+    // of the receive half, gives up with the rest still on the wire, and no
+    // further arrival is coming to tell it to try again.
     const unsigned int FRAMES = Lone_NIC::BUFFER_SIZE * 2;
     Ethernet::Frame frame = {};
     for (unsigned int seq = 0; seq < FRAMES; ++seq) {
