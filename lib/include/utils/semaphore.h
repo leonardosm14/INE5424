@@ -18,6 +18,13 @@
 
 #include <cerrno>
 
+// The only returns the library does not check, while the Engine checks all six
+// of its syscalls. The asymmetry is deliberate: none of these three can fail
+// here. sem_init rejects an initial value above SEM_VALUE_MAX, and every
+// semaphore in the project is built with the default 0; sem_post fails only when
+// the count would pass that same ceiling, which POSIX floors at 32767 against a
+// queue bounded at 64; sem_destroy only for a semaphore never initialised.
+// sem_wait is the one that does fail in practice, on EINTR, and p() handles it.
 class Semaphore {
  public:
     explicit Semaphore(unsigned int value = 0) {
