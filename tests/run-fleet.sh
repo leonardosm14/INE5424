@@ -85,13 +85,20 @@ trap stop_fleet EXIT
 rm -rf "$LOGS"
 mkdir -p "$LOGS"
 
+# loglevel=6 keeps NOTICE and above, which still carries the kernel banner the
+# check below matches, and drops the INFO chatter. That is not cosmetic: printk
+# writes straight to the serial port while the application's own line is still
+# being pushed through the tty, so an INFO message can land in the middle of a
+# marker this script parses. Measured, once in sixty boots, and it failed the
+# run: "VEHICLE vm=1 port=6 peers=4[   28.963282] app (93) used greatest stack
+# depth". It also cuts the kernel's console output from 368 lines to 20.
 for id in $(seq 1 "$VM_COUNT"); do
     timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic \
         -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
-        -append "console=ttyS0 root=/dev/ram rdinit=/init so2.vm_id=$id" \
+        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$id" \
         -netdev socket,id=net0,mcast="$MCAST" \
         -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$id")" \
         -object filter-dump,id=dump0,netdev=net0,file="$LOGS/vm$id.pcap" \
@@ -139,11 +146,16 @@ if [ "$succeeded" -ne "$VM_COUNT" ]; then
     exit 1
 fi
 
+# What is left of a marker after a kernel message has been spliced into it: the
+# message starts with its own timestamp and runs to the end of the line, so
+# everything from there on belongs to it and not to the marker.
+KERNEL_TAIL='s/\[[[:space:]]*[0-9]+\.[0-9]+\].*$//'
+
 # Every component must have heard every other vehicle: one outgoing frame on the
 # bus is not proof that the applications on the other side processed it. The
 # interactive shell of /init shares the console, so a marker can come out with
 # the prompt glued in front of it; match the marker, not the line.
-if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
+if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" |
     awk -v vehicles="$VM_COUNT" -v components="$COMPONENTS" '
         {
             delete value
@@ -197,7 +209,7 @@ fi
 # The vehicles are agents too, and they reach each other through the same
 # end-point their components use - which is what one API for every agent means,
 # shown rather than claimed. Each one has to have heard the other four.
-if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' |
+if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" |
     awk -v vehicles="$VM_COUNT" '
         {
             delete value
