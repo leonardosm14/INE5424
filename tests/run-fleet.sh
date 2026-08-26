@@ -24,7 +24,9 @@ if ! command -v qemu-system-x86_64 >/dev/null; then
     exit 1
 fi
 
-# The logs directory is wiped below, so it is worth being sure of what it is.
+# The logs directory is wiped below, so it may not reach outside the repository.
+# A directory inside it is still fair game and would go with it - pass the
+# argument the Makefile passes.
 case "$LOGS" in
     /* | *..*)
         echo "the logs directory has to be a path inside the repository, and '$LOGS' is not" >&2
@@ -89,9 +91,8 @@ mkdir -p "$LOGS"
 # check below matches, and drops the INFO chatter. That is not cosmetic: printk
 # writes straight to the serial port while the application's own line is still
 # being pushed through the tty, so an INFO message can land in the middle of a
-# marker this script parses. Measured, once in sixty boots, and it failed the
-# run: "VEHICLE vm=1 port=6 peers=4[   28.963282] app (93) used greatest stack
-# depth". It also cuts the kernel's console output from 368 lines to 20.
+# marker this script parses and fail the run. It is rare, and it happened; the
+# parser below recovers from it as well, and this keeps it from arising.
 for id in $(seq 1 "$VM_COUNT"); do
     timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
@@ -184,7 +185,7 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL
                     value["sent"] > "/dev/stderr"
                 failures++
             }
-            # And nothing lost in the middle. This is the exact half of the
+            # And nothing lost in the middle. This is the strict half of the
             # check: a vehicle that booted late shifts the first sequence number
             # it hears, but it never leaves a hole between two it did hear.
             if (value["gaps"] != 0) {

@@ -112,9 +112,11 @@ class NIC : public Ethernet,
         if (buf->release() != 0) {
             return;
         }
-        // Arrival is edge-triggered: with its half of the pool empty the drain gave up
-        // with frames still queued in the socket, and if traffic stops no further
-        // SIGIO would ever come to collect them.
+        // Arrival is edge-triggered: with the receive half of the pool empty the
+        // drain gave up with frames still queued in the socket, and if traffic
+        // stops no further SIGIO would ever come to collect them. The flag is
+        // one for the whole pool, so returning a send buffer wakes the drain
+        // too - it finds the receive half still full and goes back to sleep.
         if (_pool_exhausted.exchange(false)) {
             Engine::signal_event();
         }

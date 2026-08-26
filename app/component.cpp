@@ -95,8 +95,10 @@ void Component::report() const {
                 scarcest = source.count;
             }
             // Every sequence number between the first and the last one heard
-            // should have arrived. Whatever is missing was lost, and boot skew
-            // cannot explain it: it only ever moves the first one.
+            // should have arrived, and boot skew cannot explain a missing one:
+            // it only ever moves the first. The count is what is compared, so a
+            // reading that arrived twice would offset one that never did - the
+            // wire here is a host loopback bus, which does not duplicate.
             unsigned int span = source.last - source.first + 1;
             if (span > source.count) {
                 gaps += span - source.count;

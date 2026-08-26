@@ -48,8 +48,8 @@ latency: $(ANALYZER)
 # a reference to, the rest of the thread support stays behind as weak symbols
 # that resolve to zero, and the program dies jumping to address zero the moment
 # it uses one. Naming a symbol from that archive drags the implementation in.
-# From 2.34 on libpthread is merged into libc and the flag costs nothing -
-# measured here, with and without it the binary is byte for byte the same.
+# From 2.34 on libpthread is merged into libc and the flag has nothing left to
+# pull in, so it costs nothing to keep.
 $(APP): $(SOURCES) $(HEADERS)
 	mkdir -p $(BUILD)
 	@echo 'int main(){}' | $(CXX) -static -x c++ - -o /dev/null 2>/dev/null || { \

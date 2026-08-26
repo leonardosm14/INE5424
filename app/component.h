@@ -61,9 +61,10 @@ const Port PORT_VEHICLE = ROLE_FUSOR + 1;
 // One reading, and one announcement, per second.
 const long PERIOD_NS = 1000L * 1000 * 1000;
 
-// An absolute deadline is immune to being interrupted by a signal - and SIGIO
-// arrives on every frame - and does not drift, unlike sleeping for an interval.
-// Both agents that publish periodically use these.
+// An absolute deadline does not drift, unlike sleeping for an interval, and a
+// signal - SIGIO arrives on every frame - costs it nothing: the deadline is
+// still the same on the way back in, which is what the EINTR loop in
+// wait_until() relies on. Both agents that publish periodically use these.
 void advance(timespec *deadline, long nanoseconds);
 void wait_until(const timespec &deadline);
 
