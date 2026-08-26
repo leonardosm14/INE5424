@@ -1,0 +1,36 @@
+#!/bin/sh
+
+mkdir -p /proc /sys /dev /student
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+ip link set lo up
+ip link set eth0 up 2>/dev/null || true
+
+SO2_VM_ID=0
+for argument in $(cat /proc/cmdline); do
+    case "$argument" in
+        so2.vm_id=*) SO2_VM_ID="${argument#so2.vm_id=}" ;;
+    esac
+done
+export SO2_VM_ID
+
+echo
+echo "=== INE5424 x86_64 minimal Linux starter ==="
+echo "VM id: $SO2_VM_ID"
+uname -a
+ip link
+echo
+
+if [ -x /student/app ]; then
+    echo "Starting /student/app ..."
+    /student/app &
+    echo "Student application PID: $!"
+else
+    echo "No /student/app installed yet."
+fi
+
+echo "Interactive shell ready. Use 'poweroff -f' to stop the VM."
+echo
+exec setsid cttyhack sh

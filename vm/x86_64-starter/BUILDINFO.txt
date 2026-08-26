@@ -1,0 +1,30 @@
+INE5424 x86_64 Minimal Linux Starter
+Bundle version: 6.15.5-class1
+Architecture: x86_64
+Kernel: Linux 6.15.5, build #2, SMP PREEMPT_RT
+Kernel artifact: bzImage, approximately 12 MiB
+Initramfs: static BusyBox newc CPIO, approximately 3.4 MiB
+VM resources: 1 vCPU, 128 MiB RAM
+QEMU machine: q35
+QEMU NIC: virtio-net-pci
+QEMU network: socket multicast 230.0.0.1:1234
+
+Build compiler:
+gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+
+Validation QEMU:
+QEMU emulator version 6.2.0 (Debian 1:6.2+dfsg-2ubuntu6.31)
+
+Essential kernel configuration verified:
+CONFIG_EXPERT=y
+CONFIG_PREEMPT_RT=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_PACKET=y
+CONFIG_DEVTMPFS=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_NET=y
+CONFIG_SERIAL_8250_CONSOLE=y
+
+The full configuration is included as kernel.config.
+The raw-Ethernet student solution is intentionally not included.
