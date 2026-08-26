@@ -42,6 +42,14 @@ if [ "$VM_COUNT" -gt 16 ]; then
     exit 1
 fi
 
+# The other end of the same knob: the assertions below are about vehicles hearing
+# each other, so a single one has nobody to hear and fails a test that is working
+# as intended. Say so here instead of reporting it as a failed run.
+if [ "$VM_COUNT" -lt 2 ]; then
+    echo "SO2_VM_COUNT is $VM_COUNT, and the fleet test needs at least 2 vehicles" >&2
+    exit 1
+fi
+
 # QEMU emulates unless it is told otherwise - its manual is explicit that "by
 # default, tcg is used". Left at that, a machine that can virtualise would run
 # x86 on x86 through the interpreter, and the latency measured would be the

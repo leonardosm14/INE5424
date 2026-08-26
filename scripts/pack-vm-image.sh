@@ -32,6 +32,20 @@ if ! file "$APP" | grep -q 'statically linked'; then
     exit 1
 fi
 
+# The staging directory is wiped before it is rebuilt, so it may not land inside
+# vm/: that holds the course starter, and its SHA256SUMS is the whole answer to
+# "did you touch the image?". The Makefile always passes build/, which never
+# trips this - it only fires on an IMAGE overridden on the command line.
+VM_DIR="$(readlink -f -- vm)"
+STAGE_DIR="$(readlink -f -- "$(dirname "$IMAGE")")"
+case "$STAGE_DIR" in
+    "$VM_DIR" | "$VM_DIR"/*)
+        echo "refusing to stage in $STAGE_DIR: vm/ holds the course starter, and" >&2
+        echo "this script wipes the staging directory before rebuilding it" >&2
+        exit 1
+        ;;
+esac
+
 STAGE="$(dirname "$IMAGE")/rootfs"
 rm -rf "$STAGE"
 install -D -m 0755 "$APP" "$STAGE/student/app"

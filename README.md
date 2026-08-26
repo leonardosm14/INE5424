@@ -67,7 +67,7 @@ initramfs to be extended: later entries replace earlier ones.
 | Variable | Default | What it changes |
 |---|---|---|
 | `SO2_MCAST` | `239.5.4.24:15424` | the multicast group that emulates the cable |
-| `SO2_VM_COUNT` | `5` | vehicles in the fleet |
+| `SO2_VM_COUNT` | `5` | vehicles in the fleet, from 2 to 16: the assertions are about vehicles hearing each other, and the application records up to 16 |
 | `SO2_TIMEOUT` | `180` | seconds a vehicle may take before the test fails |
 | `SO2_ACCEL` | `kvm` when the machine has it, else `tcg` | QEMU accelerator. Emulation is QEMU's own default, so without this the fleet would be interpreted even on a host that can virtualise |
 | `SO2_CPU` | `host` under `kvm`, else `qemu64` | CPU model shown to the guest. QEMU's default advertises nested virtualisation, which no guest here uses and no host has to spare |
