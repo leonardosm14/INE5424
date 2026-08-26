@@ -82,7 +82,7 @@ class NIC : public Ethernet,
             _statistics.tx_errors++;
             return nullptr;
         }
-        Buffer *buf = allocate_buffer();
+        Buffer *buf = allocate_buffer(0, Traits<NIC>::SEND_BUFFERS);
         if (buf == nullptr) {
             _statistics.tx_errors++;
             return nullptr;
@@ -165,9 +165,12 @@ class NIC : public Ethernet,
     }
 
  private:
-    Buffer *allocate_buffer() {
+    // Traits names two halves and the pool honours them, because the two ends
+    // fail differently: out of buffers the drain leaves the frame in the socket,
+    // while a send that cannot allocate drops the reading for good.
+    Buffer *allocate_buffer(unsigned int first, unsigned int last) {
         std::lock_guard<std::mutex> lock(_pool_mutex);
-        for (unsigned int i = 0; i < BUFFER_SIZE; ++i) {
+        for (unsigned int i = first; i < last; ++i) {
             if (!_buffer[i].busy()) {
                 _buffer[i].take();
                 return &_buffer[i];
@@ -191,10 +194,11 @@ class NIC : public Ethernet,
 
     void drain() {
         for (;;) {
-            Buffer *buf = allocate_buffer();
+            Buffer *buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
             if (buf == nullptr) {
                 _pool_exhausted.store(true);
-                buf = allocate_buffer();  // a free() may have landed in between
+                // a free() may have landed in between
+                buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
                 if (buf == nullptr) {
                     return;  // nothing was dropped: the frame is still in the socket
                 }
