@@ -53,11 +53,11 @@ class Protocol : private NIC::Observer {
         operator bool() const {
             return (_paddr != Physical_Address() || _port != PORT_NONE);
         }
-        // const, e a assinatura do esboço no resto. Sem ele o operador não é
-        // viável para um operando constante, a resolução cai na conversão para
-        // bool - que é const - e dois endereços diferentes comparam iguais, sem
-        // aviso nenhum. Medido: `const Address a(...,7), b(...,9); a == b` dá
-        // true. É a única mudança nesta linha dele.
+        // const, and his signature otherwise. Without it the operator is not
+        // viable for a const operand, resolution falls back on the conversion
+        // to bool - which is const - and two different addresses compare equal
+        // with no warning at all. Measured: `const Address a(...,7), b(...,9);
+        // a == b` gives true. The const is the only change to his line.
         bool operator==(Address a) const {
             return (_paddr == a._paddr) && (_port == a._port);
         }
