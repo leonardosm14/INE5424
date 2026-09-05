@@ -13,7 +13,14 @@ IMAGE := $(BUILD)/initramfs.cpio
 UNIT_TESTS := $(BUILD)/unit-tests
 ANALYZER := $(BUILD)/analyze-capture
 
-SOURCES := app/vehicle.cpp app/component.cpp lib/source/engine.cpp lib/source/stack.cpp
+LIB := $(BUILD)/lib/libvehicle.a
+
+LIB_SOURCES := $(wildcard lib/source/*.cpp)
+LIB_OBJECTS := $(patsubst lib/source/%.cpp,$(BUILD)/lib/%.o,$(LIB_SOURCES))
+
+LIB_HEADERS := $(shell find lib/include -name '*.h')
+
+SOURCES := app/vehicle.cpp app/component.cpp
 HEADERS := $(shell find app lib/include -name '*.h')
 
 # A rule that dies half way leaves a truncated target with a fresh timestamp,
@@ -40,6 +47,15 @@ fleet: $(IMAGE)
 
 latency: $(ANALYZER)
 	./$(ANALYZER) $(LOGS)/vm*.pcap
+	
+# Lib
+$(BUILD)/lib/%.o: lib/source/%.cpp $(LIB_HEADERS)
+	mkdir -p $(BUILD)/lib
+	$(CXX) $(CXXFLAGS) -Ilib/include -c $< -o $@
+
+$(LIB): $(LIB_OBJECTS)
+	mkdir -p $(BUILD)/lib
+	ar rcs $@ $^
 
 # The VMs have no dynamic loader, so the application has to be linked statically.
 #
@@ -59,7 +75,7 @@ $(APP): $(SOURCES) $(HEADERS)
 	    echo "  Debian/Ubuntu: apt-get install libstdc++-*-dev, which normally comes with g++"; \
 	    echo "  Fedora/RHEL:   dnf install glibc-static libstdc++-static"; \
 	    exit 1; }
-	$(CXX) $(CXXFLAGS) -static $(SOURCES) -Wl,-u,pthread_join -o $@
+	$(CXX) $(CXXFLAGS) -static $(SOURCES) -L$(BUILD)/lib -lvehicle -Wl,-u,pthread_join -o $@
 
 $(IMAGE): $(APP) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
 	./scripts/pack-vm-image.sh $(APP) $@
