@@ -35,56 +35,51 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
         throw std::runtime_error("failed to create the raw socket");
     }
 
-    try {
-        _ifindex = if_nametoindex(Traits<Engine>::INTERFACE);
-        if (_ifindex == 0) {
-            throw std::runtime_error("interface not found");
-        }
+    _ifindex = if_nametoindex(Traits<Engine>::INTERFACE);
+    if (_ifindex == 0) {
+        throw std::runtime_error("interface not found");
+    }
 
-        sockaddr_ll address = {};
-        address.sll_family = AF_PACKET;
-        address.sll_protocol = htons(Traits<Engine>::PROTOCOL);
-        address.sll_ifindex = _ifindex;
-        if (bind(_socket, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
-            throw std::runtime_error("failed to bind the socket to the interface");
-        }
+    sockaddr_ll address = {};
+    address.sll_family = AF_PACKET;
+    address.sll_protocol = htons(Traits<Engine>::PROTOCOL);
+    address.sll_ifindex = _ifindex;
+    if (bind(_socket, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
+        throw std::runtime_error("failed to bind the socket to the interface");
+    }
 
-        ifreq request = {};
-        std::strncpy(request.ifr_name, Traits<Engine>::INTERFACE, IFNAMSIZ - 1);
-        if (ioctl(_socket, SIOCGIFHWADDR, &request) < 0) {
-            throw std::runtime_error("failed to read the interface address");
-        }
-        _address = Ethernet::Address(
-                reinterpret_cast<const unsigned char *>(request.ifr_hwaddr.sa_data));
+    ifreq request = {};
+    std::strncpy(request.ifr_name, Traits<Engine>::INTERFACE, IFNAMSIZ - 1);
+    if (ioctl(_socket, SIOCGIFHWADDR, &request) < 0) {
+        throw std::runtime_error("failed to read the interface address");
+    }
+    _address = Ethernet::Address(
+            reinterpret_cast<const unsigned char *>(request.ifr_hwaddr.sa_data));
 
-        struct sigaction action = {};
-        action.sa_handler = &Engine::handle_sigio;
-        sigemptyset(&action.sa_mask);
-        action.sa_flags = SA_RESTART;
-        if (sigaction(SIGIO, &action, nullptr) < 0) {
-            throw std::runtime_error("failed to install the SIGIO handler");
-        }
+    struct sigaction action = {};
+    action.sa_handler = &Engine::handle_sigio;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    if (sigaction(SIGIO, &action, nullptr) < 0) {
+        throw std::runtime_error("failed to install the SIGIO handler");
+    }
 
-        // One engine per process: the handler has a single process-wide
-        // semaphore to hand the frame over to. Stage 2 brings a second
-        // transport, and with it a table indexed by descriptor.
-        Engine *unclaimed = nullptr;
-        if (!_instance.compare_exchange_strong(unclaimed, this)) {
-            throw std::runtime_error("this process already has a socket engine");
-        }
+    // One engine per process: the handler has a single process-wide
+    // semaphore to hand the frame over to. Stage 2 brings a second
+    // transport, and with it a table indexed by descriptor.
+    Engine *unclaimed = nullptr;
+    if (!_instance.compare_exchange_strong(unclaimed, this)) {
+        throw std::runtime_error("this process already has a socket engine");
+    }
 
-        // Only now, with the handler installed and the engine reachable from
-        // it. Until then SIGIO would terminate the process, and a peer already
-        // talking on the bus can trigger one at any moment.
-        int flags = fcntl(_socket, F_GETFL);
-        if (flags < 0 || fcntl(_socket, F_SETOWN, getpid()) < 0 ||
-            fcntl(_socket, F_SETFL, flags | O_ASYNC) < 0) {
-            _instance.store(nullptr);
-            throw std::runtime_error("failed to enable asynchronous notification");
-        }
-    } catch (...) {
-        close(_socket);
-        throw;
+    // Only now, with the handler installed and the engine reachable from
+    // it. Until then SIGIO would terminate the process, and a peer already
+    // talking on the bus can trigger one at any moment.
+    int flags = fcntl(_socket, F_GETFL);
+    if (flags < 0 || fcntl(_socket, F_SETOWN, getpid()) < 0 ||
+        fcntl(_socket, F_SETFL, flags | O_ASYNC) < 0) {
+        _instance.store(nullptr);
+        throw std::runtime_error("failed to enable asynchronous notification");
     }
 }
 
