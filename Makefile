@@ -66,7 +66,7 @@ $(LIB): $(LIB_OBJECTS)
 # it uses one. Naming a symbol from the archive drags the implementation in. From
 # 2.34 on libpthread lives inside libc and the flag has nothing left to pull, so
 # keeping it costs nothing.
-$(APP): $(SOURCES) $(HEADERS)
+$(APP): $(SOURCES) $(HEADERS) $(LIB)
 	mkdir -p $(BUILD)
 	@echo 'int main(){}' | $(CXX) -static -x c++ - -o /dev/null 2>/dev/null || { \
 	    echo "This application is linked statically, and this compiler cannot:"; \
