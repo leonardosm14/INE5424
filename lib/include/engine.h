@@ -10,10 +10,8 @@
  * Copyright (c) 2026. All rights reserved.
  */
 
-#ifndef ENGINE_H_
-#define ENGINE_H_
-
-#include <atomic>
+#ifndef LIB_INCLUDE_ENGINE_H_
+#define LIB_INCLUDE_ENGINE_H_
 
 #include "lib/include/ethernet.h"
 #include "lib/include/utils/semaphore.h"
@@ -43,7 +41,7 @@ class Engine {
     Ethernet::Address _address;
     Semaphore _event;
 
-    static std::atomic<Engine *> _instance;
+    static Engine *_instance;
 };
 
-#endif  // ENGINE_H_
+#endif  // LIB_INCLUDE_ENGINE_H_

@@ -22,10 +22,7 @@
 
 #include "lib/include/utils/traits.h"
 
-static_assert(std::atomic<Engine *>::is_always_lock_free,
-              "the SIGIO handler reads this pointer, so it cannot take a lock");
-
-std::atomic<Engine *> Engine::_instance{nullptr};
+Engine *Engine::_instance = nullptr;
 
 Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
     // Bound to our own ethertype, so the kernel drops everything else, the
@@ -64,21 +61,20 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
         throw std::runtime_error("failed to install the SIGIO handler");
     }
 
-    // One engine per process: the handler has a single process-wide
-    // semaphore to hand the frame over to. Stage 2 brings a second
-    // transport, and with it a table indexed by descriptor.
-    Engine *unclaimed = nullptr;
-    if (!_instance.compare_exchange_strong(unclaimed, this)) {
+    // One engine per process: the handler has a single process-wide semaphore
+    // to hand the frame over to.
+    if (_instance != nullptr) {
         throw std::runtime_error("this process already has a socket engine");
     }
+    _instance = this;
 
-    // Only now, with the handler installed and the engine reachable from
-    // it. Until then SIGIO would terminate the process, and a peer already
-    // talking on the bus can trigger one at any moment.
+    // Only now, with the handler installed and the engine reachable from it.
+    // Until then SIGIO would terminate the process, and a peer already talking
+    // on the bus can trigger one at any moment.
     int flags = fcntl(_socket, F_GETFL);
     if (flags < 0 || fcntl(_socket, F_SETOWN, getpid()) < 0 ||
         fcntl(_socket, F_SETFL, flags | O_ASYNC) < 0) {
-        _instance.store(nullptr);
+        _instance = nullptr;
         throw std::runtime_error("failed to enable asynchronous notification");
     }
 }
@@ -86,10 +82,8 @@ Engine::Engine() : _socket(-1), _ifindex(0), _event(0) {
 Engine::~Engine() {
     // Disarm before the semaphore the handler posts to disappears: drop
     // O_ASYNC first, then ignore SIGIO. F_SETOWN aimed the signal at the
-    // process, so a pending one can still land inside this destructor. The order
-    // below keeps that harmless: until SIG_IGN takes hold the handler still
-    // finds _instance pointing here, and _event outlives this body because
-    // members are destroyed only after it returns.
+    // process, so a pending one can still land inside this destructor. The
+    // pointer stays valid until SIGIO is ignored.
     int flags = fcntl(_socket, F_GETFL);
     if (flags != -1) {
         fcntl(_socket, F_SETFL, flags & ~O_ASYNC);
@@ -99,7 +93,7 @@ Engine::~Engine() {
     sigemptyset(&ignore.sa_mask);
     sigaction(SIGIO, &ignore, nullptr);
 
-    _instance.store(nullptr);
+    _instance = nullptr;
     close(_socket);
 }
 
@@ -151,12 +145,9 @@ void Engine::signal_event() {
 }
 
 void Engine::handle_sigio(int) {
-    // A handler has to leave errno as it found it: the code it interrupted may
-    // be sitting between a failed syscall and the test of errno.
     int saved = errno;
-    Engine *engine = _instance.load();
-    if (engine != nullptr) {
-        engine->signal_event();
+    if (_instance != nullptr) {
+        _instance->signal_event();
     }
     errno = saved;
 }

@@ -9,8 +9,8 @@
  * Copyright (c) 2026. All rights reserved.
  */
 
-#ifndef UTILS_SEMAPHORE_H_
-#define UTILS_SEMAPHORE_H_
+#ifndef LIB_INCLUDE_UTILS_SEMAPHORE_H_
+#define LIB_INCLUDE_UTILS_SEMAPHORE_H_
 
 #include <semaphore.h>
 
@@ -47,4 +47,4 @@ class Semaphore {
     sem_t _semaphore;
 };
 
-#endif  // UTILS_SEMAPHORE_H_
+#endif  // LIB_INCLUDE_UTILS_SEMAPHORE_H_
