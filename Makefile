@@ -47,11 +47,11 @@ fleet: $(IMAGE)
 
 latency: $(ANALYZER)
 	./$(ANALYZER) $(LOGS)/vm*.pcap
-	
+
 # Lib
 $(BUILD)/lib/%.o: lib/source/%.cpp $(LIB_HEADERS)
 	mkdir -p $(BUILD)/lib
-	$(CXX) $(CXXFLAGS) -Ilib/include -c $< -o $@
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(LIB): $(LIB_OBJECTS)
 	mkdir -p $(BUILD)/lib

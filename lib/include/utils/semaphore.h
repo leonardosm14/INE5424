@@ -9,16 +9,20 @@
  * Copyright (c) 2026. All rights reserved.
  */
 
-#ifndef LIB_INCLUDE_UTILS_SEMAPHORE_H_
-#define LIB_INCLUDE_UTILS_SEMAPHORE_H_
+#ifndef UTILS_SEMAPHORE_H_
+#define UTILS_SEMAPHORE_H_
 
 #include <semaphore.h>
 
 #include <cerrno>
 
 // sem_init, sem_post and sem_destroy go unchecked. None of them can fail the
-// way this project uses them: every semaphore is built with 0, and the counts
-// stay in the tens, nowhere near SEM_VALUE_MAX.
+// way this project uses them: the counts stay in the tens, nowhere near
+// SEM_VALUE_MAX, and every semaphore lives for the whole run.
+//
+// pshared is 0 because everything synchronised here lives in one process: the
+// NIC's receive thread against the application's threads. Nothing is shared
+// across processes; between them the medium is the Ethernet bus.
 class Semaphore {
  public:
     explicit Semaphore(unsigned int value = 0) {
@@ -47,4 +51,4 @@ class Semaphore {
     sem_t _semaphore;
 };
 
-#endif  // LIB_INCLUDE_UTILS_SEMAPHORE_H_
+#endif  // UTILS_SEMAPHORE_H_

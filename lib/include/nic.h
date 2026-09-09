@@ -46,13 +46,7 @@ class NIC : public Ethernet,
 
  public:
     ~NIC() {
-        // Has to be the first thing here: the thread touches the pool and the
-        // observer list, and both die when this body returns.
-        set_running(false);
-        if (_receive_thread.joinable()) {
-            Engine::signal_event();
-            _receive_thread.join();
-        }
+        stop();
     }
 
     // In the specification, but not on the data path. The buffer-oriented calls
@@ -118,10 +112,7 @@ class NIC : public Ethernet,
     }
 
     int unmarshal(Buffer *buf, Address *src, Address *dst, void *data, unsigned int size) {
-        unsigned int payload_size = 0;
-        if (buf->size() > sizeof(Ethernet::Header)) {
-            payload_size = buf->size() - sizeof(Ethernet::Header);
-        }
+        unsigned int payload_size = buf->size() - sizeof(Ethernet::Header);
         if (payload_size < size) {
             size = payload_size;
         }
@@ -154,6 +145,16 @@ class NIC : public Ethernet,
         std::call_once(_started, [this] {
             _receive_thread = std::thread(&NIC::receive_loop, this);
         });
+    }
+
+    // Symmetric to start(). After this nothing is notified any more, so no
+    // observer can be reached while it is being destroyed. Idempotent.
+    void stop() {
+        set_running(false);
+        if (_receive_thread.joinable()) {
+            Engine::signal_event();
+            _receive_thread.join();
+        }
     }
 
  private:

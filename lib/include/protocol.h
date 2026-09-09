@@ -84,8 +84,9 @@ class Protocol : private NIC::Observer {
     };
 
     // Both ports plus the payload length. The length travels instead of being
-    // derived from the frame size because Ethernet pads short frames to 60
-    // bytes, and the padding looks exactly like payload on the other side.
+    // derived from the frame size because a frame can carry more bytes than the
+    // payload: real Ethernet pads anything under 60 bytes, and the padding is
+    // indistinguishable from payload on the other side.
     class Header {
      public:
         Header() : _from(0), _to(0), _size(0) {

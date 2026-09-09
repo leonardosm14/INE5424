@@ -10,11 +10,10 @@
  * Copyright (c) 2026. All rights reserved.
  */
 
-#ifndef LIB_INCLUDE_ENGINE_H_
-#define LIB_INCLUDE_ENGINE_H_
+#ifndef ENGINE_H_
+#define ENGINE_H_
 
 #include "lib/include/ethernet.h"
-#include "lib/include/utils/semaphore.h"
 
 class Engine {
  protected:
@@ -24,8 +23,7 @@ class Engine {
     int send(const void *frame, unsigned int size);
 
     // Size of the next frame from a peer, 0 when the socket is empty, -1 when
-    // the socket failed. Frames this host sent are dropped here. Every incoming
-    // frame passes through this one point, so a range check would go here.
+    // the socket failed. Frames this host sent are dropped here.
     int receive(void *frame, unsigned int size);
 
     const Ethernet::Address &address() const;
@@ -39,9 +37,6 @@ class Engine {
     int _socket;
     int _ifindex;
     Ethernet::Address _address;
-    Semaphore _event;
-
-    static Engine *_instance;
 };
 
-#endif  // LIB_INCLUDE_ENGINE_H_
+#endif  // ENGINE_H_

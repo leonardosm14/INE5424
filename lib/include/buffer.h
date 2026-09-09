@@ -36,9 +36,9 @@ class Buffer {
         _size = size;
     }
 
-    // busy()/take() are called from the NIC's pool scan, hold() from the
-    // observed's notification and release() from whichever thread frees a
-    // buffer; none of those share a lock, so _holders keeps its own.
+    // busy() and take() run under the NIC's pool mutex, hold() under the
+    // observed's, and release() under neither. Three different locks reach
+    // _holders, so it keeps one of its own.
     bool busy() const {
         _mutex.p();
         bool result = _holders != 0;

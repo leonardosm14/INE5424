@@ -40,7 +40,8 @@ No network access, no root, no capture permissions.
 
 ```
 app/     the vehicle application: Vehicle, Component and its five roles
-lib/     the communication library; an application includes only lib/include/stack.h
+lib/     the communication library, built into build/lib/libvehicle.a; an
+         application includes only lib/include/stack.h and links with -lvehicle
 tests/   the fleet test, the unit tests and the capture analysis
 scripts/ builds the initramfs the VMs boot
 doc/     one directory per delivery: entrega-1/ has the report, the slides and the diagrams
