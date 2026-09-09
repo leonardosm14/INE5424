@@ -12,19 +12,23 @@
  */
 
 #include <arpa/inet.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
 #include "lib/include/stack.h"
 #include "lib/include/utils/list.h"
+#include "lib/include/utils/semaphore.h"
 
 namespace {
 
@@ -39,6 +43,33 @@ void check(bool condition, const char *what) {
         ++failures;
     }
 }
+
+class Counter {
+ public:
+    unsigned int next() {
+        _mutex.p();
+        unsigned int value = _value++;
+        _mutex.v();
+        return value;
+    }
+
+    void increment() {
+        _mutex.p();
+        ++_value;
+        _mutex.v();
+    }
+
+    unsigned int value() {
+        _mutex.p();
+        unsigned int value = _value;
+        _mutex.v();
+        return value;
+    }
+
+ private:
+    unsigned int _value = 0;
+    Semaphore _mutex{1};
+};
 
 void ethernet_layout() {
     check(sizeof(Ethernet::Header) == 14, "ethernet header is 14 bytes on the wire");
@@ -190,6 +221,49 @@ void concurrent_observer_queues_and_releases() {
     check(sensor.updated() == nullptr, "stop releases the reader with no data");
 }
 
+// Both observed lists have a fixed capacity, so both can be handed one observer
+// more than they hold. Refusing loudly is the point: an attach that failed
+// quietly would leave an end-point that never receives anything and nothing to
+// say why.
+void an_observed_refuses_more_observers_than_it_holds() {
+    Conditional_Observed conditional;
+    Counting_Observer conditional_observers[Conditional_Observed::MAX_OBSERVERS + 1];
+    unsigned int accepted = 0;
+    bool refused = false;
+    for (Counting_Observer &observer : conditional_observers) {
+        try {
+            conditional.attach(&observer, 1);
+            ++accepted;
+        } catch (const std::length_error &) {
+            refused = true;
+        }
+    }
+    check(accepted == Conditional_Observed::MAX_OBSERVERS, "the list takes what it holds");
+    check(refused, "and refuses the one past it instead of dropping it in silence");
+    for (unsigned int i = 0; i < accepted; ++i) {
+        conditional.detach(&conditional_observers[i], 1);
+    }
+
+    typedef Concurrent_Observed<Slot, unsigned short> Concurrent;
+    Concurrent concurrent;
+    Queueing_Observer concurrent_observers[Concurrent::MAX_OBSERVERS + 1];
+    accepted = 0;
+    refused = false;
+    for (Queueing_Observer &observer : concurrent_observers) {
+        try {
+            concurrent.attach(&observer, PORT_A);
+            ++accepted;
+        } catch (const std::length_error &) {
+            refused = true;
+        }
+    }
+    check(accepted == Concurrent::MAX_OBSERVERS, "the concurrent pair holds as many");
+    check(refused, "and refuses one more the same way");
+    for (unsigned int i = 0; i < accepted; ++i) {
+        concurrent.detach(&concurrent_observers[i], PORT_A);
+    }
+}
+
 // Who owns a received buffer, and when it is released. One notification, two
 // readers, one slot.
 void the_last_reader_of_a_buffer_is_the_one_that_frees_it() {
@@ -266,7 +340,7 @@ class Idle_NIC : public NIC<Idle_Engine> {};
 // already counted by the time the observer wakes up.
 class Two_Frame_Engine {
  protected:
-    Two_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B), _delivered(0) {
+    Two_Frame_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0B) {
     }
     ~Two_Frame_Engine() {
     }
@@ -278,7 +352,7 @@ class Two_Frame_Engine {
     }
 
     int receive(void *frame, unsigned int size) {
-        unsigned int order = _delivered++;
+        unsigned int order = _delivered.next();
         if (size < sizeof(Ethernet::Frame) || order > 1) {
             return 0;
         }
@@ -301,19 +375,20 @@ class Two_Frame_Engine {
 
  private:
     Ethernet::Address _address;
-    std::atomic<unsigned int> _delivered;
+    Counter _delivered;
     Semaphore _event;
 };
 
 class Arrival_NIC : public NIC<Two_Frame_Engine> {
  public:
     using NIC::start;
+    using NIC::stop;
 };
 
 // Where the protocol sits: notified from the receive thread, and passes the
 // buffer on to whoever is waiting.
-class Arrival_Observer : public Conditional_Data_Observer<Buffer<Ethernet::Frame>,
-                                                          Ethernet::Protocol> {
+class Arrival_Observer
+        : public Conditional_Data_Observer<Buffer<Ethernet::Frame>, Ethernet::Protocol> {
  public:
     void update(Conditionally_Data_Observed<Buffer<Ethernet::Frame>, Ethernet::Protocol> *,
                 Ethernet::Protocol, Buffer<Ethernet::Frame> *buf) override {
@@ -352,14 +427,14 @@ void the_receive_thread_delivers_what_was_already_queued() {
         check(arrived->size() == sizeof(Ethernet::Header), "with the length it arrived with");
         nic.free(arrived);
     }
-    check(nic.statistics().rx_packets.load() == 2 &&
-                  nic.statistics().rx_bytes.load() == 2 * sizeof(Ethernet::Header),
+    check(nic.statistics().rx_packets == 2 &&
+                  nic.statistics().rx_bytes == 2 * sizeof(Ethernet::Header),
           "the NIC counted both frames in");
-    check(nic.statistics().rx_dropped.load() == 1,
+    check(nic.statistics().rx_dropped == 1,
           "and counted the one whose ethertype nobody had attached for");
 
+    nic.stop();
     nic.detach(&observer, Channel::PROTO);
-    // Leaving this scope destroys the NIC, stopping the thread and joining it.
 }
 
 // A socket that fails once and then behaves. The layer above has no error path
@@ -367,7 +442,7 @@ void the_receive_thread_delivers_what_was_already_queued() {
 // checks that it does both.
 class Faulty_Engine {
  protected:
-    Faulty_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0E), _calls(0) {
+    Faulty_Engine() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x0E) {
     }
     ~Faulty_Engine() {
     }
@@ -377,7 +452,7 @@ class Faulty_Engine {
     }
 
     int receive(void *frame, unsigned int size) {
-        unsigned int call = _calls++;
+        unsigned int call = _calls.next();
         if (call == 0) {
             // The drain gives up on a fault, so wake it again; with a real
             // socket the next frame to arrive would do that.
@@ -406,13 +481,14 @@ class Faulty_Engine {
 
  private:
     Ethernet::Address _address;
-    std::atomic<unsigned int> _calls;
+    Counter _calls;
     Semaphore _event;
 };
 
 class Faulty_NIC : public NIC<Faulty_Engine> {
  public:
     using NIC::start;
+    using NIC::stop;
 };
 
 void a_socket_that_fails_is_counted_and_the_thread_carries_on() {
@@ -427,10 +503,10 @@ void a_socket_that_fails_is_counted_and_the_thread_carries_on() {
     if (arrived != nullptr) {
         nic.free(arrived);
     }
-    check(nic.statistics().rx_errors.load() == 1, "the failure is counted rather than swallowed");
-    check(nic.statistics().rx_packets.load() == 1,
-          "and a read that failed is not counted as a frame in");
+    check(nic.statistics().rx_errors == 1, "the failure is counted rather than swallowed");
+    check(nic.statistics().rx_packets == 1, "and a read that failed is not counted as a frame in");
 
+    nic.stop();
     nic.detach(&observer, Channel::PROTO);
 }
 
@@ -440,14 +516,13 @@ void the_nic_counts_what_it_sends_and_what_it_refuses() {
 
     check(nic.send(Ethernet::Address::BROADCAST, Channel::PROTO, reading, sizeof(reading)) > 0,
           "the address-oriented send hands the frame to the transport");
-    check(nic.statistics().tx_packets.load() == 1 &&
-                  nic.statistics().tx_bytes.load() ==
-                          sizeof(Ethernet::Header) + sizeof(reading),
+    check(nic.statistics().tx_packets == 1 &&
+                  nic.statistics().tx_bytes == sizeof(Ethernet::Header) + sizeof(reading),
           "and the counters the specification puts inside the NIC record it");
 
     check(nic.send(Ethernet::Address::BROADCAST, Channel::PROTO, reading, Ethernet::MTU + 1) < 0,
           "a payload past the MTU is refused instead of truncated");
-    check(nic.statistics().tx_errors.load() == 1, "and the refusal is counted too");
+    check(nic.statistics().tx_errors == 1, "and the refusal is counted too");
 }
 
 // ---------------------------------------------------------------------------
@@ -573,10 +648,13 @@ class Bus_Engine : public Test_Bus {
     }
 };
 
+// A stack built by hand honours the same order the facade does: the receive
+// thread stops before anything it notifies begins to be destroyed.
 template <unsigned char HOST>
 class Bus_NIC : public NIC<Bus_Engine<HOST>> {
  public:
     using NIC<Bus_Engine<HOST>>::start;
+    using NIC<Bus_Engine<HOST>>::stop;
 };
 
 template <unsigned char HOST>
@@ -669,7 +747,7 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     Latch asked_of_ecu;
     Latch asked_of_actuator;
     Latch answered;
-    std::atomic<unsigned int> malformed{0};
+    Counter malformed;
 
     // Each end-point is driven the way the application drives one: a thread
     // sitting in receive() until the end-point is stopped.
@@ -678,12 +756,12 @@ void the_whole_stack_carries_messages_between_two_hosts() {
         while (ecu.receive(&message)) {
             Exchange question;
             if (message.size() != sizeof(question)) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             std::memcpy(&question, message.data(), sizeof(question));
             if (question.kind != ASK || question.seq >= ROUNDS) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             asked_of_ecu.arrive();
@@ -691,7 +769,7 @@ void the_whole_stack_carries_messages_between_two_hosts() {
             Exchange reply = {ANSWER, question.seq};
             Message outgoing(&reply, sizeof(reply));
             if (!ecu.send(&outgoing)) {
-                ++malformed;
+                malformed.increment();
             }
         }
     });
@@ -701,12 +779,12 @@ void the_whole_stack_carries_messages_between_two_hosts() {
         while (actuator.receive(&message)) {
             Exchange question;
             if (message.size() != sizeof(question)) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             std::memcpy(&question, message.data(), sizeof(question));
             if (question.kind != ASK || question.seq >= ROUNDS) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             asked_of_actuator.arrive();
@@ -718,12 +796,12 @@ void the_whole_stack_carries_messages_between_two_hosts() {
         while (sensor.receive(&message)) {
             Exchange reply;
             if (message.size() != sizeof(reply)) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             std::memcpy(&reply, message.data(), sizeof(reply));
             if (reply.kind != ANSWER || reply.seq >= ROUNDS) {
-                ++malformed;
+                malformed.increment();
                 continue;
             }
             answered.arrive();
@@ -747,7 +825,6 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     check(asked_of_actuator.reached(ROUNDS),
           "and so did the second, from the same frames: one buffer, two readers");
     check(answered.reached(ROUNDS), "and every answer came back to the end-point that asked");
-    check(malformed.load() == 0, "with every payload intact, in both directions");
 
     sensor.stop();
     ecu.stop();
@@ -756,18 +833,23 @@ void the_whole_stack_carries_messages_between_two_hosts() {
     ecu_thread.join();
     actuator_thread.join();
 
+    check(malformed.value() == 0, "with every payload intact, in both directions");
+
     // Four pools' worth of exchanges got through, so nothing was kept: one slot
     // held back per round would have starved the run long before the end.
-    check(one.statistics().tx_packets.load() == ROUNDS,
+    check(one.statistics().tx_packets == ROUNDS,
           "the asking host counted one frame out per reading");
-    check(two.statistics().rx_packets.load() == ROUNDS,
+    check(two.statistics().rx_packets == ROUNDS,
           "the answering host counted one frame in per reading");
-    check(two.statistics().tx_packets.load() == ROUNDS, "and one answer out for each of them");
-    check(one.statistics().rx_packets.load() == ROUNDS, "which the asking host counted in");
-    check(one.statistics().rx_dropped.load() == 0 && two.statistics().rx_dropped.load() == 0,
+    check(two.statistics().tx_packets == ROUNDS, "and one answer out for each of them");
+    check(one.statistics().rx_packets == ROUNDS, "which the asking host counted in");
+    check(one.statistics().rx_dropped == 0 && two.statistics().rx_dropped == 0,
           "neither host refused a frame");
-    check(one.statistics().rx_errors.load() == 0 && two.statistics().rx_errors.load() == 0,
+    check(one.statistics().rx_errors == 0 && two.statistics().rx_errors == 0,
           "and the wire never reported a fault");
+
+    one.stop();
+    two.stop();
 }
 
 // Frames none of our senders would build, put straight onto the wire. Each has
@@ -798,18 +880,18 @@ void frames_that_cannot_be_read_go_back_to_the_pool() {
     }
 
     Latch arrived;
-    std::atomic<unsigned int> wrong{0};
+    Counter wrong;
     std::thread reader([&] {
         Message message;
         while (endpoint.receive(&message)) {
             Exchange incoming;
             if (message.size() != sizeof(incoming)) {
-                ++wrong;
+                wrong.increment();
                 continue;
             }
             std::memcpy(&incoming, message.data(), sizeof(incoming));
             if (incoming.kind != ANSWER) {
-                ++wrong;
+                wrong.increment();
                 continue;
             }
             arrived.arrive();
@@ -818,20 +900,23 @@ void frames_that_cannot_be_read_go_back_to_the_pool() {
 
     // Now one this end-point can read. The wire is first in, first out, so it
     // arrives after all the frames above.
-    unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY,
-                                payload);
+    unsigned int size =
+            lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY, payload);
     Test_Bus::plant(&frame, size);
 
     check(arrived.reached(1), "a readable frame still gets through after the unreadable ones");
-    check(wrong.load() == 0, "and arrives intact");
 
     endpoint.stop();
     reader.join();
 
-    check(nic.statistics().rx_packets.load() == 3 * FLOOD + 1, "every planted frame was read in");
-    check(nic.statistics().rx_dropped.load() == FLOOD,
+    check(wrong.value() == 0, "and arrives intact");
+
+    check(nic.statistics().rx_packets == 3 * FLOOD + 1, "every planted frame was read in");
+    check(nic.statistics().rx_dropped == FLOOD,
           "and the ones of somebody else's ethertype are the ones the NIC refused");
-    check(nic.statistics().rx_errors.load() == 0, "none of which looked like a broken socket");
+    check(nic.statistics().rx_errors == 0, "none of which looked like a broken socket");
+
+    nic.stop();
 }
 
 // The pool running dry has nothing to fall back on: arrival is edge-triggered,
@@ -849,25 +934,25 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
     Ethernet::Frame frame = {};
     for (unsigned int seq = 0; seq < FRAMES; ++seq) {
         Exchange payload = {ANSWER, seq};
-        unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY,
-                                    payload);
+        unsigned int size =
+                lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY, payload);
         Test_Bus::plant(&frame, size);
     }
 
     Latch arrived;
-    std::atomic<unsigned int> wrong{0};
-    std::atomic<unsigned int> seen{0};
+    Counter wrong;
     std::thread reader([&] {
+        unsigned int seen = 0;
         Message message;
         while (endpoint.receive(&message)) {
             Exchange incoming;
             if (message.size() != sizeof(incoming)) {
-                ++wrong;
+                wrong.increment();
                 continue;
             }
             std::memcpy(&incoming, message.data(), sizeof(incoming));
-            if (incoming.kind != ANSWER || incoming.seq != seen.load()) {
-                ++wrong;
+            if (incoming.kind != ANSWER || incoming.seq != seen) {
+                wrong.increment();
                 continue;
             }
             ++seen;
@@ -877,13 +962,319 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
 
     check(arrived.reached(FRAMES),
           "every frame arrives, including the ones the drain loop had to leave on the wire");
-    check(wrong.load() == 0, "in the order they were sent, each of them intact");
 
     endpoint.stop();
     reader.join();
 
-    check(nic.statistics().rx_packets.load() == FRAMES, "and the NIC read in exactly that many");
-    check(nic.statistics().rx_errors.load() == 0, "with no fault reported by the wire");
+    check(wrong.value() == 0, "in the order they were sent, each of them intact");
+
+    check(nic.statistics().rx_packets == FRAMES, "and the NIC read in exactly that many");
+    check(nic.statistics().rx_errors == 0, "with no fault reported by the wire");
+
+    nic.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Why the receive thread drains the socket instead of taking one frame per
+// wake-up. signal(7): "Standard signals do not queue [...] only one instance of
+// the signal is marked as pending." A burst therefore raises one SIGIO that
+// survives, and the rest of it would sit in the socket with nothing left coming
+// to collect it. Measured on a real AF_PACKET pair: 512 frames, one signal.
+//
+// This wire raises a wake-up only when none is already pending, and is an
+// ordinary test wire otherwise. Frames are planted through the class because the
+// NIC owns its engine privately.
+class Coalescing_Wire {
+ public:
+    static void reset() {
+        state().inbox.clear();
+        state().pending = false;
+        state().wakeups = 0;
+    }
+
+    static void plant(const void *frame, unsigned int size) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        bool raise = false;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            state().inbox.emplace_back(bytes, bytes + size);
+            raise = !state().pending;
+            state().pending = true;
+            if (raise) {
+                ++state().wakeups;
+            }
+        }
+        if (raise) {
+            event().v();
+        }
+    }
+
+    static unsigned int queued() {
+        std::lock_guard<std::mutex> lock(guard());
+        return static_cast<unsigned int>(state().inbox.size());
+    }
+
+    static unsigned int wakeups() {
+        std::lock_guard<std::mutex> lock(guard());
+        return state().wakeups;
+    }
+
+ protected:
+    Coalescing_Wire() : _address(0x02, 0x00, 0x00, 0x00, 0x00, 0x21) {
+    }
+    ~Coalescing_Wire() {
+    }
+
+    int send(const void *, unsigned int size) {
+        return static_cast<int>(size);
+    }
+
+    int receive(void *frame, unsigned int size) {
+        std::vector<unsigned char> first;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            if (state().inbox.empty()) {
+                return 0;
+            }
+            first = std::move(state().inbox.front());
+            state().inbox.pop_front();
+        }
+        unsigned int length = static_cast<unsigned int>(first.size());
+        if (length > size) {
+            length = size;
+        }
+        std::memcpy(frame, first.data(), length);
+        return static_cast<int>(length);
+    }
+
+    const Ethernet::Address &address() const {
+        return _address;
+    }
+
+    // Consuming the wake-up is what lets the next arrival raise one, the way the
+    // kernel clears a pending signal on delivery.
+    void wait_event() {
+        event().p();
+        std::lock_guard<std::mutex> lock(guard());
+        state().pending = false;
+    }
+
+    // The NIC waking itself, with no signal involved, so never coalesced.
+    void signal_event() {
+        event().v();
+    }
+
+ private:
+    struct Wire {
+        std::deque<std::vector<unsigned char>> inbox;
+        bool pending = false;
+        unsigned int wakeups = 0;
+    };
+
+    static Wire &state() {
+        static Wire wire;
+        return wire;
+    }
+    static std::mutex &guard() {
+        static std::mutex lock;
+        return lock;
+    }
+    static Semaphore &event() {
+        static Semaphore raised;
+        return raised;
+    }
+
+    Ethernet::Address _address;
+};
+
+class One_Frame_Per_Wakeup : public Coalescing_Wire {
+ public:
+    using Coalescing_Wire::receive;
+    using Coalescing_Wire::wait_event;
+};
+
+class Coalescing_NIC : public NIC<Coalescing_Wire> {
+ public:
+    using NIC::start;
+    using NIC::stop;
+};
+
+class Coalescing_Channel : public Protocol<Coalescing_NIC> {
+ public:
+    explicit Coalescing_Channel(Coalescing_NIC *nic) : Protocol<Coalescing_NIC>(nic) {
+    }
+};
+
+typedef Communicator<Coalescing_Channel> Coalescing_Endpoint;
+
+void a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained() {
+    const unsigned int BURST = 32;
+
+    Ethernet::Frame frame = {};
+    Exchange payload = {ANSWER, 0};
+    unsigned int size =
+            lay_out(&frame, Coalescing_Channel::PROTO, PORT_B, Coalescing_Channel::PORT_ANY,
+                    payload);
+
+    {
+        Coalescing_Wire::reset();
+        One_Frame_Per_Wakeup wire;
+        for (unsigned int i = 0; i < BURST; ++i) {
+            Coalescing_Wire::plant(&frame, size);
+        }
+        check(Coalescing_Wire::wakeups() == 1, "a burst of frames raises a single wake-up");
+
+        wire.wait_event();
+        Ethernet::Frame taken = {};
+        check(wire.receive(&taken, sizeof(taken)) > 0, "which delivers one frame");
+        check(Coalescing_Wire::queued() == BURST - 1,
+              "and leaves the rest of the burst unread, with no wake-up left to fetch them");
+    }
+
+    {
+        Coalescing_Wire::reset();
+        Coalescing_NIC nic;
+        Coalescing_Channel channel(&nic);
+        nic.start();
+        Coalescing_Endpoint endpoint(&channel,
+                                     Coalescing_Channel::Address(nic.address(), PORT_A));
+
+        Latch arrived;
+        std::thread reader([&] {
+            Message message;
+            while (endpoint.receive(&message)) {
+                arrived.arrive();
+            }
+        });
+
+        // One frame first, so the burst below lands on a thread already back in
+        // wait_event(). Planted before it, the unconditional first drain would
+        // collect everything and never exercise the coalescing.
+        Coalescing_Wire::plant(&frame, size);
+        check(arrived.reached(1), "the receive thread delivers a lone frame");
+
+        unsigned int before = Coalescing_Wire::wakeups();
+        for (unsigned int i = 0; i < BURST; ++i) {
+            Coalescing_Wire::plant(&frame, size);
+        }
+        check(arrived.reached(1 + BURST), "and the whole burst that followed it");
+        check(Coalescing_Wire::wakeups() - before == 1, "having been woken once for all of it");
+
+        endpoint.stop();
+        reader.join();
+
+        check(nic.statistics().rx_packets == 1 + BURST, "every frame of it counted in");
+
+        nic.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Everything this library synchronises lives in one process: the receive thread
+// against the application's threads. Between components the medium is the
+// Ethernet bus, never memory. That difference decides which primitive is
+// correct, so it gets a test rather than a paragraph.
+void private_memory_does_not_cross_a_process_boundary() {
+    unsigned int private_counter = 0;
+
+    void *shared = mmap(nullptr, sizeof(unsigned int), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(shared != MAP_FAILED, "a page mapped shared is what crossing a process takes");
+    unsigned int *shared_counter = static_cast<unsigned int *>(shared);
+    *shared_counter = 0;
+
+    pid_t child = fork();
+    check(child >= 0, "the fork that stands in for two components of a vehicle");
+    if (child == 0) {
+        ++private_counter;
+        ++*shared_counter;
+        _exit(0);  // never exit(): the parent's static destructors are not the child's to run
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+
+    check(private_counter == 0,
+          "what the child wrote to ordinary memory is invisible to the parent");
+    check(*shared_counter == 1, "and only a shared mapping carries it across");
+
+    munmap(shared, sizeof(unsigned int));
+}
+
+// ---------------------------------------------------------------------------
+// A component publishes on one thread while answering on another, so its
+// end-point is shared. This is that, under contention.
+typedef Bus_NIC<0x14> Busy_NIC;
+typedef Bus_Channel<0x14> Busy_Channel;
+typedef Communicator<Busy_Channel> Busy_Endpoint;
+
+typedef Bus_NIC<0x15> Listener_NIC;
+typedef Bus_Channel<0x15> Listener_Channel;
+typedef Communicator<Listener_Channel> Listener_Endpoint;
+
+void several_application_threads_share_one_end_point() {
+    const unsigned int THREADS = 8;
+    const unsigned int PER_THREAD = 250;
+
+    Listener_NIC listener_nic;
+    Listener_Channel listener_channel(&listener_nic);
+    listener_nic.start();
+    Listener_Endpoint listener(&listener_channel,
+                               Listener_Channel::Address(listener_nic.address(), PORT_B));
+
+    Busy_NIC nic;
+    Busy_Channel channel(&nic);
+    nic.start();
+    Busy_Endpoint endpoint(&channel, Busy_Channel::Address(nic.address(), PORT_A));
+
+    Latch arrived;
+    Counter malformed;
+    std::thread reader([&] {
+        Message message;
+        while (listener.receive(&message)) {
+            Exchange incoming;
+            if (message.size() != sizeof(incoming) ) {
+                malformed.increment();
+                continue;
+            }
+            std::memcpy(&incoming, message.data(), sizeof(incoming));
+            if (incoming.kind != ASK || incoming.seq >= THREADS * PER_THREAD) {
+                malformed.increment();
+                continue;
+            }
+            arrived.arrive();
+        }
+    });
+
+    // A send whose pool is momentarily empty reports failure rather than blocking.
+    Counter sent;
+    std::vector<std::thread> senders;
+    for (unsigned int id = 0; id < THREADS; ++id) {
+        senders.emplace_back([&, id] {
+            for (unsigned int i = 0; i < PER_THREAD; ++i) {
+                Exchange question = {ASK, id * PER_THREAD + i};
+                Message outgoing(&question, sizeof(question));
+                while (!endpoint.send(&outgoing)) {
+                }
+                sent.increment();
+            }
+        });
+    }
+    for (std::thread &sender : senders) {
+        sender.join();
+    }
+
+    check(sent.value() == THREADS * PER_THREAD, "every thread got all of its messages out");
+    check(arrived.reached(THREADS * PER_THREAD), "and every one of them arrived");
+
+    listener.stop();
+    reader.join();
+
+    check(malformed.value() == 0, "none of them interleaved into a corrupted payload");
+    check(nic.statistics().tx_packets == THREADS * PER_THREAD,
+          "and the NIC counted exactly the frames the threads sent between them");
+
+    nic.stop();
+    listener_nic.stop();
 }
 
 // The layout on the wire, read off the bus rather than out of the code that
@@ -918,6 +1309,8 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
     check(std::memcmp(wire.data() + sizeof(Ethernet::Header) + sizeof(header), reading,
                       sizeof(reading)) == 0,
           "with the payload the application handed over, unchanged");
+
+    nic.stop();
 }
 
 // Leaving is one way only, and has to leave nothing behind: no buffer held by a
@@ -938,8 +1331,8 @@ void a_stopped_end_point_stops_being_delivered_to() {
     Ethernet::Frame frame = {};
     Exchange payload = {ANSWER, 0};
     for (unsigned int i = 0; i < AFTERWARDS; ++i) {
-        unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY,
-                                    payload);
+        unsigned int size =
+                lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY, payload);
         Test_Bus::plant(&frame, size);
     }
 
@@ -954,18 +1347,20 @@ void a_stopped_end_point_stops_being_delivered_to() {
         }
     });
 
-    unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY,
-                                payload);
+    unsigned int size =
+            lay_out(&frame, Lone_Channel::PROTO, PORT_B, Lone_Channel::PORT_ANY, payload);
     Test_Bus::plant(&frame, size);
     check(arrived.reached(1), "the end-point that took its place is delivered to");
 
     replacement.stop();
     reader.join();
+    nic.stop();
 }
 
 }  // namespace
 
 int main() {
+    private_memory_does_not_cross_a_process_boundary();  // forks, so before any thread exists
     ethernet_layout();
     protocol_addressing();
     protocol_header_is_network_order();
@@ -974,6 +1369,7 @@ int main() {
     list_is_a_bounded_queue();
     conditional_observer_notifies_only_its_condition();
     concurrent_observer_queues_and_releases();
+    an_observed_refuses_more_observers_than_it_holds();
     the_last_reader_of_a_buffer_is_the_one_that_frees_it();
     the_nic_counts_what_it_sends_and_what_it_refuses();
     the_receive_thread_delivers_what_was_already_queued();
@@ -982,6 +1378,8 @@ int main() {
     frames_that_cannot_be_read_go_back_to_the_pool();
     a_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
     a_stopped_end_point_stops_being_delivered_to();
+    a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained();
+    several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
 
     if (failures != 0) {

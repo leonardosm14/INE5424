@@ -16,7 +16,7 @@
 #ifndef BUFFER_H_
 #define BUFFER_H_
 
-#include <atomic>
+#include "lib/include/utils/semaphore.h"
 
 template <typename T>
 class Buffer {
@@ -36,38 +36,45 @@ class Buffer {
         _size = size;
     }
 
-    // A free slot has no holders. This and take() run under the NIC's pool
-    // mutex, so two allocations cannot claim the same slot.
+    // busy() and take() run under the NIC's pool mutex, hold() under the
+    // observed's, and release() under neither. Three different locks reach
+    // _holders, so it keeps one of its own.
     bool busy() const {
-        return _holders.load(std::memory_order_acquire) != 0;
+        _mutex.p();
+        bool result = _holders != 0;
+        _mutex.v();
+        return result;
     }
 
     // Called from that same scan, with the slot already known to be free.
     void take() {
-        _holders.store(1, std::memory_order_release);
+        _mutex.p();
+        _holders = 1;
+        _mutex.v();
     }
 
     // Extra takers of one notification, added before any of them is woken. An
     // observer woken early would otherwise read, release, and hand the slot back
     // to the pool while the rest had not been told about it yet.
-    //
-    // Relaxed is enough: this runs under the observed's mutex, and the semaphore
-    // post that wakes each taker is what publishes the count to it.
     void hold(unsigned int extra) {
-        _holders.fetch_add(extra, std::memory_order_relaxed);
+        _mutex.p();
+        _holders += extra;
+        _mutex.v();
     }
 
     // How many holders are left, so the caller can tell whether it was the last.
-    // acq_rel because the one that hits zero has to see every write the other
-    // holders made before the slot goes back to the pool.
     unsigned int release() {
-        return _holders.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        _mutex.p();
+        unsigned int left = --_holders;
+        _mutex.v();
+        return left;
     }
 
  private:
     T _frame;
     unsigned int _size;
-    std::atomic<unsigned int> _holders;
+    unsigned int _holders;
+    mutable Semaphore _mutex{1};
 };
 
 #endif  // BUFFER_H_

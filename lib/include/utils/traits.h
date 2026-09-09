@@ -28,8 +28,8 @@ class Protocol;
 // the drain and the reader; stack.h asserts an end-point queue holds the lot.
 template <typename Engine>
 struct Traits<NIC<Engine>> {
-    static const unsigned int SEND_BUFFERS = 16;
-    static const unsigned int RECEIVE_BUFFERS = 16;
+    static constexpr unsigned int SEND_BUFFERS = 16;
+    static constexpr unsigned int RECEIVE_BUFFERS = 16;
 };
 
 template <typename NIC>
@@ -37,7 +37,7 @@ struct Traits<Protocol<NIC>> {
     // IANA's IEEE 802 registry reserves 88B5 and 88B6 as local experimental
     // ethertypes, for in-house protocols like this one. The unit tests use the
     // other one as the number nobody registered for.
-    static const unsigned short ETHERNET_PROTOCOL_NUMBER = 0x88B5;
+    static constexpr unsigned short ETHERNET_PROTOCOL_NUMBER = 0x88B5;
 };
 
 template <>
@@ -45,7 +45,7 @@ struct Traits<Engine> {
     static constexpr const char *INTERFACE = "eth0";
     // The socket binds to this, so the kernel drops every other ethertype
     // before the process is woken.
-    static const unsigned short PROTOCOL =
+    static constexpr unsigned short PROTOCOL =
             Traits<Protocol<NIC<Engine>>>::ETHERNET_PROTOCOL_NUMBER;
 };
 
@@ -54,7 +54,7 @@ struct Traits<Engine> {
 // which is what keeps messages from ever being fragmented.
 template <>
 struct Traits<Message> {
-    static const unsigned int MAX_SIZE = 64;
+    static constexpr unsigned int MAX_SIZE = 64;
 };
 
 #endif  // UTILS_TRAITS_H_

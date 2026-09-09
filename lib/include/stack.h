@@ -26,6 +26,7 @@
 class Network_Interface : public NIC<Engine> {
  public:
     using NIC::start;  // protected in NIC, public here
+    using NIC::stop;
 };
 
 class Channel : public Protocol<Network_Interface> {

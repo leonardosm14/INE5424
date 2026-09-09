@@ -13,7 +13,7 @@
 #ifndef UTILS_LIST_H_
 #define UTILS_LIST_H_
 
-#include <atomic>
+#include "lib/include/utils/semaphore.h"
 
 template <typename T, typename C, unsigned int MAX>
 class Ordered_List {
@@ -69,9 +69,8 @@ class Ordered_List {
 };
 
 // Single producer, single consumer ring. The receive thread inserts and the
-// application thread removes; the semaphore beside it does the counting, so the
-// two never need a lock between them. The release store on _tail is what
-// publishes the slot, paired with the acquire load the consumer does on it.
+// application thread removes; a semaphore guards _head/_tail themselves, since
+// each side reads the index the other side writes.
 template <typename T, unsigned int MAX>
 class List {
  public:
@@ -79,30 +78,33 @@ class List {
     }
 
     bool insert(T *item) {
-        unsigned int tail = _tail.load(std::memory_order_relaxed);
-        unsigned int next = (tail + 1) % MAX;
-        if (next == _head.load(std::memory_order_acquire)) {
-            return false;
+        _mutex.p();
+        unsigned int next = (_tail + 1) % MAX;
+        bool inserted = next != _head;
+        if (inserted) {
+            _item[_tail] = item;
+            _tail = next;
         }
-        _item[tail] = item;
-        _tail.store(next, std::memory_order_release);
-        return true;
+        _mutex.v();
+        return inserted;
     }
 
     T *remove() {
-        unsigned int head = _head.load(std::memory_order_relaxed);
-        if (head == _tail.load(std::memory_order_acquire)) {
-            return nullptr;
+        _mutex.p();
+        T *item = nullptr;
+        if (_head != _tail) {
+            item = _item[_head];
+            _head = (_head + 1) % MAX;
         }
-        T *item = _item[head];
-        _head.store((head + 1) % MAX, std::memory_order_release);
+        _mutex.v();
         return item;
     }
 
  private:
     T *_item[MAX];
-    std::atomic<unsigned int> _head;
-    std::atomic<unsigned int> _tail;
+    unsigned int _head;
+    unsigned int _tail;
+    Semaphore _mutex{1};
 };
 
 #endif  // UTILS_LIST_H_

@@ -12,6 +12,14 @@ namespace {
 struct Stack {
     Network_Interface nic;
     Channel channel{&nic};
+
+    // The receive thread starts once the whole stack exists and stops before
+    // any part of it ceases to. Without this, ~Channel runs while the thread is
+    // still draining, and a notification reaches a Protocol whose vptr the
+    // derived destructor has already rewritten.
+    ~Stack() {
+        nic.stop();
+    }
 };
 
 Stack &stack() {

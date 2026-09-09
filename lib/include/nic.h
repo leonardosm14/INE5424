@@ -15,7 +15,6 @@
 
 #include <arpa/inet.h>
 
-#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -23,6 +22,7 @@
 #include "lib/include/buffer.h"
 #include "lib/include/ethernet.h"
 #include "lib/include/observer.h"
+#include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/statistics.h"
 #include "lib/include/utils/traits.h"
 
@@ -46,13 +46,7 @@ class NIC : public Ethernet,
 
  public:
     ~NIC() {
-        // Has to be the first thing here: the thread touches the pool and the
-        // observer list, and both die when this body returns.
-        _running.store(false);
-        if (_receive_thread.joinable()) {
-            Engine::signal_event();
-            _receive_thread.join();
-        }
+        stop();
     }
 
     // In the specification, but not on the data path. The buffer-oriented calls
@@ -77,12 +71,12 @@ class NIC : public Ethernet,
 
     Buffer *alloc(Address dst, Protocol_Number prot, unsigned int size) {
         if (size > Ethernet::MTU) {
-            _statistics.tx_errors++;
+            _statistics.tx_fail();
             return nullptr;
         }
         Buffer *buf = allocate_buffer(0, Traits<NIC>::SEND_BUFFERS);
         if (buf == nullptr) {
-            _statistics.tx_errors++;
+            _statistics.tx_fail();
             return nullptr;
         }
         buf->frame()->header.dst = dst;
@@ -95,10 +89,9 @@ class NIC : public Ethernet,
     int send(Buffer *buf) {
         int sent = Engine::send(buf->frame(), buf->size());
         if (sent > 0) {
-            _statistics.tx_packets++;
-            _statistics.tx_bytes += sent;
+            _statistics.tx_ok(sent);
         } else {
-            _statistics.tx_errors++;
+            _statistics.tx_fail();
         }
         return sent;
     }
@@ -113,16 +106,13 @@ class NIC : public Ethernet,
         // collect them once traffic stops. The flag covers the whole pool, so a
         // returning send buffer wakes the drain as well; it finds the receive
         // half still full and goes back to sleep.
-        if (_pool_exhausted.exchange(false)) {
+        if (test_and_clear_pool_exhausted()) {
             Engine::signal_event();
         }
     }
 
     int unmarshal(Buffer *buf, Address *src, Address *dst, void *data, unsigned int size) {
-        unsigned int payload_size = 0;
-        if (buf->size() > sizeof(Ethernet::Header)) {
-            payload_size = buf->size() - sizeof(Ethernet::Header);
-        }
+        unsigned int payload_size = buf->size() - sizeof(Ethernet::Header);
         if (payload_size < size) {
             size = payload_size;
         }
@@ -157,6 +147,16 @@ class NIC : public Ethernet,
         });
     }
 
+    // Symmetric to start(). After this nothing is notified any more, so no
+    // observer can be reached while it is being destroyed. Idempotent.
+    void stop() {
+        set_running(false);
+        if (_receive_thread.joinable()) {
+            Engine::signal_event();
+            _receive_thread.join();
+        }
+    }
+
  private:
     // Traits splits the pool in two halves and this honours them, because the
     // two ends fail differently: out of buffers the drain leaves the frame in
@@ -175,10 +175,10 @@ class NIC : public Ethernet,
     // The first drain is unconditional. The socket is bound before the signal
     // is armed, and whatever the kernel queued in that window raises no SIGIO.
     void receive_loop() {
-        while (_running.load()) {
+        while (running()) {
             drain();
             Engine::wait_event();
-            if (!_running.load()) {
+            if (!running()) {
                 return;
             }
         }
@@ -188,38 +188,67 @@ class NIC : public Ethernet,
         for (;;) {
             Buffer *buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
             if (buf == nullptr) {
-                _pool_exhausted.store(true);
+                set_pool_exhausted(true);
                 // a free() may have landed in between
                 buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
                 if (buf == nullptr) {
                     return;  // nothing lost, the frame stays in the socket
                 }
-                _pool_exhausted.store(false);
+                set_pool_exhausted(false);
             }
             int received = Engine::receive(buf->frame(), sizeof(Ethernet::Frame));
             if (received <= 0) {
                 if (received < 0) {
-                    _statistics.rx_errors++;
+                    _statistics.rx_fail();
                 }
                 free(buf);
                 return;
             }
             buf->size(received);
-            _statistics.rx_packets++;
-            _statistics.rx_bytes += received;
+            _statistics.rx_ok(received);
 
             if (!Observed::notify(ntohs(buf->frame()->header.prot), buf)) {
-                _statistics.rx_dropped++;
+                _statistics.rx_drop();
                 free(buf);
             }
         }
     }
 
+    bool running() {
+        _state_mutex.p();
+        bool result = _running;
+        _state_mutex.v();
+        return result;
+    }
+
+    void set_running(bool value) {
+        _state_mutex.p();
+        _running = value;
+        _state_mutex.v();
+    }
+
+    // Reads the flag and clears it in one critical section, so a free() cannot
+    // slip between the read and the clear and lose the wake-up it was for.
+    bool test_and_clear_pool_exhausted() {
+        _state_mutex.p();
+        bool was = _pool_exhausted;
+        _pool_exhausted = false;
+        _state_mutex.v();
+        return was;
+    }
+
+    void set_pool_exhausted(bool value) {
+        _state_mutex.p();
+        _pool_exhausted = value;
+        _state_mutex.v();
+    }
+
     Statistics _statistics;
     Buffer _buffer[BUFFER_SIZE];
     std::mutex _pool_mutex;
-    std::atomic<bool> _pool_exhausted;
-    std::atomic<bool> _running;
+    bool _pool_exhausted;
+    bool _running;
+    Semaphore _state_mutex{1};
     std::once_flag _started;
     std::thread _receive_thread;
 };
