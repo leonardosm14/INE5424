@@ -69,6 +69,7 @@ class Communicator
             if (size < 0) {
                 continue;  // unreadable packet, not the end of the stream
             }
+            message->origin(from.paddr(), from.port());
             message->size(size);
             return true;
         }
