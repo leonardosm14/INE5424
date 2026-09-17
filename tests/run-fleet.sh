@@ -167,12 +167,15 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL
                 split($i, pair, "=")
                 value[pair[1]] = pair[2]
             }
-            # Every remote component heard. This is the exact check, and it
-            # covers the peer list the component also reports.
-            if (value["sources"] != (vehicles - 1) * components) {
-                printf "vm%s %s: heard %s of the %d remote components\n",
+            # Every other component heard, local siblings included. P2 delivers
+            # frames between components of one VM through shared memory, so a
+            # component now hears all the others in the fleet, not just the
+            # remote ones. This is the exact check, and it covers the peer list
+            # the component also reports.
+            if (value["sources"] != vehicles * components - 1) {
+                printf "vm%s %s: heard %s of the %d other components\n",
                     value["vm"], value["role"], value["sources"],
-                    (vehicles - 1) * components > "/dev/stderr"
+                    vehicles * components - 1 > "/dev/stderr"
                 failures++
             }
             # And most of its readings taken. The floor is deliberately loose:
@@ -238,5 +241,5 @@ if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAI
     exit 1
 fi
 
-echo "fleet: $EXPECTED components each took the readings of all $(((VM_COUNT - 1) * COMPONENTS)) remote components, with no sequence gaps"
+echo "fleet: $EXPECTED components each took the readings of all $((VM_COUNT * COMPONENTS - 1)) other components, with no sequence gaps"
 echo "fleet: and each of the $VM_COUNT vehicles reached the other $((VM_COUNT - 1)) on the same API"

@@ -118,6 +118,8 @@ void message_clamps_to_its_capacity() {
 
     Message empty;
     check(empty.size() == 0, "a fresh message is empty");
+    check(empty.origin().paddr == Ethernet::Address() && empty.origin().port == 0,
+          "and has no origin until one is delivered");
 }
 
 void ordered_list_selects_by_condition() {
@@ -1357,6 +1359,42 @@ void a_stopped_end_point_stops_being_delivered_to() {
     nic.stop();
 }
 
+// M = {origin, payload}: the library stamps the sender's address on reception,
+// so a message can be answered without the payload carrying the sender.
+void a_received_message_reports_its_origin() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+
+    One_Endpoint sender(&channel_one, One_Channel::Address(one.address(), PORT_A));
+    Two_Endpoint receiver(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+
+    Message incoming;
+    Latch arrived;
+    std::thread reader([&] {
+        if (receiver.receive(&incoming)) {
+            arrived.arrive();
+        }
+    });
+
+    Exchange question = {ASK, 1};
+    Message outgoing(&question, sizeof(question));
+    check(sender.send(&outgoing), "the sender puts a message on the channel");
+    check(arrived.reached(1), "which the receiver gets");
+    check(incoming.origin().paddr == one.address(),
+          "stamped with the sender's physical address");
+    check(incoming.origin().port == PORT_A, "and the sender's port");
+
+    receiver.stop();
+    reader.join();
+    one.stop();
+    two.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -1381,6 +1419,7 @@ int main() {
     a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained();
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
+    a_received_message_reports_its_origin();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);
