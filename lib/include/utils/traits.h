@@ -47,6 +47,13 @@ struct Traits<Engine> {
     // before the process is woken.
     static constexpr unsigned short PROTOCOL =
             Traits<Protocol<NIC<Engine>>>::ETHERNET_PROTOCOL_NUMBER;
+
+    // The shared-memory bus that carries frames between processes of one VM: its
+    // System V key, how many processes it holds, and how many frames each may
+    // queue.
+    static constexpr int LOCAL_KEY = 0x494E4535;
+    static constexpr unsigned int LOCAL_PARTICIPANTS = 32;
+    static constexpr unsigned int LOCAL_CAPACITY = 64;
 };
 
 // The payload the application sends today is 13 bytes. 64 leaves room for the
