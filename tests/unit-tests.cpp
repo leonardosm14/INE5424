@@ -1011,6 +1011,30 @@ class Coalescing_Wire {
         }
     }
 
+    // A whole burst queued behind a single edge-triggered notification: the
+    // frames all land in one critical section and raise at most one wake-up, the
+    // way a run of arrivals sits in the socket behind one SIGIO. Planting them
+    // one by one instead lets the reader re-park mid-burst and a later frame
+    // raise a second wake-up, which is the arrival pattern this does not model.
+    static void plant_burst(const void *frame, unsigned int size, unsigned int count) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        bool raise = false;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            for (unsigned int i = 0; i < count; ++i) {
+                state().inbox.emplace_back(bytes, bytes + size);
+            }
+            raise = !state().pending;
+            state().pending = true;
+            if (raise) {
+                ++state().wakeups;
+            }
+        }
+        if (raise) {
+            event().v();
+        }
+    }
+
     static unsigned int queued() {
         std::lock_guard<std::mutex> lock(guard());
         return static_cast<unsigned int>(state().inbox.size());
@@ -1156,9 +1180,7 @@ void a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained() {
         check(arrived.reached(1), "the receive thread delivers a lone frame");
 
         unsigned int before = Coalescing_Wire::wakeups();
-        for (unsigned int i = 0; i < BURST; ++i) {
-            Coalescing_Wire::plant(&frame, size);
-        }
+        Coalescing_Wire::plant_burst(&frame, size, BURST);
         check(arrived.reached(1 + BURST), "and the whole burst that followed it");
         check(Coalescing_Wire::wakeups() - before == 1, "having been woken once for all of it");
 
