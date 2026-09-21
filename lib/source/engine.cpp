@@ -204,7 +204,14 @@ void Engine::handle_sigio(int) {
 }
 
 int Engine::produce_local(const void *frame, unsigned int size) {
-    if (_bus == nullptr || size > sizeof(Ethernet::Frame)) {
+    if (_bus == nullptr || size < sizeof(Ethernet::Header) || size > sizeof(Ethernet::Frame)) {
+        return 0;
+    }
+
+    // Siblings share this VM's MAC, so a unicast frame addressed to another
+    // vehicle must not land in any of their mailboxes.
+    const Ethernet::Header *header = static_cast<const Ethernet::Header *>(frame);
+    if (header->dst != Ethernet::Address::BROADCAST && header->dst != _address) {
         return 0;
     }
 
