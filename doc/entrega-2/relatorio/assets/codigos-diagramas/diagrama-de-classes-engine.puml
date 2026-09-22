@@ -1,0 +1,38 @@
+@startuml
+!include _cls.iuml
+left to right direction
+skinparam nodesep 30
+skinparam ranksep 40
+
+class Engine <<engine>> {
+  - _bus : Local_Bus
+  - _socket : int
+  - _ifindex : int
+  - _address : Ethernet::Address
+  # address() : const Ethernet::Address&
+  # send(frame, size) : int
+  # receive(frame, size) : int
+  # wait_event() / signal_event()
+  - {static} handle_sigio(sig)
+}
+class Local_Bus <<engine>> {
+  + MEMBERS = 8 · CAPACITY = 64
+  - _registry : semáforo System V
+  - _shared : Shared* (shmat)
+  - _slot : unsigned int
+  + produce(frame, size) : bool
+  + consume(frame) : int
+  + arrival() : Semaphore&
+}
+class Ethernet <<plain>> {
+  + MTU = 1500
+  + Address : 6 bytes, BROADCAST
+  + Header = {dst, src, prot}
+  + Frame = {header, payload[MTU]}
+}
+class "NIC<Engine>" as N <<nic>>
+
+N  ..|> Engine : privado
+N  --|> Ethernet : público
+Engine *-- Local_Bus
+@enduml

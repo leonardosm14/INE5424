@@ -106,7 +106,7 @@ void Component::report() const {
             // there. Boot skew cannot explain a hole, it only moves the first
             // one. This compares counts, so a duplicate would hide a loss; the
             // only frame that ever comes back twice is our own echo, and the
-            // Engine drops that one by source address.
+            // library drops that one by source address.
             unsigned int span = source.last - source.first + 1;
             if (span > source.count) {
                 gaps += span - source.count;

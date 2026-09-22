@@ -1,10 +1,12 @@
-# INE5424 — P1: communication between autonomous systems
+# INE5424: communication between autonomous systems
 
 A C++ communication library for autonomous vehicles, and the test that exercises
 it. Five QEMU virtual machines stand for five vehicles. Inside each one, five
 POSIX processes stand for its components, and the vehicle itself is a sixth
-process that talks on the same API. They exchange raw Ethernet frames over a
-private virtual network, with no IP configured in the guests.
+process that talks on the same API. Vehicles exchange raw Ethernet frames over a
+private virtual network, with no IP configured in the guests; the processes of
+one vehicle also reach each other through shared memory. Both media sit inside
+the library's Engine, so the application sees one API for both.
 
 ## Running everything
 
@@ -13,14 +15,16 @@ make
 ```
 
 That compiles the library, runs the checks that need no network, boots the fleet
-and prints the latency measured from the captures the run produced. It stops at
-the first failure.
+and prints two latencies: between vehicles, measured from the captures the run
+produced, and inside a vehicle, timed by each sensor against its own ECU through
+shared memory. It stops at the first failure.
 
 The fleet test checks the run against the serial logs before it lets the build
 pass: that the five machines booted the supplied real-time kernel, that all
-twenty-five components came up and reported, that each of them heard every
-remote component with no gap in the sequence it heard from any of them, and that
-each vehicle reached the other four through its own end-point.
+twenty-five components came up and reported, that each of them heard every other
+component, the remote ones through the network and its siblings through shared
+memory, with no gap in the sequence it heard from any of them, and that each
+vehicle reached the other four through its own end-point.
 
 Other targets: `make app`, `make image`, `make fleet`, `make latency`,
 `make clean`.
@@ -44,7 +48,7 @@ lib/     the communication library, built into build/lib/libvehicle.a; an
          application includes only lib/include/stack.h and links with -lvehicle
 tests/   the fleet test, the unit tests and the capture analysis
 scripts/ builds the initramfs the VMs boot
-doc/     one directory per delivery: entrega-1/ has the report, the slides and the diagrams
+doc/     one directory per delivery, each with its report, slides and diagrams
 vm/      the starter archive supplied by the course, unmodified
 ```
 
@@ -59,6 +63,8 @@ an agent like any other.
 `tests/unit-tests.cpp` and `tests/analyze-capture.cpp` test the library itself,
 so they do name the layers below. The unit tests build the real stack and
 replace only the transport, so the code under test is the code the fleet runs.
+The shared-memory bus is tested on its own, between real processes, since it
+needs no network interface.
 The analyser reads the wire format from the same declarations that write it, so
 there is no second copy of the layout to drift.
 

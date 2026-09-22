@@ -101,23 +101,26 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
 
 #dgm("assets/p2-mensagem.png")
 
-== Testes que a P2 acrescentou
+== Testes da P2, cada um quebrado de propósito
 
+#text(size: 11pt)[
 #align(center)[
   #table(
     columns: 2,
     align: left,
     stroke: 0.5pt,
-    inset: 7pt,
+    inset: 6pt,
     [*Teste*], [*Falha quando*],
     [três processos: um escreve, dois acordam e leem em ordem], [os semáforos são criados com pshared 0],
-    [leitor parado: a caixa aceita 64 e recusa o 65º], [a recusa devolve true],
-    [quatro processos escrevendo ao mesmo tempo na mesma caixa], [o produtor não toma o lock],
-    [um envio por linha da tabela de endereços], [o Protocol não filtra o veículo, ou o quadro local vai com MAC broadcast],
+    [um leitor parado, um ativo: o 65º é recusado só para o parado], [a recusa devolve true, ou a caixa espera vaga],
+    [quatro processos escrevendo na mesma caixa ao mesmo tempo], [o produtor não toma o lock],
+    [cinco processos criando o barramento no mesmo instante], [o semáforo de entrada perde o IPC_EXCL],
+    [caixa sem dono, e membro além do limite], [o produtor escreve nela, ou o limite some],
+    [um envio por forma de endereço, entre três hosts], [o Protocol não filtra o veículo, ou o quadro local vai com MAC broadcast],
   )
 ]
+]
 
-A frota continua exigindo que cada um dos 25 componentes ouça os outros 24.
 
 = Latência
 
@@ -130,8 +133,8 @@ A frota continua exigindo que cada um dos 25 componentes ouça os outros 24.
     stroke: 0.5pt,
     inset: 7pt,
     [*Caminho*], [*Amostras*], [*Mín.*], [*Média*], [*P95*], [*Máx.*], [*Desvio*],
-    [entre veículos], [360], [1,096 ms], [4,730 ms], [9,658 ms], [27,434 ms], [3,130 ms],
-    [dentro do veículo], [90], [0,391 ms], [5,759 ms], [15,139 ms], [19,224 ms], [4,495 ms],
+    [entre veículos], [360], [1,015 ms], [5,358 ms], [11,726 ms], [24,689 ms], [3,432 ms],
+    [dentro do veículo], [90], [0,468 ms], [8,496 ms], [20,813 ms], [27,951 ms], [5,917 ms],
   )
 ]
 

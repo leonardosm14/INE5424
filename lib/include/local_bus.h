@@ -21,7 +21,6 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 
-#include <cerrno>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -51,11 +50,14 @@ class Local_Bus {
             lock_registry();
         }
 
-        // A failure here leaves the registry held on purpose: letting the others
-        // in would hand them a segment nobody built.
         _segment = shmget(key, sizeof(Shared), IPC_CREAT | 0600);
         void *memory = shmat(_segment, nullptr, 0);
         if (memory == reinterpret_cast<void *>(-1)) {
+            // A creator that fails keeps the registry held: letting the others
+            // in would hand them a segment nobody built.
+            if (!creator) {
+                unlock_registry();
+            }
             throw std::runtime_error("failed to map the local bus");
         }
         // Nothing in Shared is a pointer, because every process maps the
@@ -178,13 +180,13 @@ class Local_Bus {
 
     // semop is not async-signal-safe, which is why the registry is the only
     // System V semaphore here: it is touched on joining and leaving, never on
-    // the data path nor in the SIGIO handler.
+    // the data path nor in the SIGIO handler. No signal can interrupt it either:
+    // the Engine installs its SIGIO handler after joining and ignores SIGIO
+    // before leaving.
     void lock_registry() {
         sembuf down = {0, -1, 0};
-        while (semop(_registry, &down, 1) == -1) {
-            if (errno != EINTR) {
-                throw std::runtime_error("the local bus was removed while joining it");
-            }
+        if (semop(_registry, &down, 1) == -1) {
+            throw std::runtime_error("the local bus was removed while joining it");
         }
     }
 

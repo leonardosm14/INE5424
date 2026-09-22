@@ -61,9 +61,8 @@ class Communicator
             if (buf == nullptr) {
                 return false;  // released by Concurrent_Observer::stop()
             }
-            // The protocol reports the sender and this end-point throws it
-            // away. End-points carry no explicit addressing, so identifying the
-            // origin is the message's own job.
+            // The sender comes from the headers the frame already carries, and
+            // goes into the message so it can be answered: M = {origin, payload}.
             Address from;
             int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
             if (size < 0) {

@@ -1,7 +1,8 @@
 @startuml
 !include _cls.iuml
-skinparam nodesep 18
-skinparam ranksep 26
+left to right direction
+skinparam nodesep 30
+skinparam ranksep 40
 
 class "Communicator<Channel>" as CO <<comm>> {
   - _channel : Channel*
@@ -11,25 +12,6 @@ class "Communicator<Channel>" as CO <<comm>> {
   + stop()
   - update(observed, porta, buf) «override»
 }
-
-class "Concurrent_Observer<D, C>" as COBS <<obs>> {
-  + QUEUE_SIZE = 64
-  - _semaphore : Semaphore
-  - _data : List<D, QUEUE_SIZE>
-  + update(c, d)
-  + updated() : D*
-  + stop()
-}
-
-class "Concurrent_Observed<D, C>" as COD <<obs>> {
-  + MAX_OBSERVERS = 8
-  - _mutex : std::mutex
-  + attach(o, c) / detach(o, c)
-  + notify(c, d) : bool
-  + notify_all(c, d) : bool
-  - deliver(c, d, todos) : bool
-}
-
 class "Protocol<NIC>" as P <<proto>> {
   + {static} PROTO : Protocol_Number
   + PORT_NONE = 0 · PORT_ANY = 0xFFFF
@@ -44,18 +26,6 @@ class "Protocol<NIC>" as P <<proto>> {
   + {static} attach/detach(obs, address)
   - update(observed, ethertype, buf) «override»
 }
-
-class "Conditional_Data_Observer<T, C>" as CDO <<obs>> {
-  + update(observed, c, d) «puro»
-}
-
-class "Conditionally_Data_Observed<T, C>" as CDOD <<obs>> {
-  + MAX_OBSERVERS = 8
-  - _mutex : std::mutex
-  + attach(o, c) / detach(o, c)
-  + notify(c, d) : bool
-}
-
 class "NIC<Engine>" as N <<nic>> {
   + BUFFER_SIZE = SEND + RECEIVE_BUFFERS
   - _buffer : Buffer[BUFFER_SIZE]
@@ -77,106 +47,6 @@ class "NIC<Engine>" as N <<nic>> {
   - receive_loop() / drain()
 }
 
-class Ethernet <<plain>> {
-  + MTU = 1500
-  + Address : 6 bytes, BROADCAST
-  + Header = {dst, src, prot}
-  + Frame = {header, payload[MTU]}
-}
-
-class Engine <<engine>> {
-  - _bus : Local_Bus
-  - _socket : int
-  - _ifindex : int
-  - _address : Ethernet::Address
-  # address() : const Ethernet::Address&
-  # send(frame, size) : int
-  # receive(frame, size) : int
-  # wait_event() / signal_event()
-  - {static} handle_sigio(sig)
-}
-
-class "Buffer<T>" as B <<plain>> {
-  - _frame : T
-  - _size : unsigned int
-  - _holders : unsigned int
-  - _mutex : Semaphore
-  + frame() : T*
-  + busy() / take()
-  + hold(extra)
-  + release() : unsigned int
-}
-
-class Statistics <<plain>> {
-  + tx_packets / tx_bytes / tx_errors
-  + rx_packets / rx_bytes
-  + rx_dropped / rx_errors
-  - _mutex : Semaphore
-  + tx_ok / tx_fail
-  + rx_ok / rx_fail / rx_drop
-}
-
-class Local_Bus <<engine>> {
-  + MEMBERS = 8 · CAPACITY = 64
-  - _registry : semáforo System V
-  - _shared : Shared* (shmat)
-  - _slot : unsigned int
-  + produce(frame, size) : bool
-  + consume(frame) : int
-  + arrival() : Semaphore&
-}
-
-class Message <<plain>> {
-  + MAX_SIZE = Traits<Message>::MAX_SIZE
-  - _origin : {paddr, port}
-  - _size : unsigned int
-  - _data : unsigned char[MAX_SIZE]
-  + data() : void*
-  + size() / size(n)
-}
-
-together {
-  class "Concurrent_Observer<D, C>" as COBS
-  class "Concurrent_Observed<D, C>" as COD
-}
-together {
-  class "Conditional_Data_Observer<T, C>" as CDO
-  class "Conditionally_Data_Observed<T, C>" as CDOD
-}
-
-CO   --|> COBS : público
-P   ..|> CDO   : privado
-N    --|> CDOD : público
-N    --|> Ethernet : público
-N   ..|> Engine : privado
-Engine "1" *-- "1" Local_Bus
-
-COD  "1" o-- "N" COBS : Ordered_List por porta
-CDOD "1" o-- "N" CDO  : Ordered_List por ethertype
-
-N "1" *-- "BUFFER_SIZE" B
-N "1" *-- "1" Statistics
-P "1" *-- "1" COD : _observed «static»
-
-P  ..> N : _nic «static»
 CO ..> P : _channel
-CO ..> Message
-
-note bottom of B
-  conta tomadores em vez de ser um sinalizador: um broadcast
-  lógico entrega o mesmo buffer a vários end-points, e a vaga
-  só volta ao pool quando o último deles solta
-end note
-
-note bottom of N
-  nenhum std::atomic: _running e _pool_exhausted são bool
-  comuns sob _state_mutex, e o pool sob _pool_mutex — toda a
-  sincronização é entre threads de um mesmo processo
-end note
-
-note bottom of Engine
-  o semáforo de chegada é um objeto de duração estática em
-  engine.cpp, alcançado direto pelo tratador de SIGIO: não é
-  membro, e não há ponteiro a validar dentro do sinal
-end note
+P  ..> N : _nic «static»
 @enduml
