@@ -4,35 +4,38 @@ left to right direction
 skinparam nodesep 30
 skinparam ranksep 40
 
-class Engine <<engine>> {
+class "NIC<Shared_Engine>" as N <<nic>>
+
+class Shared_Engine <<engine>> {
   - _bus : Local_Bus
-  - _socket : int
-  - _ifindex : int
   - _address : Ethernet::Address
-  # address() : const Ethernet::Address&
   # send(frame, size) : int
   # receive(frame, size) : int
-  # wait_event() / signal_event()
-  - {static} handle_sigio(sig)
+  # address() / wait_event() / signal_event()
 }
 class Local_Bus <<engine>> {
   + MEMBERS = 8 · CAPACITY = 64
   - _registry : semáforo System V
   - _shared : Shared* (shmat)
-  - _slot : unsigned int
   + produce(frame, size) : bool
   + consume(frame) : int
   + arrival() : Semaphore&
 }
-class Ethernet <<plain>> {
-  + MTU = 1500
-  + Address : 6 bytes, BROADCAST
-  + Header = {dst, src, prot}
-  + Frame = {header, payload[MTU]}
+class "Gateway<Wire>" as G <<proto>> {
+  - _bus : Local_Bus
+  - _wire : Wire
+  - _thread : std::thread
+  - forward()
 }
-class "NIC<Engine>" as N <<nic>>
+class Engine <<nic>> {
+  - _socket : int
+  + Engine(arrival)
+  + send / receive / address
+  - {static} handle_sigio(sig)
+}
 
-N  ..|> Engine : privado
-N  --|> Ethernet : público
-Engine *-- Local_Bus
+N ..|> Shared_Engine : privado
+Shared_Engine *-- Local_Bus
+G *-- Local_Bus
+G *-- Engine : Wire = Engine
 @enduml

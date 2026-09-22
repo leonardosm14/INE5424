@@ -1569,6 +1569,212 @@ void a_bus_takes_at_most_its_members() {
 }
 
 // ---------------------------------------------------------------------------
+// The whole stack over the real Shared_Engine, between two processes, the way
+// two components of one vehicle talk: NIC, Protocol and Communicator on both
+// sides and nothing but shared memory between them.
+
+key_t shared_stack_key;
+
+class Test_Shared_Engine : public Shared_Engine {
+ protected:
+    Test_Shared_Engine() : Shared_Engine(shared_stack_key, Ethernet::Address(0x02, 0, 0, 0, 0, 0x31)) {
+    }
+};
+
+// Named outside the class: inside it, Test_Shared_Engine would find the NIC's
+// private base rather than this type.
+typedef NIC<Test_Shared_Engine> Shared_NIC_Base;
+
+class Shared_NIC : public Shared_NIC_Base {
+ public:
+    using Shared_NIC_Base::start;
+    using Shared_NIC_Base::stop;
+};
+
+class Shared_Channel : public Protocol<Shared_NIC> {
+ public:
+    explicit Shared_Channel(Shared_NIC *nic) : Protocol<Shared_NIC>(nic) {
+    }
+};
+
+typedef Communicator<Shared_Channel> Shared_Endpoint;
+
+void the_whole_stack_runs_over_shared_memory_between_processes() {
+    alarm(20);
+    shared_stack_key = bus_key(7);
+    int joined[2];
+    check(pipe(joined) == 0, "a pipe for the second component to say it joined");
+
+    pid_t other = fork();
+    if (other == 0) {
+        alarm(10);
+        bool ok;
+        {
+            Shared_NIC nic;
+            Shared_Channel channel(&nic);
+            nic.start();
+            Shared_Endpoint ecu(&channel, Shared_Channel::Address(nic.address(), PORT_B));
+            ok = say(joined[1]);
+
+            Message question;
+            ok &= ecu.receive(&question) && question.size() == sizeof(Exchange) &&
+                  question.origin().port == PORT_A;
+            Exchange answer = {ANSWER, 1};
+            Message reply(&answer, sizeof(answer));
+            ok &= ecu.send(&reply);
+            nic.stop();
+        }
+        _exit(ok ? 0 : 1);
+    }
+
+    {
+        Shared_NIC nic;
+        Shared_Channel channel(&nic);
+        nic.start();
+        Shared_Endpoint sensor(&channel, Shared_Channel::Address(nic.address(), PORT_A));
+        close(joined[1]);
+        check(wait_for(joined[0]), "the second component joined");
+
+        Exchange ask = {ASK, 1};
+        Message question(&ask, sizeof(ask));
+        check(sensor.send(&question), "the first component sends through shared memory");
+
+        Message answer;
+        check(sensor.receive(&answer), "and gets the answer back through it");
+        Exchange got = {};
+        std::memcpy(&got, answer.data(), sizeof(got));
+        check(got.kind == ANSWER && answer.origin().port == PORT_B &&
+                      answer.origin().paddr == nic.address(),
+              "from the port that answered, on this same vehicle");
+        check(exited_cleanly(other), "the second component got the question, with its origin");
+        nic.stop();
+    }
+    check(bus_is_gone(shared_stack_key), "and the bus goes away with them");
+    close(joined[0]);
+    alarm(0);
+}
+
+// ---------------------------------------------------------------------------
+// The gateway, over a stand-in for the socket. A component on the bus sends a
+// frame for its own vehicle and then a broadcast: only the broadcast may reach
+// the wire. The bus keeps a mailbox first in first out, so by the time the
+// broadcast is on the wire the local frame has already been dealt with, and its
+// absence there is final. Then a frame comes in from the wire and has to reach
+// the component.
+class Test_Wire {
+ public:
+    explicit Test_Wire(Semaphore *arrival) {
+        std::lock_guard<std::mutex> lock(guard());
+        state().arrival = arrival;
+    }
+
+    int send(const void *frame, unsigned int size) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            state().sent.emplace_back(bytes, bytes + size);
+        }
+        state().went_out.arrive();
+        return static_cast<int>(size);
+    }
+
+    int receive(void *frame, unsigned int) {
+        std::lock_guard<std::mutex> lock(guard());
+        if (state().inbox.empty()) {
+            return 0;
+        }
+        std::vector<unsigned char> first = std::move(state().inbox.front());
+        state().inbox.pop_front();
+        std::memcpy(frame, first.data(), first.size());
+        return static_cast<int>(first.size());
+    }
+
+    const Ethernet::Address &address() const {
+        static const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
+        return own;
+    }
+
+    // What SIGIO does for the real socket: the frame is there, post arrival.
+    static void inject(const void *frame, unsigned int size) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        Semaphore *arrival;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            state().inbox.emplace_back(bytes, bytes + size);
+            arrival = state().arrival;
+        }
+        arrival->v();
+    }
+
+    static std::vector<std::vector<unsigned char>> sent() {
+        std::lock_guard<std::mutex> lock(guard());
+        return state().sent;
+    }
+
+    static bool went_out(unsigned int frames) {
+        return state().went_out.reached(frames);
+    }
+
+ private:
+    struct State {
+        Semaphore *arrival = nullptr;
+        std::deque<std::vector<unsigned char>> inbox;
+        std::vector<std::vector<unsigned char>> sent;
+        Latch went_out;
+    };
+
+    static State &state() {
+        static State shared;
+        return shared;
+    }
+    static std::mutex &guard() {
+        static std::mutex lock;
+        return lock;
+    }
+};
+
+void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
+    alarm(20);
+    const key_t key = bus_key(8);
+    {
+        Gateway<Test_Wire> gateway(key);
+        Local_Bus component(key);
+        const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
+
+        Ethernet::Frame local = {};
+        local.header.dst = own;
+        local.header.src = own;
+        local.payload[0] = 'L';
+        check(component.produce(&local, sizeof(Ethernet::Header) + 1), "a frame for this vehicle");
+
+        Ethernet::Frame outgoing = {};
+        outgoing.header.dst = Ethernet::Address::BROADCAST;
+        outgoing.header.src = own;
+        outgoing.payload[0] = 'B';
+        check(component.produce(&outgoing, sizeof(Ethernet::Header) + 1), "and a broadcast");
+
+        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        check(wire.size() == 1 && wire[0][sizeof(Ethernet::Header)] == 'B',
+              "and it alone: the frame for this vehicle never leaves it");
+
+        Ethernet::Frame incoming = {};
+        incoming.header.dst = Ethernet::Address::BROADCAST;
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        incoming.payload[0] = 'W';
+        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1);
+
+        component.arrival().p();
+        Ethernet::Frame delivered = {};
+        check(component.consume(&delivered) == sizeof(Ethernet::Header) + 1 &&
+                      delivered.payload[0] == 'W',
+              "a frame from another vehicle reaches the component through the bus");
+    }
+    check(bus_is_gone(key), "and the bus goes when the gateway and the component leave");
+    alarm(0);
+}
+
+// ---------------------------------------------------------------------------
 // A component publishes on one thread while answering on another, so its
 // end-point is shared. This is that, under contention.
 typedef Bus_NIC<0x14> Busy_NIC;
@@ -1772,6 +1978,38 @@ void an_address_reaches_exactly_what_it_names() {
     lone.stop();
 }
 
+// A frame cut short on the way, or sent by a peer that is not one of ours, can
+// have a header announcing more payload than the frame carries. The receiver
+// gets what is really there, never bytes read past the end of the frame.
+void a_header_claiming_more_than_arrived_is_cut_to_what_did() {
+    Lone_NIC nic;
+    Lone_Channel channel(&nic);
+    nic.start();
+    Lone_Endpoint endpoint(&channel, Lone_Channel::Address(nic.address(), PORT_A));
+
+    Ethernet::Frame frame = {};
+    Exchange payload = {ANSWER, 7};
+    unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, PORT_A, payload);
+    const unsigned int MISSING = 2;
+    Test_Bus::plant(&frame, size - MISSING);
+
+    Message message;
+    Latch arrived;
+    std::thread reader([&] {
+        if (endpoint.receive(&message)) {
+            arrived.arrive();
+        }
+    });
+    check(arrived.reached(1), "the truncated frame is still delivered");
+    endpoint.stop();
+    reader.join();
+
+    check(message.size() == sizeof(payload) - MISSING,
+          "holding only the payload bytes that arrived, not the size its header claims");
+    check(std::memcmp(message.data(), &payload, message.size()) == 0, "and those bytes intact");
+    nic.stop();
+}
+
 // Leaving is one way only, and has to leave nothing behind: no buffer held by a
 // reader that stopped, no delivery to an end-point that is gone.
 void a_stopped_end_point_stops_being_delivered_to() {
@@ -1863,6 +2101,7 @@ int main() {
     processes_that_start_together_find_one_bus();
     a_mailbox_nobody_holds_is_skipped();
     a_bus_takes_at_most_its_members();
+    the_whole_stack_runs_over_shared_memory_between_processes();
     ethernet_layout();
     protocol_addressing();
     protocol_header_is_network_order();
@@ -1880,11 +2119,13 @@ int main() {
     frames_that_cannot_be_read_go_back_to_the_pool();
     a_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
     a_stopped_end_point_stops_being_delivered_to();
+    a_header_claiming_more_than_arrived_is_cut_to_what_did();
     a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained();
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
     a_received_message_reports_its_origin();
     an_address_reaches_exactly_what_it_names();
+    the_gateway_keeps_local_frames_in_and_carries_the_rest();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

@@ -18,7 +18,7 @@
  *
  * On the wire the link-layer destination is always broadcast, so the vehicle a
  * frame is for travels in the header, and update() drops what is not for us.
- * Keeping a frame off the wire is the Engine's call, made from the link-layer
+ * Keeping a frame off the wire is the gateway's call, made from the link-layer
  * destination: this host's own MAC means the frame stays in the vehicle.
  *
  * The observed list is static, as the specification writes it. The NIC pointer

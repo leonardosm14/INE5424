@@ -17,6 +17,7 @@ template <typename T>
 struct Traits;
 
 class Engine;
+class Local_Bus;
 class Message;
 
 template <typename Engine>
@@ -49,15 +50,18 @@ struct Traits<Engine> {
     // before the process is woken.
     static constexpr unsigned short PROTOCOL =
             Traits<Protocol<NIC<Engine>>>::ETHERNET_PROTOCOL_NUMBER;
+};
 
-    // The shared-memory bus between the processes of one VM. The key is how
-    // they all find the same one. Members is how many processes may join it:
-    // the five components and the vehicle itself, with room for two more. The
-    // capacity is how many frames a mailbox holds, four times the receive half
-    // of the NIC pool, so a reader that is keeping up never fills it.
-    static constexpr key_t LOCAL_KEY = 0x494E4535;
-    static constexpr unsigned int LOCAL_MEMBERS = 8;
-    static constexpr unsigned int LOCAL_CAPACITY = 64;
+// The shared-memory bus between the processes of one VM. The key is how they
+// all find the same one. Members is how many may join it: the five components,
+// the vehicle's own end-point and its gateway, with room for one more. The
+// capacity is how many frames a mailbox holds, four times the receive half of
+// the NIC pool, so a reader that is keeping up never fills it.
+template <>
+struct Traits<Local_Bus> {
+    static constexpr key_t KEY = 0x494E4535;
+    static constexpr unsigned int MEMBERS = 8;
+    static constexpr unsigned int CAPACITY = 64;
 };
 
 // The payload the application sends today is 21 bytes. 64 leaves room for the

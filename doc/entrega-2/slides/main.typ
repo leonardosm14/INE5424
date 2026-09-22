@@ -19,15 +19,16 @@
 
 = Da P1 à P2
 
-== O que mudou
+== O que mudou na reentrega da P1
 
-*Reentrega da P1*, fechando o que a correção apontou:
 - Concorrência: nenhum `std::atomic`. O erro era o dado morar na memória privada de cada processo; entre threads de um processo, `Semaphore` e `std::mutex` bastam.
 - Empacotamento: a biblioteca virou um arquivo estático, `libvehicle.a`.
 - Nenhuma verificação de estado impossível, e cada decisão com um teste que a prova.
 
-*P2*, a mesma API dentro do veículo:
-- A `Engine` ganhou um segundo meio: memória compartilhada System V, produtor-consumidor.
+== O que a P2 trouxe
+
+- Uma segunda `Engine`, de memória compartilhada System V, produtor-consumidor, para os componentes.
+- O veículo virou o gateway: o único processo com raw socket, que liga a memória ao fio.
 - `M = {origin, payload}`, com a origem tirada dos cabeçalhos que já viajam.
 - Seis formas de endereço, cada uma uma forma de comunicação.
 - Testes com processos de verdade, cada um verificado por mutação.
@@ -57,9 +58,12 @@ O erro da P1 não era o tipo: cada processo tinha a sua cópia da variável, e n
 
 = Mudanças da P2
 
-== `Engine` com dois meios
+== Duas `Engines` e o gateway
 
-#dgm("assets/p2-engine.png")
+#dgm("assets/p2-engine.png", h: 60%)
+
+- Componentes: `NIC<Shared_Engine>`, sem socket.
+- Gateway do veículo: entra no barramento e é o único com a `Engine` do raw socket; manda ao fio tudo menos o que é para o próprio MAC, e traz do fio para todos.
 
 == Barramento: uma caixa por processo
 
@@ -101,26 +105,39 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
 
 #dgm("assets/p2-mensagem.png")
 
-== Testes da P2, cada um quebrado de propósito
+== Testes do barramento, cada um quebrado de propósito
 
-#text(size: 11pt)[
 #align(center)[
   #table(
     columns: 2,
     align: left,
     stroke: 0.5pt,
-    inset: 6pt,
+    inset: 7pt,
     [*Teste*], [*Falha quando*],
     [três processos: um escreve, dois acordam e leem em ordem], [os semáforos são criados com pshared 0],
     [um leitor parado, um ativo: o 65º é recusado só para o parado], [a recusa devolve true, ou a caixa espera vaga],
     [quatro processos escrevendo na mesma caixa ao mesmo tempo], [o produtor não toma o lock],
     [cinco processos criando o barramento no mesmo instante], [o semáforo de entrada perde o IPC_EXCL],
     [caixa sem dono, e membro além do limite], [o produtor escreve nela, ou o limite some],
+  )
+]
+
+== Testes da pilha e do gateway
+
+#align(center)[
+  #table(
+    columns: 2,
+    align: left,
+    stroke: 0.5pt,
+    inset: 7pt,
+    [*Teste*], [*Falha quando*],
+    [a pilha inteira sobre a Shared_Engine, entre dois processos], [a Shared_Engine não escreve no barramento],
+    [o gateway sobre um fio de teste], [ele manda o quadro local ao fio, ou não entrega o que vem de fora],
     [um envio por forma de endereço, entre três hosts], [o Protocol não filtra o veículo, ou o quadro local vai com MAC broadcast],
   )
 ]
-]
 
+Na frota, nenhum componente tem socket: ouvir os 20 componentes remotos prova o gateway nos dois sentidos.
 
 = Latência
 
@@ -133,14 +150,14 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
     stroke: 0.5pt,
     inset: 7pt,
     [*Caminho*], [*Amostras*], [*Mín.*], [*Média*], [*P95*], [*Máx.*], [*Desvio*],
-    [entre veículos], [360], [1,015 ms], [5,358 ms], [11,726 ms], [24,689 ms], [3,432 ms],
-    [dentro do veículo], [90], [0,468 ms], [8,496 ms], [20,813 ms], [27,951 ms], [5,917 ms],
+    [entre veículos], [360], [1,790 ms], [8,646 ms], [19,279 ms], [42,353 ms], [5,732 ms],
+    [dentro do veículo], [90], [0,357 ms], [9,498 ms], [32,969 ms], [36,884 ms], [9,738 ms],
   )
 ]
 
 - Entre veículos: da captura de quem perguntou, só ECUs remotos.
 - Dentro do veículo: o sensor mede com `CLOCK_MONOTONIC`, e o carimbo volta na própria resposta.
-- Medido com TCG (x86 emulado num Apple M2); com KVM a P1 deu cerca de 2 ms.
+- Medido com TCG (x86 emulado num Apple M2), com o salto pelo gateway; com KVM a P1 deu cerca de 2 ms.
 
 == Gráfico de dispersão
 

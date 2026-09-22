@@ -25,14 +25,14 @@
 namespace {
 
 // The SIGIO handler reaches the arrival semaphore through this, since a handler
-// takes no argument. It is set before the handler is installed and the handler
-// is uninstalled before the bus goes away. v() is sem_post, the only
+// takes no argument. It is set before the handler is installed, and the handler
+// is uninstalled before its owner goes away. v() is sem_post, the only
 // synchronisation primitive signal-safety(7) lets the handler call.
 Semaphore *arrival;
 
 }  // namespace
 
-Engine::Engine() : _bus(Traits<Engine>::LOCAL_KEY), _socket(-1), _ifindex(0) {
+Engine::Engine(Semaphore *notify) : _socket(-1), _ifindex(0) {
     // Bound to our own ethertype, so the kernel drops everything else, the
     // guest's own IPv6 included, before waking this process.
     _socket = socket(AF_PACKET, SOCK_RAW, htons(Traits<Engine>::PROTOCOL));
@@ -61,7 +61,7 @@ Engine::Engine() : _bus(Traits<Engine>::LOCAL_KEY), _socket(-1), _ifindex(0) {
     _address = Ethernet::Address(
             reinterpret_cast<const unsigned char *>(request.ifr_hwaddr.sa_data));
 
-    arrival = &_bus.arrival();
+    arrival = notify;
 
     struct sigaction action = {};
     action.sa_handler = &Engine::handle_sigio;
@@ -97,12 +97,7 @@ const Ethernet::Address &Engine::address() const {
 }
 
 int Engine::send(const void *frame, unsigned int size) {
-    bool delivered = _bus.produce(frame, size);
-
     const Ethernet::Header *header = static_cast<const Ethernet::Header *>(frame);
-    if (header->dst == _address) {
-        return delivered ? static_cast<int>(size) : -1;
-    }
 
     sockaddr_ll destination = {};
     destination.sll_family = AF_PACKET;
@@ -110,41 +105,26 @@ int Engine::send(const void *frame, unsigned int size) {
     destination.sll_halen = Ethernet::ADDRESS_SIZE;
     std::memcpy(destination.sll_addr, header->dst.bytes(), Ethernet::ADDRESS_SIZE);
 
-    int sent = sendto(_socket, frame, size, 0, reinterpret_cast<sockaddr *>(&destination),
-                      sizeof(destination));
-    return delivered ? sent : -1;
+    return sendto(_socket, frame, size, 0, reinterpret_cast<sockaddr *>(&destination),
+                  sizeof(destination));
 }
 
 int Engine::receive(void *frame, unsigned int size) {
-    int local = _bus.consume(frame);
-    if (local > 0) {
-        return local;
-    }
-
     for (;;) {
         int received = recvfrom(_socket, frame, size, MSG_DONTWAIT, nullptr, nullptr);
         if (received == -1) {
             // An empty socket is how a drain normally ends; anything else is a
-            // fault, and the layer above treats the two differently. EINTR
-            // cannot happen: the read never blocks, so there is nothing to
-            // interrupt.
+            // fault, and the caller treats the two differently. EINTR cannot
+            // happen: the read never blocks, so there is nothing to interrupt.
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
         }
-        // Our own MAC as the source means QEMU's echo of a broadcast we sent, or
-        // a sibling's, which the shared memory already carried here.
+        // QEMU's multicast bus echoes whatever this vehicle sends back to it, as
+        // an ordinary incoming frame that no kernel flag sets apart.
         if (static_cast<const Ethernet::Header *>(frame)->src == _address) {
             continue;
         }
         return received;
     }
-}
-
-void Engine::wait_event() {
-    _bus.arrival().p();
-}
-
-void Engine::signal_event() {
-    _bus.arrival().v();
 }
 
 void Engine::handle_sigio(int) {

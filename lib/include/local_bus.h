@@ -8,8 +8,8 @@
  * ones and `lock` around the ring's head and tail. A sender writes into the
  * mailbox of every other member and reads only its own.
  *
- * It is the Engine's second medium, beside the raw socket, and lives in a class
- * of its own only so the unit tests can exercise it without a network interface.
+ * The components reach it through Shared_Engine, and the vehicle's gateway joins
+ * it too, to carry frames between it and the wire.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -31,8 +31,8 @@
 
 class Local_Bus {
  public:
-    static const unsigned int MEMBERS = Traits<Engine>::LOCAL_MEMBERS;
-    static const unsigned int CAPACITY = Traits<Engine>::LOCAL_CAPACITY;
+    static const unsigned int MEMBERS = Traits<Local_Bus>::MEMBERS;
+    static const unsigned int CAPACITY = Traits<Local_Bus>::CAPACITY;
 
     // Joins the bus of this key, creating it if nobody holds it yet.
     explicit Local_Bus(key_t key) {
@@ -149,8 +149,8 @@ class Local_Bus {
         return static_cast<int>(size);
     }
 
-    // Posted once per frame a sibling leaves here. The Engine also posts it from
-    // its SIGIO handler, so one wait covers both media.
+    // Posted once per frame a sibling leaves here. The gateway's Engine also
+    // posts it from its SIGIO handler, so one wait covers both media.
     Semaphore &arrival() {
         return _shared->mailbox[_slot].arrival;
     }
@@ -181,8 +181,8 @@ class Local_Bus {
     // semop is not async-signal-safe, which is why the registry is the only
     // System V semaphore here: it is touched on joining and leaving, never on
     // the data path nor in the SIGIO handler. No signal can interrupt it either:
-    // the Engine installs its SIGIO handler after joining and ignores SIGIO
-    // before leaving.
+    // the gateway installs its SIGIO handler after joining and ignores SIGIO
+    // before leaving, and no other signal is caught.
     void lock_registry() {
         sembuf down = {0, -1, 0};
         if (semop(_registry, &down, 1) == -1) {

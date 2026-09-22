@@ -3,8 +3,9 @@
  * INE5424
  *
  * The vehicle: one QEMU VM, and the process that forks a child per component.
- * The fork comes before any component builds its stack, so each child opens its
- * own socket instead of sharing one and stealing frames from its siblings.
+ * It is also the vehicle's gateway, the only process holding the raw socket:
+ * the components talk over shared memory, and the gateway carries their frames
+ * to and from the other vehicles.
  *
  * Copyright (c) 2026. All rights reserved.
  */

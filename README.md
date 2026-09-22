@@ -4,9 +4,11 @@ A C++ communication library for autonomous vehicles, and the test that exercises
 it. Five QEMU virtual machines stand for five vehicles. Inside each one, five
 POSIX processes stand for its components, and the vehicle itself is a sixth
 process that talks on the same API. Vehicles exchange raw Ethernet frames over a
-private virtual network, with no IP configured in the guests; the processes of
-one vehicle also reach each other through shared memory. Both media sit inside
-the library's Engine, so the application sees one API for both.
+private virtual network, with no IP configured in the guests. Inside a vehicle
+the components talk through shared memory and have no socket at all: the
+vehicle process is the gateway, the one holding the raw socket, and carries
+frames between the shared memory and the network. The application sees one API
+for both.
 
 ## Running everything
 
@@ -22,8 +24,8 @@ shared memory. It stops at the first failure.
 The fleet test checks the run against the serial logs before it lets the build
 pass: that the five machines booted the supplied real-time kernel, that all
 twenty-five components came up and reported, that each of them heard every other
-component, the remote ones through the network and its siblings through shared
-memory, with no gap in the sequence it heard from any of them, and that each
+component, its siblings through shared memory and the remote ones through the
+gateways of both vehicles, with no gap in the sequence it heard from any of them, and that each
 vehicle reached the other four through its own end-point.
 
 Other targets: `make app`, `make image`, `make fleet`, `make latency`,

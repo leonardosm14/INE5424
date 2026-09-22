@@ -1,29 +1,22 @@
 @startuml
 !include _cls.iuml
-skinparam nodesep 22
-skinparam ranksep 30
+skinparam nodesep 30
+skinparam ranksep 36
 
-class "NIC<Engine>" as N <<nic>>
+class "componente\nNIC<Shared_Engine>" as C1 <<app>>
+class "componente\nNIC<Shared_Engine>" as C2 <<app>>
+class "barramento\nmemória compartilhada" as B <<comm>>
+class "gateway do veículo\nGateway<Engine>" as G <<proto>>
+class "raw socket\noutros veículos" as S <<nic>>
 
-class "Engine" as E <<engine>> {
-  + send() / receive()
-  + wait_event() / signal_event()
-  - _bus : Local_Bus
-  - _socket : raw socket AF_PACKET
-}
+C1 --> B
+C2 --> B
+G --> B
+G --> S
 
-class "Local_Bus\nmemória compartilhada" as B <<comm>>
-class "raw socket\nentre VMs" as S <<nic>>
-
-N --> E : herança privada
-E *-- B
-E --> S
-
-note bottom of E
-  send: o quadro vai sempre para as caixas dos irmãos; vai também ao fio,
-  a não ser que o destino de enlace seja o MAC deste veículo.
-  receive: primeiro a caixa desta VM, depois o socket.
-  Os dois meios dão V no mesmo semáforo de chegada, então a NIC não sabe
-  de onde o quadro veio.
+note right of G
+  do barramento para o fio: tudo,
+  menos o que é para o próprio MAC;
+  do fio para o barramento: tudo
 end note
 @enduml

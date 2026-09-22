@@ -16,6 +16,7 @@ class Vehicle <<app>> {
   + run() : int
   - run_component(index) : int
   - announce() : unsigned int
+  run() sobe o Vehicle_Gateway
 }
 
 class "Endpoint" as EP <<comm>> {
@@ -88,7 +89,7 @@ class Message <<plain>> {
 }
 
 class "NIC" as N <<nic>> {
-  //Engine — nic.h//
+  //Shared_Engine — nic.h//
   construtor protegido
 }
 class "Protocol" as P <<proto>> {
