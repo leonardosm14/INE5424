@@ -35,7 +35,7 @@ class "Protocol<NIC>" as P <<proto>> {
   + PORT_NONE = 0 · PORT_ANY = 0xFFFF
   + MTU = NIC::MTU − sizeof(Header)
   + Address = {paddr, port}
-  + Header = {from, to, size}
+  + Header = {host, from, to, size}
   + Packet = Header + Data[MTU], packed
   - {static} _nic : NIC*
   - {static} _observed : Concurrent_Observed
@@ -85,6 +85,7 @@ class Ethernet <<plain>> {
 }
 
 class Engine <<engine>> {
+  - _bus : Local_Bus
   - _socket : int
   - _ifindex : int
   - _address : Ethernet::Address
@@ -115,8 +116,19 @@ class Statistics <<plain>> {
   + rx_ok / rx_fail / rx_drop
 }
 
+class Local_Bus <<engine>> {
+  + MEMBERS = 8 · CAPACITY = 64
+  - _registry : semáforo System V
+  - _shared : Shared* (shmat)
+  - _slot : unsigned int
+  + produce(frame, size) : bool
+  + consume(frame) : int
+  + arrival() : Semaphore&
+}
+
 class Message <<plain>> {
   + MAX_SIZE = Traits<Message>::MAX_SIZE
+  - _origin : {paddr, port}
   - _size : unsigned int
   - _data : unsigned char[MAX_SIZE]
   + data() : void*
@@ -137,6 +149,7 @@ P   ..|> CDO   : privado
 N    --|> CDOD : público
 N    --|> Ethernet : público
 N   ..|> Engine : privado
+Engine "1" *-- "1" Local_Bus
 
 COD  "1" o-- "N" COBS : Ordered_List por porta
 CDOD "1" o-- "N" CDO  : Ordered_List por ethertype

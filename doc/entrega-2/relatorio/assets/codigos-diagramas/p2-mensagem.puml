@@ -4,33 +4,27 @@ skinparam nodesep 22
 skinparam ranksep 30
 
 class "Message" as M <<app>> {
-  + origin() : Origin
+  + origin() : {paddr, port}
   + data() / size()
 }
 
-class "Origin" as O <<app>> {
-  + paddr : Ethernet::Address
-  + port  : Port
-}
-
 class "Communicator<Channel>" as C <<comm>> {
-  + send(message)      : broadcast
-  + send(to, message)  : destino específico
-  + receive(message)   : carimba origin
+  + send(message) : sempre BROADCAST
+  + receive(message) : preenche origin
 }
 
-class "Protocol<NIC>::Address" as A <<proto>> {
-  + paddr : Physical_Address
-  + port  : Port
+class "Protocol<NIC>::Header" as H <<proto>> {
+  + host : MAC do destino
+  + from / to : portas
+  + size
 }
 
-M *-- O
 C --> M
-C ..> A : usa como destino
+C ..> H : a origem sai daqui
 
 note bottom of M
-  M = {origin, payload}. A biblioteca carimba a origem {MAC, porta} na
-  recepção, para que a mensagem possa ser respondida sem que o payload
-  precise transportá-la.
+  M = {origin, payload}. A origem não é mais um campo no fio: o MAC vem da
+  origem do quadro Ethernet e a porta do cabeçalho do protocolo. Quem recebe
+  sabe responder, e nada viaja duas vezes.
 end note
 @enduml

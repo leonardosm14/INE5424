@@ -73,12 +73,11 @@ A segunda etapa estende essa mesma API para a comunicação entre os componentes
 - Os eventos assíncronos da pilha são tratados pelo padrão Observer X Observed, sem _rendez-vous_: ver o tópico 5. Fluxo deste documento;
 - Rede virtual privada: barramento _multicast_ do QEMU, no _-netdev socket,mcast=_ que _tests/run-fleet.sh_ passa a cada VM;
 - _Raw socket Ethernet_ confinado na _Engine_: toda chamada de AF_PACKET, _sendto_ e _recvfrom_ do projeto está em lib/source/engine.cpp;
-- Mensagem M = {.\*} é um array de _bytes_: criado como um array opaco de _bytes_ em _class Message_ de _lib/include/message.h_;
 - Identificação dos atores da comunicação: ver o tópico 8. Endereçamento deste documento.
 - Cálculo de latência automatizado ao fim do make: o alvo _test_ do _Makefile_ termina rodando o analisador sobre as capturas que a frota acabou de produzir;
-- Comunicação intra-VM confinada à _Engine_: a segunda _Engine_ usa memória compartilhada System V num modelo produtor-consumidor, e todo o seu código está em _lib/source/engine.cpp_, sem tocar nas camadas acima;
-- Mensagem M = {origin, payload}: além do _payload_ opaco, a mensagem carrega a origem lógica {MAC, porta}, carimbada pela biblioteca na recepção em _Communicator::receive_, para que possa ser respondida;
-- Endereçamento lógico completo: _Protocol::Address = {Physical_Address, Port}_ já suporta um destino específico, e _Communicator_ expõe tanto o _broadcast_ quanto o envio a um endereço; o barramento local filtra por endereço físico para não vazar um _unicast_ de outra VM.
+- Comunicação entre processos da mesma VM confinada à _Engine_: além do _raw socket_, a _Engine_ agora tem um segundo meio, o barramento de memória compartilhada System V de _lib/include/local_bus.h_, num modelo produtor-consumidor. NIC, _Protocol_ e _Communicator_ não sabem por qual dos dois um quadro veio;
+- Mensagem M = {origin, payload}: além do _payload_ opaco, a mensagem carrega a origem {MAC, porta}, preenchida pela biblioteca na recepção em _Communicator::receive_, para que possa ser respondida. A origem sai dos cabeçalhos que já viajam, então nada é transmitido duas vezes;
+- Endereçamento lógico: cada forma de endereço é uma forma de comunicação, e as seis estão no tópico 8. Endereçamento. O _Communicator_ continua mandando sempre para _Channel::Address::BROADCAST_; o envio dirigido fica no _Protocol_, para as camadas das próximas etapas.
 
 = Cenário
 #align(center)[
@@ -153,7 +152,7 @@ _endereços Ethernet, pool de buffers, demultiplexação_
   
 Engine                           
 
-_raw socket AF_PACKET + notificação assíncrona (SIGIO)_
+_raw socket AF_PACKET entre VMs + memória compartilhada dentro da VM + notificação assíncrona_
 
   │
   
@@ -184,7 +183,7 @@ Nenhum arquivo em _app/_ nomeia NIC, _Protocol, Engine, Buffer, Observer, Observ
   #align(center + horizon)[
     #figure(
       image("assets/diagrama-de-classes-pilha.png", width: 100%, height: 86%, fit: "contain"),
-      caption: [As camadas da biblioteca e os dois pares Observer × Observed. A sincronização é toda entre threads de um mesmo processo: #raw("std::mutex") e o #raw("Semaphore") da especificação, nenhum #raw("std::atomic").],
+      caption: [As camadas da biblioteca e os dois pares Observer × Observed. Dentro de um processo, as threads se sincronizam com #raw("std::mutex") e o #raw("Semaphore") da especificação; entre os processos de uma VM, com os semáforos compartilhados do #raw("Local_Bus"). Nenhum #raw("std::atomic").],
     )
   ]
 ]
@@ -203,7 +202,7 @@ Nenhum arquivo em _app/_ nomeia NIC, _Protocol, Engine, Buffer, Observer, Observ
 
 -- _NIC::send(Buffer\*)_ entrega o _frame_ inteiro à _Engine_ e contabiliza;
 
--- _sendto_ é feito sobre o AF_PACKET e o _frame_ vai ao fio como está, em _Engine::send_;
+-- Em _Engine::send_, o _frame_ é copiado na caixa de cada processo irmão, pela memória compartilhada, e em seguida vai ao fio por _sendto_ no AF_PACKET. Se o destino de enlace é o MAC do próprio veículo, o _sendto_ não acontece: o quadro não sai da VM;
 
 -- O _buffer_ volta ao _pool_, ainda dentro de _Protocol::send_;
 
@@ -215,15 +214,15 @@ Nenhum arquivo em _app/_ nomeia NIC, _Protocol, Engine, Buffer, Observer, Observ
 
 -- O _socket_ está em O_ASYNC com dono definido por `fcntl(F_SETOWN, getpid())`, então o _kernel_ levanta SIGIO: _kernel do guest_;
 
--- O _handler_ faz _sem_post_ e nada além disso: salva e restaura _errno_, dá um V no semáforo de chegada e volta, sem ler variável nenhuma. O semáforo tem duração estática e é alcançado direto, por isso não há ponteiro a validar;
+-- O _handler_ faz _sem_post_ e nada além disso: salva e restaura _errno_, dá um V no semáforo de chegada e volta. Ele alcança o semáforo por um ponteiro que a _Engine_ preenche antes de instalar o _handler_ e que continua válido até depois de desinstalá-lo, então não há o que validar dentro dele. Esse mesmo semáforo recebe um V de cada quadro que um irmão deixa na caixa deste processo;
 
 -- A _thread_ de recepção da NIC acorda do _wait_event()_ e drena todos os quadros pendentes, em _NIC::receive_loop_;
 
--- O quadro do próprio MAC é descartado no ponto mais barato possível, dentro de _Engine::receive_;
+-- _Engine::receive_ lê primeiro a caixa da memória compartilhada e depois o _socket_. Do _socket_, o quadro com o próprio MAC como origem é descartado ali mesmo: é o eco do QEMU ou o quadro de um irmão, que já chegou pela memória;
 
 -- _Observed::notify(ethertype, buf)_ notifica o par condicional, síncrono, ao fim de _NIC::drain_;
 
--- _Protocol::update_ lê a porta de destino e notifica o _end-point_;
+-- _Protocol::update_ descarta o que é para outro veículo, lê a porta de destino e notifica o _end-point_;
 
 -- _Concurrent_Observer::update_ enfileira o _buffer_ e dá V no semáforo;
 
@@ -276,27 +275,87 @@ Nenhum arquivo em _app/_ nomeia NIC, _Protocol, Engine, Buffer, Observer, Observ
   ]
 ]
 
-= Comunicação Intra-VM
+= Comunicação dentro do veículo
 
-Na etapa 2, a mesma _Engine_ passa a oferecer dois meios: o _raw socket_ que já ligava as VMs entre si, e um barramento de memória compartilhada que liga os processos de uma mesma VM. A escolha do meio não sobe na pilha — _NIC_, _Protocol_ e _Communicator_ seguem os mesmos —, ela fica inteira dentro da _Engine_.
+Na etapa 2 a _Engine_ passa a ter dois meios. O _raw socket_ continua ligando as VMs entre si, e um barramento de memória compartilhada, a classe _Local_Bus_ de _lib/include/local_bus.h_, liga os processos de uma mesma VM. A escolha do meio não sobe na pilha: NIC, _Protocol_ e _Communicator_ são os mesmos da etapa 1.
 
-== Modelo produtor-consumidor
+Cada processo ainda abre o seu _socket_. O _kernel_ entrega uma cópia de cada quadro a cada _socket_ AF_PACKET, então nenhum _socket_ é compartilhado e não há o que sincronizar entre eles. Um _gateway_ por veículo, com um só processo no _socket_ e os outros só na memória, também funcionaria, mas exigiria um processo encaminhando quadros entre os dois meios. Com os dois meios dentro da _Engine_, cada componente fala com os irmãos e com os outros veículos pelo mesmo _Communicator_.
 
-O barramento é um segmento de memória compartilhada System V (_shmget_ e _shmat_), com uma caixa de correio por processo participante. Cada caixa é um _ring buffer_ limitado, protegido por três semáforos POSIX com _pshared_ um: _free_ conta os _slots_ vazios, _used_ conta os cheios e _lock_ garante exclusão no par cabeça/cauda. Ao enviar, um processo produz uma cópia do quadro na caixa de cada outro participante vivo; ao receber, consome apenas da sua própria caixa. É o produtor-consumidor clássico -- um consumidor por fila, vários produtores.
+== Produtor-consumidor
 
-Os semáforos das caixas são POSIX, e não System V (_semget_ e _semop_), por um motivo que vem da recepção assíncrona: _semop_ não pode ser chamado de dentro de um tratador de sinal, e o SIGIO da _Engine_ precisa dar _sem_post_ na chegada. Os semáforos POSIX _pshared_ vivem dentro do próprio segmento compartilhado e podem ser tocados por qualquer processo, então servem às caixas e ao tratador ao mesmo tempo.
+O barramento é um segmento System V (_shmget_ e _shmat_) com uma caixa por processo. Cada caixa é o produtor-consumidor de Dijkstra: um _ring buffer_ de _LOCAL_CAPACITY_ quadros, com o semáforo _free_ contando as vagas, _used_ contando os quadros e _lock_ protegendo _head_ e _tail_. Ao enviar, um processo copia o quadro na caixa de cada irmão; ao receber, lê só a sua.
 
-== Endereçamento físico no barramento
+Os semáforos são POSIX, criados com _pshared_ 1 e guardados dentro do próprio segmento. É o que faz o V de um processo acordar o P de outro: com _pshared_ 0 o semáforo é privado ao processo que o criou, e o teste _the_local_bus_carries_frames_between_processes_ mostra isso, com os leitores nunca acordando. Nada no segmento é ponteiro, porque cada processo o mapeia num endereço diferente.
 
-Como os processos de uma VM compartilham o MAC do veículo, o barramento só entrega localmente um quadro cujo destino seja o _broadcast_ ou o próprio MAC da VM. Um _unicast_ endereçado a outra VM não vaza para as caixas locais, o que mantém o endereçamento lógico coerente quando a mensagem não é _broadcast_.
+Cada caixa tem ainda o semáforo _arrival_, que é o mesmo em que o tratador de SIGIO dá V. A thread de recepção da NIC espera num semáforo só, venha o quadro do fio ou de um irmão.
+
+#page(flipped: true, margin: (x: 1.2cm, y: 1.4cm))[
+  #align(center + horizon)[
+    #figure(
+      image("assets/p2-barramento.png", width: 100%, height: 80%, fit: "contain"),
+      caption: [O segmento: uma caixa por processo, cada uma com os semáforos do produtor-consumidor, todos com _pshared_ 1.],
+    )
+  ]
+]
+
+== Uma cópia por leitor, e a caixa cheia
+
+Escrever uma vez num anel só, com um cursor por leitor, economizaria cópias. Mas aí o leitor mais lento seguraria a vaga de todo mundo, e o sensor esperaria o componente mais atrasado do carro para publicar a próxima leitura. Com uma caixa por leitor, um leitor lento só enche a própria caixa. A cópia custa pouco, porque só o tamanho real do quadro é copiado: 47 bytes para uma leitura desta aplicação.
+
+Quem escreve nunca espera quem lê. Com a caixa de um irmão cheia, _produce_ recusa o quadro para aquele irmão, entrega para os demais e devolve _false_. _Engine::send_ devolve -1, a NIC conta um _tx_fail_ e o _Communicator::send_ devolve _false_ para a aplicação. A falha não é silenciosa, e bloquear não serviria: num envio para todos, esperar o leitor mais lento é deixar o componente mais lento ditar o ritmo do veículo.
+
+A caixa só enche se o dono parou de ler. A thread de recepção passa cada quadro da caixa para o _pool_ da NIC, e a caixa tem quatro vezes a metade de recepção desse _pool_. Nas execuções da frota nenhuma recusa aconteceu, e o teste _a_full_mailbox_refuses_the_frame_and_says_so_ força o caso: um leitor parado, _LOCAL_CAPACITY_ quadros aceitos e o seguinte recusado, sem espera.
+
+#page(flipped: true, margin: (x: 1.2cm, y: 1.4cm))[
+  #align(center + horizon)[
+    #figure(
+      image("assets/p2-sequencia.png", width: 100%, height: 80%, fit: "contain"),
+      caption: [Um quadro de um processo para o irmão, e o caso da caixa cheia.],
+    )
+  ]
+]
+
+== Quem cria o barramento
+
+Todo processo da VM chama o mesmo construtor, com a chave de _Traits\<Engine>::LOCAL_KEY_. O primeiro passo é criar um semáforo System V com _IPC_CREAT | IPC_EXCL_: o _kernel_ garante que só um processo consegue, e no Linux ele nasce valendo 0 (_semget(2)_). Esse processo cria o segmento, constrói as caixas e só então dá o V. Os outros encontram o semáforo já criado, bloqueiam no P e só tocam no segmento depois do V. Ninguém lê um barramento pela metade, e ninguém fica girando num laço à espera.
+
+Depois disso, o mesmo semáforo protege a entrada e a saída. Uma caixa nunca é entregue duas vezes, então nenhum semáforo é inicializado de novo, o que seria comportamento indefinido (_sem_init(3)_). O último processo a sair remove o semáforo e o segmento, e a próxima execução começa do zero.
+
+_semop_ não pode ser chamado de dentro de um tratador de sinal, e por isso ele só aparece na entrada e na saída. No caminho de cada quadro só há os semáforos POSIX das caixas, e no tratador só _sem_post_.
+
+A escolha de _shmget_ no lugar de _shm_open_ não é gosto. O _init_ da imagem monta _/proc_, _/sys_ e _/dev_, mas não _/dev/shm_, que é onde _shm_open_ e _sem_open_ criam os seus objetos. Dentro da VM os dois falham com ENOENT, e _shmget_ funciona; conferimos rodando um programa de teste numa das VMs.
+
+#page(flipped: true, margin: (x: 1.2cm, y: 1.4cm))[
+  #align(center + horizon)[
+    #figure(
+      image("assets/p2-entrada.png", width: 100%, height: 80%, fit: "contain"),
+      caption: [A entrada no barramento. O semáforo System V decide quem cria o segmento e segura os outros até ele estar pronto.],
+    )
+  ]
+]
 
 == Configuração via Traits
 
-A chave do segmento, o número de participantes e a capacidade de cada caixa ficam em _Traits\<Engine>_ — _LOCAL_KEY_, _LOCAL_PARTICIPANTS_ e _LOCAL_CAPACITY_ —, do mesmo modo que a interface e o _ethertype_ já ficavam. Variar a capacidade muda quanto o barramento tolera de rajada antes de descartar um quadro, como um enlace com perdas faria.
+A chave, o número de membros e a capacidade das caixas ficam em _Traits\<Engine>_: _LOCAL_KEY_, _LOCAL_MEMBERS_ e _LOCAL_CAPACITY_. São 8 membros, para os cinco componentes e o próprio veículo, que também abre um _end-point_, com folga para dois.
 
 = Paralelismo
 
-- Escopo da sincronização: cada componente é um processo POSIX, e dentro dele correm três _threads_ — a de recepção da NIC e as duas da aplicação, que publicam e respondem. Toda a sincronização da biblioteca é entre _threads_ de um mesmo espaço de endereçamento, e é por isso que ela é feita com o semáforo da especificação, cujo _sem_init_ recebe _pshared_ zero, o valor que significa compartilhado entre as _threads_ de um processo. Nenhuma variável é compartilhada entre processos: cada componente tem o seu _socket_, o seu conjunto de _buffers_ e os seus contadores, e o meio entre componentes é o barramento _Ethernet_, nunca a memória. Compartilhar memória entre processos exigiria mapear as mesmas páginas nos dois espaços de endereçamento, o que é assunto da etapa seguinte;
+- Escopo da sincronização. A primitiva certa depende de quem se sincroniza com quem:
+
+#align(center)[
+  #table(
+    columns: 4,
+    align: left,
+    stroke: 0.5pt,
+    inset: 7pt,
+    [*Quem*], [*Onde está o dado*], [*Primitiva*], [*pshared*],
+    [a thread de recepção da NIC e as threads da aplicação, no mesmo processo], [memória do processo], [_Semaphore_, _std::mutex_], [0],
+    [os processos de um veículo], [segmento System V], [semáforos POSIX dentro do segmento], [1],
+    [a entrada e a saída do barramento], [o _kernel_], [semáforo System V], [--],
+  )
+]
+
+- Na etapa 1 não havia dado compartilhado entre processos, e sincronizar threads bastava. O defeito do _std::atomic_ que usávamos não era o tipo: era a variável morar na memória privada de cada processo, onde nenhum outro a enxergava. Na etapa 2 há dado entre processos, e ele mora num segmento que os dois mapeiam, com semáforos criados para isso;
 
 - O _Semaphore_ existe por um motivo que vem antes da exclusão mútua: _sem_post_ é a única primitiva de sincronização que pode ser chamada de dentro de um tratador de sinal, e é ela que permite ao tratador de SIGIO entregar a chegada à _thread_ de recepção. Onde não há sinal envolvido, _std::mutex_ com _lock_guard_ dá a mesma exclusão liberando na saída do escopo;
 
@@ -311,16 +370,31 @@ A chave do segmento, o número de participantes e a capacidade de cada caixa fic
 
 = Endereçamento
 
-// == Protocol::Address = {Physical_Address, Port}
+O endereço do _Protocol_ é MAC + porta. A metade física é o MAC da _Ethernet_, lido por SIOCGIFHWADDR da interface nomeada em _Traits\<Engine>::INTERFACE_. A porta é o papel do componente, _Role 1..5_ no _enum Role_ de _app/component.h_, igual em todos os veículos, então qualquer veículo forma o endereço de qualquer componente de outro sem consultar ninguém. _PORT_ANY_ (0xFFFF) quer dizer todas as portas.
 
-A interface é uma só e está nomeada em _Traits\<Engine>::INTERFACE_, que é o mecanismo de configuração do próprio esboço dele; e o endereço que o _Protocol_ usa não é o MAC sozinho, é MAC + porta.
+Cada forma de endereço é uma forma de comunicação:
 
--- A metade física é o MAC da _Ethernet_, que vem de SIOCGIFHWADDR sobre a interface nomeada em _Traits\<Engine>::INTERFACE_;
--- A porta é o papel do componente — _Role 1..5_, no _enum Role_ de _app/component.h_, igual em todos os veículos. Qualquer veículo forma o endereço de qualquer componente de qualquer outro sem consultar ninguém.
+#align(center)[
+  #table(
+    columns: 3,
+    align: left,
+    stroke: 0.5pt,
+    inset: 7pt,
+    [*Endereço*], [*Alcança*], [*Sai no fio?*],
+    [{MAC próprio, porta}], [um componente deste veículo], [não],
+    [{MAC próprio, PORT_ANY}], [todos os componentes deste veículo], [não],
+    [{MAC de outro, porta}], [um componente de outro veículo], [sim],
+    [{MAC de outro, PORT_ANY}], [todos os componentes de outro veículo], [sim],
+    [{FF:FF:FF:FF:FF:FF, porta}], [aquele papel em todos os veículos, este incluído], [sim],
+    [{FF:FF:FF:FF:FF:FF, PORT_ANY}], [todos], [sim],
+  )
+]
 
-PORT_ANY (0xFFFF) é _broadcast_ lógico. _Communicator::send_ endereça por padrão _Channel::Address::BROADCAST = {FF:FF:FF:FF:FF:FF, PORT_ANY}_. Quem deve agir sobre a mensagem é decidido acima — o _Payload_ carrega _vehicle, origin_ e _port_, no _struct Payload_ —, nunca pela rede.
+No fio, o destino de enlace é sempre _broadcast_. Por isso o MAC do veículo de destino viaja no cabeçalho do _Protocol_, que ficou com 12 bytes: o MAC de destino, as duas portas e o tamanho. O MAC de origem não entra no cabeçalho, porque já está no quadro _Ethernet_. Quem recebe descarta, em _Protocol::update_, o que não é nem _broadcast_ nem para o próprio MAC, e entrega por porta o que sobra.
 
-Na etapa 2, além do _broadcast_, o endereçamento a um destino específico -- que sempre existiu em _Protocol::Address = {Physical_Address, Port}_ -- passa a ser alcançável por uma sobrecarga de _Communicator::send_ que recebe o endereço de destino. E a origem deixa de depender só do _Payload_ da aplicação: a mensagem carrega _origin = {MAC, porta}_, carimbada pela biblioteca na recepção em _Communicator::receive_, para que o recebedor consiga responder.
+Quando o destino é o próprio veículo, _Protocol::send_ põe o MAC do veículo como destino de enlace, e _Engine::send_ lê isso como "não vai ao fio": o quadro só vai para as caixas dos irmãos. Em qualquer outro caso ele vai para os irmãos e para o fio, e o _Protocol_ de cada um decide se o quadro é para ele.
+
+_Communicator::send_ continua endereçando sempre _Channel::Address::BROADCAST_, e a aplicação não escolhe destino. O envio dirigido existe no _Protocol_, que é onde as próximas etapas vão se apoiar. A origem de cada mensagem chega ao recebedor em _Message::origin()_.
 
 = Buffer
 
@@ -334,63 +408,52 @@ Todo quadro sai endereçado à porta lógica de _broadcast_, então a entrega é
 
 -- Cada leitor libera exatamente uma vez, dentro de _Protocol::receive_, e o último devolve o _slot_, em _NIC::free_.
 
-Na frota da P1 essa contagem nunca passa de um, porque cada processo abre um _end-point_ só. Ela não está ali por precaução: a entrega é um _notify_all_ por desenho, e basta um segundo _end-point_ no mesmo processo para o mesmo _Buffer_ ir para dois leitores. É o que o teste unitário faz, com dois _end-points_ de um dos lados, e é o que a etapa 2 torna rotina quando os componentes de uma VM passam a conversar entre si.
+Na frota da P1 essa contagem nunca passa de um, porque cada processo abre um _end-point_ só. Ela não está ali por precaução: a entrega é um _notify_all_ por desenho, e basta um segundo _end-point_ no mesmo processo para o mesmo _Buffer_ ir para dois leitores. É o que o teste unitário faz, com dois _end-points_ de um dos lados. Na etapa 2 continua assim: um irmão entrega o quadro no processo dele, e cada processo tem o seu _pool_.
 
 = Latência
 
-A medição de latência é feita por _log_ na saída do _make_ a partir do Round-Trip Time (RTT), que considera o tempo inicial de envio do sinal e o tempo final de recebimento da confirmação.
+São duas medições, porque são dois caminhos: entre veículos, pelo fio, e dentro do veículo, pela memória compartilhada. As duas saem automaticamente no fim do _make_, com contagem, mínimo, média, p95, máximo e desvio padrão, e as duas descartam as duas primeiras sequências de cada sensor (_WARMUP_MESSAGES_), que pagam falta de página e cache frio.
 
-== Cenário
+== Entre veículos
 
- - O sensor de cada veículo publica uma leitura (_kind = KIND_DATA, seq_);
+O sensor de cada veículo publica uma leitura por segundo (_KIND_DATA_), e o ECU de cada veículo responde (_KIND_REPLY_) com o mesmo _seq_, em _ECU::react_. A ida e volta vai da pergunta saindo à resposta chegando, as duas lidas na captura do veículo que perguntou.
 
- - Os ECUs respondem com _kind_ = KIND_REPLY carregando o mesmo _seq_ e o veículo de origem, em _ECU::react_ -- os quatro remotos pela rede e, na etapa 2, também o da própria VM pela memória compartilhada;
+O tempo sai da captura, e não do relógio do _guest_, porque ainda não há relógio comum entre as VMs. A captura é feita no _host_, com o _-object filter-dump_ do QEMU, um _pcap_ por veículo. As capturas também não compartilham relógio: o _filter-dump_ carimba o QEMU_CLOCK_VIRTUAL daquela VM somado a um _start_ts_ tirado uma vez com _mktime()_ (net/dump.c). Por isso a pergunta e a resposta saem sempre do mesmo arquivo, onde qualquer deslocamento de época cancela.
 
- - A análise pareia os dois e reporta a ida-e-volta.
+A resposta do ECU do próprio veículo fica fora desta conta. Ela chega ao sensor pela memória compartilhada, e no fio só aparece no caminho para os outros veículos. São 5 sensores × 18 sequências × 4 ECUs remotos = 360 amostras.
 
-== Estrutura
+== Dentro do veículo
 
- - Na etapa 2, cada leitura pós-aquecimento de um sensor é respondida por até cinco ECUs: os quatro remotos, pela rede, e o da própria VM, pela memória compartilhada. São 5 sensores × 18 sequências × 5 ECUs = 450 pares no máximo; esta execução registrou 440. As trocas locais são as de menor latência -- o mínimo de 0,042 ms é uma delas.
- 
- - Cada sensor publica 20 sequências, e as duas primeiras são de aquecimento, descartadas — é o _WARMUP_MESSAGES_ de _tests/analyze-capture.cpp_. O intervalo medido vai da sequência 2 à 19, que são as 18 acima;
+Essa ida e volta não passa pelo fio, então a captura não a vê. Quem mede é o próprio sensor: a leitura leva um carimbo do _CLOCK_MONOTONIC_ no _Payload_, o ECU devolve o mesmo carimbo na resposta, e o sensor subtrai do relógio na chegada. Os dois processos estão na mesma VM e leem o mesmo relógio, então a conta vale. Como o carimbo viaja na mensagem, nenhum dado fica compartilhado entre as _threads_ do sensor.
 
- - Nenhuma camada da biblioteca imprime — _grep_ por _printf/cout/fprintf_ em _lib/_ devolve zero. Na aplicação, READY sai em t≈0, DONE em t≈20 s e RESULT depois do _join_.
+O sensor guarda as amostras em memória e só as imprime (linhas LOCAL) depois que a comunicação terminou, para a impressão não entrar no tempo medido. _tests/run-fleet.sh_ as recolhe dos consoles e _tests/analyze-capture.cpp_ calcula a estatística. São 5 sensores × 18 sequências = 90 amostras.
 
-== Medição
+As duas medidas não são a mesma coisa. A de dentro do veículo vai de aplicação a aplicação e atravessa a pilha inteira nos dois processos, com duas trocas de _thread_ em cada um. A de fora é medida no fio, do lado de quem pergunta, e não inclui a pilha dele.
 
-O tempo sai da captura, não do relógio do _guest_. Não existe relógio comum entre as VMs, e comparar dois _timestamps_ de _guests_ diferentes não mede nada. 
-
-A captura é feita no_ host_, fora de todas as VMs, com o _-object filter-dump_ do próprio QEMU e um _pcap_ por veículo.
-
-As cinco capturas não compartilham relógio: o _filter-dump_ carimba o QEMU_CLOCK_VIRTUAL daquela VM somado a um _start_ts_ obtido uma vez com_ mktime()_, em segundos inteiros (net/dump.c, QEMU 8.2.2). Cada captura tem época própria. Por isso a ida-e-volta de um veículo é medida inteiramente dentro da captura dele — a pergunta saindo e as respostas chegando —, onde o relógio é um só e qualquer deslocamento de época cancela.
-
-Por fim, são processadas as latências e reportadas a mínima, a média, a máxima e o desvio padrão. A seguir estão alguns resultados obtidos nos testes.
+== Resultados
 
 #align(center)[
   #table(
-    columns: 6,
+    columns: 7,
     align: center,
     stroke: 0.5pt,
     inset: 7pt,
-
-    [*Amostras*], [*Mínimo*], [*Média*], [*P95*], [*Máximo*], [*Desvio padrão*],
-    [440], [0.042 ms], [2.301 ms], [4.932 ms], [7.184 ms], [1.473 ms],
+    [*Caminho*], [*Amostras*], [*Mínimo*], [*Média*], [*P95*], [*Máximo*], [*Desvio*],
+    [entre veículos], [360], [1,096 ms], [4,730 ms], [9,658 ms], [27,434 ms], [3,130 ms],
+    [dentro do veículo], [90], [0,391 ms], [5,759 ms], [15,139 ms], [19,224 ms], [4,495 ms],
   )
 ]
 
-Os números saíram de uma máquina x86_64 nativa com KVM: um Dell 0VY5V4 (A00) com Intel Core i3-1215U (12ª geração) e 7,45 GiB de memória, rodando Pop!\_OS 24.04 LTS sobre o _kernel_ 6.18.7-76061807-generic, com _qemu-system-x86_64_ 8.2.2 -- a mesma versão cujo _net/dump.c_ define o carimbo descrito acima. Registrar a máquina importa porque a latência é do par máquina + acelerador, não da biblioteca sozinha.
+Esses números saíram de uma execução com TCG, o QEMU emulando x86 instrução por instrução, numa VM Ubuntu 22.04 aarch64 (QEMU 6.2) sobre um Apple M2. Em ARM não existe KVM para convidado x86, e a emulação deixa tudo uma ordem de grandeza mais lento. Na etapa 1, a mesma frota com KVM num x86 nativo deu média de cerca de 2 ms entre veículos.
 
-O acelerador não precisa ser escolhido à mão: antes de subir a frota, _tests/run-fleet.sh_ sobe uma VM com _accel=kvm_ e a encerra na hora, usando KVM só se essa tentativa funcionar. Testar de verdade, em vez de olhar apenas _/dev/kvm_, é proposital: o dispositivo pode estar legível sem que a virtualização esteja disponível por baixo -- numa VM sem _nesting_, num contêiner ou no WSL2 --, e aí a frota pediria _-cpu host_, que exige KVM, e as cinco máquinas morreriam juntas. O acelerador em uso é impresso junto da frota, porque um número de latência sem ele não diz nada.
-
-Com KVM, a latência fica confinada por volta dos 2 ms, bem abaixo do alvo de 10 ms. A distribuição das 440 amostras está abaixo.
+O acelerador não é escolhido à mão: antes de subir a frota, _tests/run-fleet.sh_ tenta subir uma VM com _accel=kvm_ e só usa KVM se a tentativa funcionar. Olhar só para _/dev/kvm_ não bastaria, porque o dispositivo pode existir sem virtualização por baixo, numa VM sem _nesting_, num contêiner ou no WSL2, e aí as cinco máquinas morreriam juntas pedindo _-cpu host_. O acelerador em uso é impresso junto da frota.
 
 #align(center)[
   #figure(
-    image("assets/rtt_kvm.pdf", width: 85%),
+    image("assets/rtt.pdf", width: 85%),
+    caption: [RTT entre veículos, amostra por amostra, na execução da tabela acima.],
   )
 ]
-
-
 
 = Execução
 
@@ -422,13 +485,13 @@ Requisitos na máquina: g++, make, qemu-system-x86, cpio, file.
 
 -- Nenhum ficou abaixo do piso de volume; 
 
--- Os 25 reportaram; 
+-- Os 25 reportaram, e cada sensor imprimiu as idas e voltas medidas dentro do seu veículo, sem as quais o analisador reprova; 
 
 -- Cada um dos 5 veículos alcançou os outros 4 pelo seu próprio _end-point_, que é o requisito da API unificada verificado e não apenas afirmado. 
 
 - _tests/unit-tests.cpp e tests/analyze-capture.cpp_ testam a biblioteca, e por isso nomeiam as camadas — testar uma camada sem instanciá-la não é testá-la. 
 
--- Nenhuma camada da biblioteca tem duplo: o teste unitário monta a pilha real — _Engine → NIC → Protocol → Communicator_ — e substitui só o fio, por um barramento que entrega a cada _host_ o que os outros mandaram, que é o que o _socket multicast_ do QEMU faz. 
+-- O teste unitário monta a pilha real, _NIC → Protocol → Communicator_, e troca só a _Engine_, por um barramento que entrega a cada _host_ o que os outros mandaram, que é o que o _socket multicast_ do QEMU faz. O _Local_Bus_ é testado sozinho, com processos de verdade, porque ele não precisa de _socket_. 
 
 -- O maior deles põe dois _hosts_ no ar, com dois _end-points_ de um dos lados, e roda 128 idas-e-voltas: cada quadro tem de chegar aos dois, cada pergunta tem de ser respondida, e nenhum _slot_ pode ficar retido — quatro _pools_ inteiros passam pelo caminho, então um _buffer _ segurado por rodada mataria a corrida muito antes do fim. 
 
@@ -460,7 +523,36 @@ Requisitos na máquina: g++, make, qemu-system-x86, cpio, file.
 
 -- O limite dos observadores: os dois pares Observer x Observed recebem um observador a mais do que cabem e recusam o excedente em vez de descartá-lo em silêncio, que é o caso de limite do desenho;
 
--- Cada um dos quatro foi verificado por mutação: invertida a decisão de desenho que o teste defende, ele falha. Um teste que passa com o código quebrado não prova nada;
+- Os testes da etapa 2, todos com processos criados por _fork_ quando envolvem o barramento. Cada filho responde pelo código de saída, e um _alarm()_ derruba o filho que ficaria esperando para sempre, para um barramento quebrado reprovar o _make_ em vez de travá-lo:
+
+-- _the_local_bus_carries_frames_between_processes_: um processo escreve _LOCAL_CAPACITY_ quadros e dois outros acordam para cada um e os recebem inteiros e em ordem. Depois que todos saem, o semáforo e o segmento não existem mais;
+
+-- _a_full_mailbox_refuses_the_frame_and_says_so_: com o leitor parado, a caixa aceita _LOCAL_CAPACITY_ quadros e recusa o seguinte, na hora e com _false_. Solto, o leitor encontra exatamente o que coube, em ordem;
+
+-- _producers_in_parallel_do_not_corrupt_a_mailbox_: quatro processos escrevem ao mesmo tempo na mesma caixa, quadros de 1400 _bytes_ para alargar a janela da corrida, e todos chegam inteiros e em ordem por produtor;
+
+-- _an_address_reaches_exactly_what_it_names_: três _hosts_ e um envio para cada linha da tabela de endereços. O _unicast_ chega só ao veículo nomeado e sai com destino de enlace _broadcast_; o quadro para o próprio veículo sai com o MAC próprio e nenhum outro veículo o entrega; o _multicast_ por porta chega a todos os veículos. Cada caixa de entrada é FIFO, então a ordem em que o receptor viu as mensagens mostra o que chegou e o que não chegou, sem esperar por algo que não deveria vir;
+
+-- _a_received_message_reports_its_origin_: a mensagem recebida traz o MAC e a porta de quem a enviou.
+
+- Todos foram verificados por mutação: invertida a decisão que o teste defende, ele falha. Um teste que passa com o código quebrado não prova nada. As mutações feitas na etapa 2:
+
+#align(center)[
+  #table(
+    columns: 2,
+    align: left,
+    stroke: 0.5pt,
+    inset: 7pt,
+    [*Mutação*], [*O que falha*],
+    [semáforos das caixas com _pshared_ 0], [os leitores nunca acordam; 7 verificações],
+    [produtor sem o _lock_ da caixa], [quadros perdidos na corrida],
+    [caixa cheia devolvendo _true_], [a recusa deixa de ser vista],
+    [_Protocol::update_ sem filtrar o veículo], [o _unicast_ e o quadro local chegam a quem não devem],
+    [quadro local com destino de enlace _broadcast_], [o quadro local iria ao fio],
+  )
+]
+
+- Retirado o laço do _drain_, sete verificações do teste da rajada falham, como na etapa 1;
 
 -- O analisador lê o formato de fio pelas mesmas declarações que o escrevem (_\#include "app/component.h"_), para não existir uma segunda cópia do layout que possa divergir.
 
@@ -475,7 +567,16 @@ Requisitos na máquina: g++, make, qemu-system-x86, cpio, file.
 
 - _Pool_ esgotado é tratado pela divisão que o _Traits_ nomeia: _SEND_BUFFERS_ e _RECEIVE_BUFFERS_ são duas metades de verdade, e cada caminho tira só da sua. Isso é o que garante que uma rajada de chegadas não deixe quem envia sem _buffer_ — os dois lados esgotam de formas diferentes: sem _buffer_ na recepção o quadro fica no _socket_ e nada é perdido, e _NIC::free_ acorda a _thread_ quando um volta, porque a notificação é _edge-triggered_; sem _buffer_ no envio, _Protocol::send_ devolve -1 e a leitura não vai ao fio. 
 
-- Cada VM abre seis _raw sockets_ AF_PACKET: um por componente mais o do veículo, já que a pilha nasce depois do _fork_ e cada processo monta a sua. Um _gateway_ por VM -- um só processo com a _Engine_ de _raw socket_, e os irmãos falando por outro meio -- gastaria um. A etapa 2 acrescenta esse outro meio: a memória compartilhada dentro da _Engine_ (*"toda a diferenciação deve ser confinada à classe Engine"*). Com ela os irmãos de uma VM já conversam sem ir ao fio, e um _gateway_ por VM passa a ser possível sem duplicar a pilha. Confinar a syscall na _Engine_ desde a P1 é o que deixou essa mudança restrita a uma camada.
+- Cada VM abre seis _raw sockets_ AF_PACKET, um por processo, porque a pilha nasce depois do _fork_ e cada processo monta a sua. Um _gateway_ por VM, com um processo só no _socket_ e os irmãos só na memória, gastaria um, ao custo de um processo encaminhando quadros entre os dois meios.
+
+- A regra da _Engine_ de não mandar ao fio o quadro endereçado ao próprio MAC é uma linha que o teste unitário não alcança, porque ele não abre _raw socket_. O teste do _Protocol_ prova a outra metade do contrato, que esse quadro sai com o MAC próprio. A aplicação não gera quadro local, porque o _Communicator_ só manda _broadcast_.
+
+- Um quadro para um componente de outro veículo também vai para as caixas dos irmãos, que o descartam no _Protocol_. A _Engine_ só lê o destino de enlace, que no fio é sempre _broadcast_, e por isso não distingue esse caso.
+
+- Cada caixa do barramento é entregue uma vez só, então um barramento aceita _LOCAL_MEMBERS_ entradas enquanto existir. Um processo que tenta entrar no instante em que o último sai recebe erro, porque o semáforo foi removido; o seguinte cria um barramento novo.
+
+- O ponteiro que o tratador de SIGIO usa e a disposição do próprio SIGIO são do processo, então cabe uma _Engine_ por processo, que é o que a fachada monta.
+
 - A ligação estática precisa nomear um símbolo do _libpthread_. Antes da _glibc  2.34_ o _libpthread_ é um arquivo separado, e um link estático só traz os objetos para os quais enxerga referência: o resto do suporte a _threads_ fica como símbolo fraco valendo zero, e o programa morre saltando para o endereço zero na primeira vez que usa um. Apareceu com g++ 9 sobre _glibc 2.31_, nos seis processos de uma VM, sempre no encerramento. O -Wl,-u,_pthread_join_ do _Makefile_ é o que resolve.
 
 = Referências

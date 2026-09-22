@@ -12,10 +12,11 @@ note over CO, APP
   quadro chegar: recepção sem rendez-vous com quem envia
 end note
 
-P -> P : update(): descarta o quadro curto demais\npara ter os dois cabeçalhos
+P -> P : update(): descarta o quadro curto demais\ne o que é para outro veículo
 note over P
-  quadro curto: _nic->free(buf) e nada mais.
-  A porta de destino sai do cabeçalho do protocolo
+  host do cabeçalho diferente de broadcast e do MAC
+  próprio: _nic->free(buf) e nada mais.
+  A porta de destino sai do mesmo cabeçalho
 end note
 
 P -> OD : notify_all(to, buf) se to == PORT_ANY,\nsenão notify(to, buf)
@@ -52,6 +53,6 @@ note over CO
   −1 não encerra o fluxo: receive() volta a bloquear.
   Buffer* nulo, sim: é o stop() do end-point
 end note
-CO -> CO : message->size(size)
+CO -> CO : message->origin(from), message->size(size)
 CO --> APP : true
 @enduml

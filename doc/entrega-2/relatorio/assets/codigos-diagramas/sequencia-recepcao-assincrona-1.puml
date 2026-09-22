@@ -23,7 +23,7 @@ note over K, H
   posto por fcntl(F_SETOWN, getpid())
 end note
 
-H -> N : arrival.v()
+H -> N : arrival->v()
 note over H, E
   o tratador salva errno, dá um V e restaura errno.
   sem_post é a única primitiva de sincronização que
@@ -40,11 +40,17 @@ group drain(), repete até a fila esvaziar
   end note
 
   N -> E : receive(buf->frame(), sizeof(Frame))
-  E -> K : recvfrom(MSG_DONTWAIT)
+  E -> E : _bus.consume(frame)
+  note over E
+    primeiro a caixa desta VM: um irmão que escreveu
+    nela deu V no mesmo arrival que o SIGIO usa
+  end note
+  E -> K : recvfrom(MSG_DONTWAIT), se a caixa estava vazia
   K --> E : bytes, ou EAGAIN se o socket está vazio
   note over E
     o quadro cujo src é o nosso próprio MAC é descartado aqui:
-    o barramento multicast do QEMU devolve o broadcast a quem o enviou
+    é o eco do QEMU ou o quadro de um irmão, que já veio pela
+    memória compartilhada
   end note
   E --> N : received (0 = vazio, −1 = falha)
 

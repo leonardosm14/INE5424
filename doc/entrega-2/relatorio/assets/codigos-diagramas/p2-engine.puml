@@ -3,26 +3,27 @@
 skinparam nodesep 22
 skinparam ranksep 30
 
-class "Componentes / Veículo" as APP <<app>>
-class "NIC · Protocol · Communicator" as STK <<proto>>
+class "NIC<Engine>" as N <<nic>>
 
 class "Engine" as E <<engine>> {
   + send() / receive()
-  + address()
   + wait_event() / signal_event()
-  - produce_local() / consume_local()
+  - _bus : Local_Bus
+  - _socket : raw socket AF_PACKET
 }
 
-class "raw socket AF_PACKET\ncomunicação entre VMs" as SOCK <<nic>>
-class "memória compartilhada System V\ncomunicação dentro da VM" as SHM <<comm>>
+class "Local_Bus\nmemória compartilhada" as B <<comm>>
+class "raw socket\nentre VMs" as S <<nic>>
 
-APP --> STK
-STK --> E
-E --> SOCK
-E --> SHM
+N --> E : herança privada
+E *-- B
+E --> S
 
 note bottom of E
-  Toda a diferenciação de meio fica na Engine. NIC, Protocol e
-  Communicator não sabem por onde o quadro saiu nem por onde chegou.
+  send: o quadro vai sempre para as caixas dos irmãos; vai também ao fio,
+  a não ser que o destino de enlace seja o MAC deste veículo.
+  receive: primeiro a caixa desta VM, depois o socket.
+  Os dois meios dão V no mesmo semáforo de chegada, então a NIC não sabe
+  de onde o quadro veio.
 end note
 @enduml
