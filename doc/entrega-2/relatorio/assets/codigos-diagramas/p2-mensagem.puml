@@ -23,8 +23,8 @@ C --> M
 C ..> H : a origem sai daqui
 
 note bottom of M
-  M = {origin, payload}. A origem não é mais um campo no fio: o MAC vem da
-  origem do quadro Ethernet e a porta do cabeçalho do protocolo. Quem recebe
-  sabe responder, e nada viaja duas vezes.
+  M = {origin, payload}. A biblioteca tira a origem dos cabeçalhos que já
+  viajam: o MAC do quadro Ethernet e a porta do cabeçalho do protocolo.
+  Na frota, cada componente confere origin() contra o que o payload diz.
 end note
 @enduml

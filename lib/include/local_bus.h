@@ -21,6 +21,7 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 
+#include <cerrno>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -180,13 +181,15 @@ class Local_Bus {
 
     // semop is not async-signal-safe, which is why the registry is the only
     // System V semaphore here: it is touched on joining and leaving, never on
-    // the data path nor in the SIGIO handler. No signal can interrupt it either:
-    // the gateway installs its SIGIO handler after joining and ignores SIGIO
-    // before leaving, and no other signal is caught.
+    // the data path nor in the SIGIO handler. A caught signal does interrupt it,
+    // and semop is never restarted, SA_RESTART or not (signal(7)): the vehicle's
+    // process already has its gateway's SIGIO armed when its own stack joins.
     void lock_registry() {
         sembuf down = {0, -1, 0};
-        if (semop(_registry, &down, 1) == -1) {
-            throw std::runtime_error("the local bus was removed while joining it");
+        while (semop(_registry, &down, 1) == -1) {
+            if (errno != EINTR) {
+                throw std::runtime_error("the local bus was removed while joining it");
+            }
         }
     }
 

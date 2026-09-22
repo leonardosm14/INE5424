@@ -107,37 +107,43 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
 
 == Testes do barramento, cada um quebrado de propósito
 
+#text(size: 12pt)[
 #align(center)[
   #table(
     columns: 2,
     align: left,
     stroke: 0.5pt,
-    inset: 7pt,
+    inset: 6pt,
     [*Teste*], [*Falha quando*],
     [três processos: um escreve, dois acordam e leem em ordem], [os semáforos são criados com pshared 0],
     [um leitor parado, um ativo: o 65º é recusado só para o parado], [a recusa devolve true, ou a caixa espera vaga],
     [quatro processos escrevendo na mesma caixa ao mesmo tempo], [o produtor não toma o lock],
     [cinco processos criando o barramento no mesmo instante], [o semáforo de entrada perde o IPC_EXCL],
+    [um processo entrando leva um sinal no meio], [o semop interrompido não é repetido],
     [caixa sem dono, e membro além do limite], [o produtor escreve nela, ou o limite some],
   )
+]
 ]
 
 == Testes da pilha e do gateway
 
+#text(size: 12pt)[
 #align(center)[
   #table(
     columns: 2,
     align: left,
     stroke: 0.5pt,
-    inset: 7pt,
+    inset: 6pt,
     [*Teste*], [*Falha quando*],
     [a pilha inteira sobre a Shared_Engine, entre dois processos], [a Shared_Engine não escreve no barramento],
-    [o gateway sobre um fio de teste], [ele manda o quadro local ao fio, ou não entrega o que vem de fora],
+    [um veículo inteiro: dois componentes e o gateway], [o quadro local sai, ou o de fora não chega com a sua origem],
+    [uma rajada do fio atrás de um aviso só], [o gateway lê um quadro por acordada],
     [um envio por forma de endereço, entre três hosts], [o Protocol não filtra o veículo, ou o quadro local vai com MAC broadcast],
+    [na frota, cada mensagem recebida], [a origem entregue não é a porta que o remetente escreveu],
   )
 ]
+]
 
-Na frota, nenhum componente tem socket: ouvir os 20 componentes remotos prova o gateway nos dois sentidos.
 
 = Latência
 
@@ -150,14 +156,14 @@ Na frota, nenhum componente tem socket: ouvir os 20 componentes remotos prova o 
     stroke: 0.5pt,
     inset: 7pt,
     [*Caminho*], [*Amostras*], [*Mín.*], [*Média*], [*P95*], [*Máx.*], [*Desvio*],
-    [entre veículos], [360], [1,790 ms], [8,646 ms], [19,279 ms], [42,353 ms], [5,732 ms],
-    [dentro do veículo], [90], [0,357 ms], [9,498 ms], [32,969 ms], [36,884 ms], [9,738 ms],
+    [entre veículos], [360], [1,350 ms], [5,092 ms], [10,483 ms], [16,733 ms], [2,883 ms],
+    [dentro do veículo], [90], [0,378 ms], [5,565 ms], [13,057 ms], [21,391 ms], [4,191 ms],
   )
 ]
 
 - Entre veículos: da captura de quem perguntou, só ECUs remotos.
 - Dentro do veículo: o sensor mede com `CLOCK_MONOTONIC`, e o carimbo volta na própria resposta.
-- Medido com TCG (x86 emulado num Apple M2), com o salto pelo gateway; com KVM a P1 deu cerca de 2 ms.
+- TCG (x86 emulado num Apple M2): em três execuções, médias de 5,1 a 7,4 ms e de 5,6 a 9,0 ms. Com KVM a P1 deu cerca de 2 ms.
 
 == Gráfico de dispersão
 

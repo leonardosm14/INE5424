@@ -1,29 +1,12 @@
 @startuml
 !include _cls.iuml
-skinparam nodesep 18
-skinparam ranksep 32
-
-' Grade fixa, igual à referência: 3 colunas x 4 linhas, sem package box.
-' Linha 1: Vehicle | Endpoint | Stack
-' Linha 2: (Sensor..Fusor empilhados) Component | Network_Interface | Channel
-' Linha 3: Payload/Message, pendurados em Component
-' Linha 4:                    NIC          | Protocol
-
-class Vehicle <<app>> {
-  - _id : unsigned int
-  - _messages : unsigned int
-  + Vehicle(id, messages)
-  + run() : int
-  - run_component(index) : int
-  - announce() : unsigned int
-  run() sobe o Vehicle_Gateway
-}
+skinparam nodesep 24
+skinparam ranksep 36
 
 class "Endpoint" as EP <<comm>> {
   //typedef — stack.h//
   = Communicator<Channel>
 }
-
 class "Stack" as S <<plain>> {
   //stack.cpp, namespace anônimo//
   + nic : Network_Interface
@@ -32,62 +15,16 @@ class "Stack" as S <<plain>> {
   + channel() : Channel*  [stack.h]
   + local(port) : Address  [stack.h]
 }
-
-class Sensor <<app>> {
-  # react(payload) «override»
-  # report_latency() «override»
-}
-class Powertrain <<app>> {
-  (herda Component)
-}
-class ECU <<app>> {
-  # react(payload) «override»
-}
-class Actuator <<app>> {
-  (herda Component)
-}
-class Fusor <<app>> {
-  (herda Component)
-}
-
-class Component <<app>> {
-  - _endpoint : Endpoint
-  - _role : const char*
-  - _port : Role
-  - _vehicle : unsigned int
-  + Component(role, port, vehicle)
-  + run(messages)
-  # produce() : int32_t «puro»
-  # react(payload) «virtual»
-  # send(payload) : bool
-  # report_latency() «virtual»
-  - publish() / serve() / report()
-}
-
 class Network_Interface <<nic>> {
   //stack.h//
   + start()  [via using NIC::start]
   + stop()  [via using NIC::stop]
 }
-
 class Channel <<proto>> {
   //stack.h//
   + Address = {MAC, Port}
   + Channel(nic)
 }
-
-class Payload <<plain>> {
-  + kind, vehicle, origin : uint8_t
-  + port : uint16_t · seq : uint32_t
-  + value : int32_t · stamp : uint64_t
-}
-
-class Message <<plain>> {
-  + MAX_SIZE = Traits<Message>::MAX_SIZE
-  + origin() : {paddr, port}
-  + data() : void* · size() / size(n)
-}
-
 class "NIC" as N <<nic>> {
   //Shared_Engine — nic.h//
   construtor protegido
@@ -96,55 +33,25 @@ class "Protocol" as P <<proto>> {
   //NIC — protocol.h//
   construtor protegido
 }
+class "Vehicle_Gateway" as VG <<proto>> {
+  //typedef, stack.h//
+  = Gateway<Engine>
+}
+class "aplicação" as APP <<app>>
 
-' Os 5 «herda Component» na MESMA linha do Component, não empilhados
-' acima dele — assim a seta de generalização fica horizontal, como na
-' referência, em vez de convergir em diagonal.
-together {
-  class Sensor
-  class Powertrain
-  class ECU
-  class Actuator
-  class Fusor
-  class Component
-}
-together {
-  class Payload
-  class Message
-}
 together {
   class N
   class P
 }
-
-Sensor     -[hidden]r- Powertrain
-Powertrain -[hidden]r- ECU
-ECU        -[hidden]r- Actuator
-Actuator   -[hidden]r- Fusor
-Fusor      -[hidden]r- Component
 Network_Interface -[hidden]r- Channel
 N -[hidden]r- P
 
-Vehicle ..> EP : abre um Endpoint\nlocal em announce() —\no veículo também é agente
-Vehicle ..> Component : fork — 1 processo\npor componente
-
-Sensor     --|> Component
-Powertrain --|> Component
-ECU        --|> Component
-Actuator   --|> Component
-Fusor      --|> Component
-
-Component "1" *-- "1" EP
-Component ..> Channel
-Component ..> Payload
-Component ..> Message
-Component ..> S
-
+APP ..> EP
+APP ..> S : channel(), local()
+APP ..> VG : o veículo
 EP ..> Channel : Communicator<Channel>
-
 S *-- Network_Interface
 S *-- Channel : monta a pilha,\num Channel por processo
-
 Network_Interface --|> N : especializa para instanciar
 Channel           --|> P : especializa para instanciar
 @enduml

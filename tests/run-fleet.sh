@@ -197,6 +197,14 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL
                     value["vm"], value["role"], value["gaps"] > "/dev/stderr"
                 failures++
             }
+            # The origin the library stamps on a message has to name the port
+            # the sender wrote in its payload. Absent from the report, the field
+            # reads as empty and fails too.
+            if (value["wrong_origin"] != "0") {
+                printf "vm%s %s: %s messages arrived with an origin that is not their sender\n",
+                    value["vm"], value["role"], value["wrong_origin"] > "/dev/stderr"
+                failures++
+            }
             reported++
         }
         END {
@@ -246,5 +254,5 @@ fi
 # and the analyser reads them from here.
 grep -ho 'LOCAL vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" >"$LOGS/local.txt"
 
-echo "fleet: $EXPECTED components each took the readings of all $((VM_COUNT * COMPONENTS - 1)) other components, with no sequence gaps"
+echo "fleet: $EXPECTED components each took the readings of all $((VM_COUNT * COMPONENTS - 1)) other components, with no sequence gaps and every origin right"
 echo "fleet: and each of the $VM_COUNT vehicles reached the other $((VM_COUNT - 1)) on the same API"

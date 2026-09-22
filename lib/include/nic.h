@@ -63,7 +63,7 @@ class NIC : public Ethernet,
     }
 
     // Also in the specification, and left without a definition. A second reader
-    // of the socket would race the receive thread, and the address is whatever
+    // of the Engine would race the receive thread, and the address is whatever
     // the interface reports, so there is nothing to set. Calling either of them
     // fails at link time.
     int receive(Address *src, Protocol_Number *prot, void *data, unsigned int size);
@@ -101,11 +101,11 @@ class NIC : public Ethernet,
         if (buf->release() != 0) {
             return;
         }
-        // Arrival is edge-triggered. If the receive half ran out, the drain gave
-        // up with frames still in the socket, and no further SIGIO would come to
-        // collect them once traffic stops. The flag covers the whole pool, so a
-        // returning send buffer wakes the drain as well; it finds the receive
-        // half still full and goes back to sleep.
+        // If the receive half ran out, the drain gave up with frames still
+        // waiting in the Engine, and once traffic stops no new arrival comes to
+        // collect them. The flag covers the whole pool, so a returning send
+        // buffer wakes the drain as well; it finds the receive half still full
+        // and goes back to sleep.
         if (test_and_clear_pool_exhausted()) {
             Engine::signal_event();
         }
@@ -160,7 +160,7 @@ class NIC : public Ethernet,
  private:
     // Traits splits the pool in two halves and this honours them, because the
     // two ends fail differently: out of buffers the drain leaves the frame in
-    // the socket, while a send that cannot allocate loses the reading.
+    // the Engine, while a send that cannot allocate loses the reading.
     Buffer *allocate_buffer(unsigned int first, unsigned int last) {
         std::lock_guard<std::mutex> lock(_pool_mutex);
         for (unsigned int i = first; i < last; ++i) {
@@ -172,8 +172,9 @@ class NIC : public Ethernet,
         return nullptr;
     }
 
-    // The first drain is unconditional. The socket is bound before the signal
-    // is armed, and whatever the kernel queued in that window raises no SIGIO.
+    // The first drain is unconditional. An Engine can hold frames that arrived
+    // before anything was there to be notified, the way a socket fills between
+    // bind and O_ASYNC.
     void receive_loop() {
         while (running()) {
             drain();
@@ -192,7 +193,7 @@ class NIC : public Ethernet,
                 // a free() may have landed in between
                 buf = allocate_buffer(Traits<NIC>::SEND_BUFFERS, BUFFER_SIZE);
                 if (buf == nullptr) {
-                    return;  // nothing lost, the frame stays in the socket
+                    return;  // nothing lost, the frame stays in the Engine
                 }
                 set_pool_exhausted(false);
             }

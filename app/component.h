@@ -69,9 +69,10 @@ const Port PORT_VEHICLE = ROLE_FUSOR + 1;
 const long PERIOD_NS = 1000L * 1000 * 1000;
 
 // An absolute deadline does not drift the way sleeping for an interval does,
-// and a signal costs it nothing, which matters here because SIGIO arrives on
-// every frame: the deadline is unchanged on the way back in, and that is what
-// the EINTR loop in wait_until() counts on. Both periodic agents use these.
+// and a signal costs it nothing, which matters in the vehicle's process, where
+// the gateway catches SIGIO on every frame from the wire: the deadline is
+// unchanged on the way back in, and that is what the EINTR loop in wait_until()
+// counts on. Both periodic agents use these.
 void advance(timespec *deadline, long nanoseconds);
 void wait_until(const timespec &deadline);
 
@@ -132,6 +133,10 @@ class Component {
     Endpoint _endpoint;
     unsigned int _sent;
     unsigned int _received;
+    // Messages whose origin, as the library delivered it, names a different
+    // port than the one the sender wrote in the payload. The fleet fails unless
+    // this ends at zero: it is how M = {origin, payload} gets checked end to end.
+    unsigned int _wrong_origin;
     std::uint32_t _peers;
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };

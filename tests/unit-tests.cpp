@@ -12,6 +12,8 @@
  */
 
 #include <arpa/inet.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1524,6 +1526,63 @@ void processes_that_start_together_find_one_bus() {
     alarm(0);
 }
 
+// A signal the process catches interrupts semop, which the kernel never
+// restarts. The vehicle's process hits that for real: its gateway has SIGIO
+// armed by the time its own stack joins the bus. Here the registry is held so
+// the joiner blocks, and the kernel's own count of waiters says when it has.
+// Then it takes a signal. A signal is handled on the way out of the interrupted
+// call, so once the handler has written to the pipe, semop has already failed
+// with EINTR; only then is the registry let go. The joiner has to go back to
+// waiting and join, not give up.
+int signal_seen;
+
+void on_signal(int) {
+    int saved = errno;
+    ssize_t written = write(signal_seen, "s", 1);
+    (void)written;
+    errno = saved;
+}
+
+void a_signal_while_joining_does_not_break_the_join() {
+    alarm(20);
+    const key_t key = bus_key(11);
+    int seen[2];
+    check(pipe(seen) == 0, "a pipe for the handler to say it ran");
+    Local_Bus bus(key);
+    int registry = semget(key, 1, 0600);
+    sembuf hold = {0, -1, 0};
+    check(registry != -1 && semop(registry, &hold, 1) == 0, "the test holds the registry");
+
+    pid_t joiner = fork();
+    if (joiner == 0) {
+        alarm(10);
+        signal_seen = seen[1];
+        struct sigaction action = {};
+        action.sa_handler = &on_signal;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGUSR1, &action, nullptr);
+        bool joined = false;
+        try {
+            Local_Bus mine(key);
+            joined = true;
+        } catch (const std::runtime_error &) {
+        }
+        _exit(joined ? 0 : 1);
+    }
+
+    while (semctl(registry, 0, GETNCNT) != 1) {
+        sched_yield();
+    }
+    kill(joiner, SIGUSR1);
+    check(wait_for(seen[0]), "the joiner took the signal while blocked");
+    sembuf release = {0, 1, 0};
+    semop(registry, &release, 1);
+    check(exited_cleanly(joiner), "and still joins once the registry is free");
+    close(seen[0]);
+    close(seen[1]);
+    alarm(0);
+}
+
 // A mailbox nobody holds, never taken or already given up, is not written to.
 // Otherwise it would fill with frames nobody reads and make every send report a
 // refusal.
@@ -1694,13 +1753,16 @@ class Test_Wire {
         return own;
     }
 
-    // What SIGIO does for the real socket: the frame is there, post arrival.
-    static void inject(const void *frame, unsigned int size) {
+    // What SIGIO does for the real socket: the frames are there, post arrival.
+    // Once for the whole burst, because a signal does not queue.
+    static void inject(const void *frame, unsigned int size, unsigned int copies = 1) {
         const unsigned char *bytes = static_cast<const unsigned char *>(frame);
         Semaphore *arrival;
         {
             std::lock_guard<std::mutex> lock(guard());
-            state().inbox.emplace_back(bytes, bytes + size);
+            for (unsigned int i = 0; i < copies; ++i) {
+                state().inbox.emplace_back(bytes, bytes + size);
+            }
             arrival = state().arrival;
         }
         arrival->v();
@@ -1771,6 +1833,130 @@ void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
               "a frame from another vehicle reaches the component through the bus");
     }
     check(bus_is_gone(key), "and the bus goes when the gateway and the component leave");
+    alarm(0);
+}
+
+// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
+// to empty the socket: reading one frame per wake-up would strand the rest of
+// the burst until more traffic happened to come.
+void the_gateway_drains_a_burst_behind_one_notification() {
+    alarm(20);
+    const key_t key = bus_key(9);
+    const unsigned int BURST = 16;
+    {
+        Gateway<Test_Wire> gateway(key);
+        Local_Bus component(key);
+
+        Ethernet::Frame incoming = {};
+        incoming.header.dst = Ethernet::Address::BROADCAST;
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1, BURST);
+
+        bool all = true;
+        for (unsigned int i = 0; i < BURST; ++i) {
+            component.arrival().p();
+            Ethernet::Frame delivered;
+            all &= component.consume(&delivered) == sizeof(Ethernet::Header) + 1;
+        }
+        check(all, "every frame of the burst reaches the component, woken once");
+    }
+    alarm(0);
+}
+
+// One vehicle, whole: two components with the real stack over Shared_Engine and
+// the gateway, over the wire stand-in. Everything the address table promises,
+// end to end. A frame for this vehicle reaches the sibling and stays off the
+// wire; a frame for another vehicle goes out and is not delivered here; a
+// broadcast does both; and a frame from another vehicle comes in carrying its
+// sender as the origin.
+key_t vehicle_key;
+const Ethernet::Address VEHICLE_MAC(0x02, 0, 0, 0, 0, 0x41);
+
+template <int COMPONENT>
+class Sibling_Engine : public Shared_Engine {
+ protected:
+    Sibling_Engine() : Shared_Engine(vehicle_key, VEHICLE_MAC) {
+    }
+};
+
+template <int COMPONENT>
+class Sibling_NIC : public NIC<Sibling_Engine<COMPONENT>> {
+ public:
+    using NIC<Sibling_Engine<COMPONENT>>::start;
+    using NIC<Sibling_Engine<COMPONENT>>::stop;
+};
+
+template <int COMPONENT>
+class Sibling_Channel : public Protocol<Sibling_NIC<COMPONENT>> {
+ public:
+    explicit Sibling_Channel(Sibling_NIC<COMPONENT> *nic) : Protocol<Sibling_NIC<COMPONENT>>(nic) {
+    }
+};
+
+void a_vehicle_talks_inside_and_out_through_its_gateway() {
+    alarm(20);
+    vehicle_key = bus_key(10);
+    {
+        Gateway<Test_Wire> gateway(vehicle_key);
+        Sibling_NIC<1> sensor_nic;
+        Sibling_Channel<1> sensor_channel(&sensor_nic);
+        sensor_nic.start();
+        Sibling_NIC<2> ecu_nic;
+        Sibling_Channel<2> ecu_channel(&ecu_nic);
+        ecu_nic.start();
+        Communicator<Sibling_Channel<2>> ecu(&ecu_channel,
+                                             Sibling_Channel<2>::Address(VEHICLE_MAC, PORT_B));
+
+        std::string heard;
+        Ethernet::Address last_origin;
+        Latch finished;
+        std::thread reader([&] {
+            Message message;
+            while (ecu.receive(&message)) {
+                char letter = *static_cast<const char *>(message.data());
+                heard.push_back(letter);
+                if (letter == 'W') {
+                    last_origin = message.origin().paddr;
+                    finished.arrive();
+                    return;
+                }
+            }
+        });
+
+        const unsigned int before = static_cast<unsigned int>(Test_Wire::sent().size());
+        const Sibling_Channel<1>::Address from(VEHICLE_MAC, PORT_A);
+        const Ethernet::Address other(0x02, 0, 0, 0, 0, 0x42);
+        const char inside = 'I';
+        const char out = 'O';
+        const char everyone = 'E';
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(VEHICLE_MAC, PORT_B), &inside, 1);
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(other, PORT_B), &out, 1);
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address::BROADCAST, &everyone, 1);
+
+        check(Test_Wire::went_out(before + 2), "two frames leave the vehicle");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        const unsigned int letter_at = sizeof(Ethernet::Header) + sizeof(Sibling_Channel<1>::Header);
+        check(wire.size() == before + 2 && wire[before][letter_at] == 'O' &&
+                      wire[before + 1][letter_at] == 'E',
+              "the one for the other vehicle and the broadcast, never the one for this vehicle");
+
+        Ethernet::Frame incoming = {};
+        Exchange payload = {'W', 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<2>::PROTO, PORT_A, PORT_B, payload);
+        incoming.header.src = other;
+        Test_Wire::inject(&incoming, size);
+
+        check(finished.reached(1), "the frame from the wire reaches the component");
+        ecu.stop();
+        reader.join();
+        check(heard == "IEW",
+              "which hears its sibling's local frame, the broadcast and the one from outside, and "
+              "not the one meant for the other vehicle");
+        check(last_origin == other, "the one from outside naming the vehicle that sent it");
+        sensor_nic.stop();
+        ecu_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "and the bus goes with the vehicle");
     alarm(0);
 }
 
@@ -2099,6 +2285,7 @@ int main() {
     a_full_mailbox_only_costs_its_own_reader();
     producers_in_parallel_do_not_corrupt_a_mailbox();
     processes_that_start_together_find_one_bus();
+    a_signal_while_joining_does_not_break_the_join();
     a_mailbox_nobody_holds_is_skipped();
     a_bus_takes_at_most_its_members();
     the_whole_stack_runs_over_shared_memory_between_processes();
@@ -2126,6 +2313,8 @@ int main() {
     a_received_message_reports_its_origin();
     an_address_reaches_exactly_what_it_names();
     the_gateway_keeps_local_frames_in_and_carries_the_rest();
+    the_gateway_drains_a_burst_behind_one_notification();
+    a_vehicle_talks_inside_and_out_through_its_gateway();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

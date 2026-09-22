@@ -53,6 +53,7 @@ Component::Component(const char *role, Role port, unsigned int vehicle)
           _endpoint(channel(), local(port)),
           _sent(0),
           _received(0),
+          _wrong_origin(0),
           _peers(0),
           _heard{} {
 }
@@ -115,8 +116,9 @@ void Component::report() const {
     }
 
     std::printf("RESULT vm=%u port=%u role=%s sent=%u received=%u sources=%u scarcest=%u gaps=%u "
-                "peers=%s\n",
-                _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, peers);
+                "wrong_origin=%u peers=%s\n",
+                _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, _wrong_origin,
+                peers);
 }
 
 void Component::publish(unsigned int messages) {
@@ -154,6 +156,9 @@ void Component::serve() {
         std::memcpy(&data, message.data(), sizeof(data));
 
         ++_received;
+        if (message.origin().port != ntohs(data.port)) {
+            ++_wrong_origin;
+        }
         if (data.vehicle < 32) {
             _peers |= 1u << data.vehicle;
         }

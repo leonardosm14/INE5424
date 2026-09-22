@@ -8,51 +8,24 @@ participant "thread da aplicação"      as APP #4338CA
 
 APP -> CO : receive(&message)
 note over CO, APP
-  a thread fica bloqueada aqui dentro desde antes de o
-  quadro chegar: recepção sem rendez-vous com quem envia
+  bloqueada aqui desde antes de o quadro
+  chegar: sem rendez-vous com quem envia
 end note
 
-P -> P : update(): descarta o quadro curto demais\ne o que é para outro veículo
-note over P
-  host do cabeçalho diferente de broadcast e do MAC
-  próprio: _nic->free(buf) e nada mais.
-  A porta de destino sai do mesmo cabeçalho
-end note
-
+P -> P : update(): descarta o quadro curto\ne o que é para outro veículo
 P -> OD : notify_all(to, buf) se to == PORT_ANY,\nsenão notify(to, buf)
-
-OD -> OD : conta os tomadores
-note over OD
-  se há mais de um, buf->hold(takers − 1) ANTES de acordar
-  qualquer um: um leitor rápido devolveria a vaga ao pool
-  antes de os outros terem sido avisados
-end note
-
+OD -> OD : conta os tomadores, hold(n − 1)\nantes de acordar qualquer um
 OD -> CO : update(this, porta, Buffer*)
 CO -> CO : _data.insert(buf)
 CO -> APP : _semaphore.v() libera a thread
-note over OD, CO
-  par concorrente: enfileira e dá V. É aqui que o quadro
-  cruza da thread da NIC para a thread da aplicação
-end note
-
 note over P, OD
-  nenhum tomador: notify devolve false
-  e o Protocol chama _nic->free(buf)
+  sem tomador: o Protocol devolve o buffer
 end note
 
 CO -> CO : updated() devolve o Buffer*
-CO -> P : receive(buf, &from, data(), Message::MAX_SIZE)
-P -> P : unmarshal() e free(buf) — a vaga volta ao pool
-note over P
-  um cabeçalho que anuncia mais payload do que chegou
-  é recortado ao que existe, em vez de ler além do buffer
-end note
+CO -> P : receive(buf, &from, data(), MAX_SIZE)
+P -> P : unmarshal(), recorta ao que chegou,\nfree(buf)
 P --> CO : bytes de payload, ou −1
-note over CO
-  −1 não encerra o fluxo: receive() volta a bloquear.
-  Buffer* nulo, sim: é o stop() do end-point
-end note
-CO -> CO : message->origin(from), message->size(size)
+CO -> CO : message->origin(from),\nmessage->size(size)
 CO --> APP : true
 @enduml
