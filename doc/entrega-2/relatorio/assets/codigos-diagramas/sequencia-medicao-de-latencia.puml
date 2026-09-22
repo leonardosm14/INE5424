@@ -1,0 +1,49 @@
+@startuml
+!include _seq.iuml
+
+participant "sensor da VM 1"            as SE #4338CA
+participant "captura da VM 1\n«filter-dump do QEMU»" as C #64748B
+participant "ECU da VM k\nk = 2..5"     as EC #0E7490
+participant "analyze-capture\nno host"  as AN #059669
+
+SE -> C : KIND_DATA, vehicle = 1, porta = ROLE_SENSOR, seq = N
+note over C
+  uma leitura por segundo, em broadcast
+  de enlace. As WARMUP_MESSAGES = 2
+  primeiras não entram na conta: pagam
+  falta de página e cache frio
+end note
+C -> EC : o mesmo quadro chega a cada ECU remoto
+note over C
+  t0 = carimbo desta pergunta,
+  nesta captura
+end note
+
+EC -> C : KIND_REPLY, origin = 1, seq = N, vehicle = k
+note over EC
+  ECU::react só responde a KIND_DATA
+  vindo da porta do sensor
+end note
+note over C
+  t1 = carimbo de CADA resposta.
+  Quatro ECUs remotos, quatro amostras
+  para a mesma pergunta
+end note
+
+C -> AN : vm1.pcap
+AN -> AN : pareia {origin, seq, respondente}\ncom a pergunta {vehicle, seq}
+note over EC, AN
+  latência = t1 − t0: ida e volta, lida
+  dentro de uma única captura. Os relógios
+  das capturas não são comparáveis entre si
+  — cada QEMU tem a sua própria origem de
+  tempo — e por isso a pergunta e a resposta
+  saem sempre do mesmo arquivo
+end note
+note over EC, AN
+  o dono da captura é descoberto pelo primeiro
+  payload que aparece duas vezes: o quadro que
+  saiu e o eco do barramento
+end note
+AN -> AN : contagem, mínimo, média, percentil,\nmáximo e desvio
+@enduml

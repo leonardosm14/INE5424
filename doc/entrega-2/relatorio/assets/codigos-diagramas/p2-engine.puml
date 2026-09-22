@@ -1,0 +1,28 @@
+@startuml
+!include _cls.iuml
+skinparam nodesep 22
+skinparam ranksep 30
+
+class "Componentes / Veículo" as APP <<app>>
+class "NIC · Protocol · Communicator" as STK <<proto>>
+
+class "Engine" as E <<engine>> {
+  + send() / receive()
+  + address()
+  + wait_event() / signal_event()
+  - produce_local() / consume_local()
+}
+
+class "raw socket AF_PACKET\ncomunicação entre VMs" as SOCK <<nic>>
+class "memória compartilhada System V\ncomunicação dentro da VM" as SHM <<comm>>
+
+APP --> STK
+STK --> E
+E --> SOCK
+E --> SHM
+
+note bottom of E
+  Toda a diferenciação de meio fica na Engine. NIC, Protocol e
+  Communicator não sabem por onde o quadro saiu nem por onde chegou.
+end note
+@enduml

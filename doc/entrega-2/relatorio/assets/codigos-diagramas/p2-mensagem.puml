@@ -1,0 +1,36 @@
+@startuml
+!include _cls.iuml
+skinparam nodesep 22
+skinparam ranksep 30
+
+class "Message" as M <<app>> {
+  + origin() : Origin
+  + data() / size()
+}
+
+class "Origin" as O <<app>> {
+  + paddr : Ethernet::Address
+  + port  : Port
+}
+
+class "Communicator<Channel>" as C <<comm>> {
+  + send(message)      : broadcast
+  + send(to, message)  : destino específico
+  + receive(message)   : carimba origin
+}
+
+class "Protocol<NIC>::Address" as A <<proto>> {
+  + paddr : Physical_Address
+  + port  : Port
+}
+
+M *-- O
+C --> M
+C ..> A : usa como destino
+
+note bottom of M
+  M = {origin, payload}. A biblioteca carimba a origem {MAC, porta} na
+  recepção, para que a mensagem possa ser respondida sem que o payload
+  precise transportá-la.
+end note
+@enduml

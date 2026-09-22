@@ -1,0 +1,57 @@
+@startuml
+!include _seq.iuml
+
+participant "Channel\n«Protocol»"      as P  #0E7490
+participant "Concurrent_Observed"      as OD #6366F1
+participant "Endpoint\n«Communicator»" as CO #4F46E5
+participant "thread da aplicação"      as APP #4338CA
+
+APP -> CO : receive(&message)
+note over CO, APP
+  a thread fica bloqueada aqui dentro desde antes de o
+  quadro chegar: recepção sem rendez-vous com quem envia
+end note
+
+P -> P : update(): descarta o quadro curto demais\npara ter os dois cabeçalhos
+note over P
+  quadro curto: _nic->free(buf) e nada mais.
+  A porta de destino sai do cabeçalho do protocolo
+end note
+
+P -> OD : notify_all(to, buf) se to == PORT_ANY,\nsenão notify(to, buf)
+
+OD -> OD : conta os tomadores
+note over OD
+  se há mais de um, buf->hold(takers − 1) ANTES de acordar
+  qualquer um: um leitor rápido devolveria a vaga ao pool
+  antes de os outros terem sido avisados
+end note
+
+OD -> CO : update(this, porta, Buffer*)
+CO -> CO : _data.insert(buf)
+CO -> APP : _semaphore.v() libera a thread
+note over OD, CO
+  par concorrente: enfileira e dá V. É aqui que o quadro
+  cruza da thread da NIC para a thread da aplicação
+end note
+
+note over P, OD
+  nenhum tomador: notify devolve false
+  e o Protocol chama _nic->free(buf)
+end note
+
+CO -> CO : updated() devolve o Buffer*
+CO -> P : receive(buf, &from, data(), Message::MAX_SIZE)
+P -> P : unmarshal() e free(buf) — a vaga volta ao pool
+note over P
+  um cabeçalho que anuncia mais payload do que chegou
+  é recortado ao que existe, em vez de ler além do buffer
+end note
+P --> CO : bytes de payload, ou −1
+note over CO
+  −1 não encerra o fluxo: receive() volta a bloquear.
+  Buffer* nulo, sim: é o stop() do end-point
+end note
+CO -> CO : message->size(size)
+CO --> APP : true
+@enduml

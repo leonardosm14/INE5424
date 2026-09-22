@@ -1,0 +1,16 @@
+@startuml
+!include _seq.iuml
+
+participant "Sensor\n«produtor»" as S #059669
+participant "Barramento SHM\ncaixa do ECU" as B #64748B
+participant "ECU\n«consumidor»" as E #0D9488
+
+S -> B : produce_local\nfree-- · lock · grava · used++ · event++
+note over B
+  ring limitado por LOCAL_CAPACITY. Caixa cheia:
+  o quadro é descartado, como num enlace com perdas.
+end note
+B --> E : event acorda o consumidor
+E -> B : consume_local\nused-- · lock · lê · free++
+E -> E : responde com send(...)
+@enduml
