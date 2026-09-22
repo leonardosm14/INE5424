@@ -5,7 +5,10 @@
  * The raw socket between vehicles: an AF_PACKET socket carrying whole Ethernet
  * frames, plus the arrival notification. The kernel raises SIGIO when a frame
  * of our ethertype shows up, and the handler posts the semaphore it was given
- * and does nothing else. Only the vehicle's gateway holds one.
+ * and does nothing else. Only the vehicle's gateway holds one, and uses it
+ * directly: in the first stage it was the Engine under the NIC, and now the NIC
+ * runs on Shared_Engine, so it takes the semaphore to post instead of keeping
+ * one of its own.
  *
  * Copyright (c) 2026. All rights reserved.
  */

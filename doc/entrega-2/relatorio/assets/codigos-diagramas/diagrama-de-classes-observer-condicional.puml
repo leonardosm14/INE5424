@@ -1,0 +1,22 @@
+@startuml
+!include _cls.iuml
+left to right direction
+skinparam nodesep 30
+skinparam ranksep 40
+
+class "Conditional_Data_Observer<T, C>" as CDO <<obs>> {
+  + update(observed, c, d) «puro»
+}
+class "Conditionally_Data_Observed<T, C>" as CDOD <<obs>> {
+  + MAX_OBSERVERS = 8
+  - _mutex : std::mutex
+  + attach(o, c) / detach(o, c)
+  + notify(c, d) : bool
+}
+class "Protocol<NIC>" as P <<proto>>
+class "NIC<Engine>" as N <<nic>>
+
+P    ..|> CDO  : privado
+N    --|> CDOD : público
+CDOD "1" o-- "N" CDO  : Ordered_List por ethertype
+@enduml

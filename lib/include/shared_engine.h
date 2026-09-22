@@ -5,7 +5,7 @@
  * The second Engine: what a component's NIC runs on. It has no socket. A frame
  * goes to the mailbox of every other process of the vehicle, and the vehicle's
  * gateway, which is one of them, takes it to the wire when it is meant to leave.
- * The NIC above works the same over it as it did over the socket.
+ * The NIC above is the same NIC that ran over the socket in the first stage.
  *
  * Copyright (c) 2026. All rights reserved.
  */

@@ -1,51 +1,31 @@
 @startuml
 !include _seq.iuml
 
-participant "kernel do guest"             as K #64748B
-participant "tratador de SIGIO"           as H #64748B
-participant "gateway\ndo veículo"         as G #0E7490
+participant "kernel"              as K #64748B
+participant "tratador\nde SIGIO"  as H #64748B
+participant "gateway"             as G #0E7490
 participant "Shared_Engine\ndo componente" as E #059669
-participant "thread de recepção\nda NIC"  as N #0D9488
-participant "Channel\n«Protocol»"         as P #0E7490
+participant "thread\nda NIC"      as N #0D9488
+participant "Channel\n«Protocol»" as P #0E7490
 
-K -> K : chega um quadro de ethertype 0x88B5
-note over K
-  o socket do gateway, o único da VM, foi ligado a esse
-  ethertype no bind: o kernel descarta o resto antes
-end note
-
-K -> H : SIGIO
+K -> H : SIGIO: chegou quadro\ndo ethertype 0x88B5
 H -> G : arrival.v()
-note over H, G
-  salva errno, dá um V e restaura errno.
-  sem_post é a única primitiva de sincronização
-  que signal-safety(7) permite num tratador
+note over H
+  só sem_post,
+  com errno salvo
 end note
 
-group a thread do gateway esvazia o socket
+group o gateway esvazia o socket
   G -> K : recvfrom(MSG_DONTWAIT)
   K --> G : quadro, ou EAGAIN
-  note over G
-    o quadro com o nosso MAC de origem é o eco
-    do QEMU e é descartado
-  end note
-  G -> E : _bus.produce: o quadro na caixa\nde cada processo da VM
+  G -> E : produce: na caixa\nde cada processo
 end
 
-E -> N : arrival.v() acorda a thread
+E -> N : arrival.v()
 group drain(), até a caixa esvaziar
-  N -> N : allocate_buffer(SEND_BUFFERS, BUFFER_SIZE)
-  N -> E : receive(buf->frame(), sizeof(Frame))
-  E --> N : o quadro da caixa, ou 0
-  N -> P : Observed::notify(ethertype, Buffer*)
-  note over N, P
-    par condicional, síncrono, na thread da NIC.
-    Sem observador para o ethertype: rx_drop e free
-  end note
+  N -> E : receive()
+  E --> N : quadro, ou 0
+  N -> P : notify(ethertype, Buffer*)
 end
-
-P -> P : update()
-note over N, P
-  segue no diagrama de recepção assíncrona 2
-end note
+P -> P : update(),\nna recepção 2
 @enduml

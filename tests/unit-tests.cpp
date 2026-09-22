@@ -14,7 +14,9 @@
 #include <arpa/inet.h>
 #include <sched.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -989,7 +991,8 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
 // wake-up. signal(7): "Standard signals do not queue [...] only one instance of
 // the signal is marked as pending." A burst therefore raises one SIGIO that
 // survives, and the rest of it would sit in the socket with nothing left coming
-// to collect it. Measured on a real AF_PACKET pair: 512 frames, one signal.
+// to collect it. a_burst_on_a_real_socket_raises_one_sigio shows the kernel
+// doing that; this test shows what it costs a reader that does not drain.
 //
 // This wire raises a wake-up only when none is already pending, and is an
 // ordinary test wire otherwise. Frames are planted through the class because the
@@ -1265,7 +1268,7 @@ bool intact(const Numbered &frame) {
 // One bus per test, so a test that fails and leaves its bus behind cannot hand a
 // stale one to the next.
 key_t bus_key(int test) {
-    return getpid() * 8 + test;
+    return getpid() * 16 + test;
 }
 
 bool bus_is_gone(key_t key) {
@@ -1471,6 +1474,102 @@ void producers_in_parallel_do_not_corrupt_a_mailbox() {
     alarm(0);
 }
 
+// Exhaustion under load: three processes send as fast as they can to a reader
+// that is alive and reading, just slower than all of them together. Its mailbox
+// fills over and over. What has to hold: the senders are told and never wait,
+// and what the reader does get is whole, in each sender's order, never twice.
+// Each sender ends with a marker it resends until it goes through, so the reader
+// knows when to stop without anyone sleeping.
+void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
+    alarm(30);
+    const key_t key = bus_key(12);
+    const unsigned int PRODUCERS = 3;
+    const std::uint32_t EACH = 500;
+    const std::uint32_t LAST = EACH;
+    int joined[2];
+    int go[2];
+    int refusals[2];
+    check(pipe(joined) == 0 && pipe(go) == 0 && pipe(refusals) == 0,
+          "pipes to start the senders and collect their refusals");
+
+    Local_Bus reader(key);
+    pid_t producer[PRODUCERS];
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        producer[id] = fork();
+        if (producer[id] == 0) {
+            alarm(20);
+            unsigned int refused = 0;
+            bool ok;
+            {
+                Local_Bus mine(key);
+                ok = say(joined[1]) && wait_for(go[0]);
+                Numbered drop;
+                for (std::uint32_t seq = 0; seq <= LAST; ++seq) {
+                    Numbered frame = numbered(static_cast<std::uint8_t>(id), seq);
+                    while (!mine.produce(&frame, sizeof(frame))) {
+                        ++refused;
+                        if (seq != LAST) {
+                            break;
+                        }
+                        while (mine.consume(&drop) > 0) {
+                        }
+                    }
+                    while (mine.consume(&drop) > 0) {
+                    }
+                }
+            }
+            ok &= write(refusals[1], &refused, sizeof(refused)) == sizeof(refused);
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(joined[1]);
+    close(refusals[1]);
+    check(wait_for(joined[0], PRODUCERS), "every sender joined");
+    check(say(go[1], PRODUCERS), "the senders are let go together");
+
+    std::uint32_t next[PRODUCERS] = {};
+    bool finished[PRODUCERS] = {};
+    unsigned int done = 0;
+    unsigned int received = 0;
+    bool in_order = true;
+    while (done < PRODUCERS) {
+        reader.arrival().p();
+        Numbered frame;
+        while (reader.consume(&frame) > 0) {
+            if (frame.producer >= PRODUCERS || !intact(frame)) {
+                in_order = false;
+                continue;
+            }
+            if (frame.seq == LAST) {
+                done += finished[frame.producer] ? 0 : 1;
+                finished[frame.producer] = true;
+                continue;
+            }
+            in_order &= frame.seq >= next[frame.producer];
+            next[frame.producer] = frame.seq + 1;
+            ++received;
+        }
+    }
+
+    unsigned int refused_total = 0;
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        unsigned int refused = 0;
+        check(read(refusals[0], &refused, sizeof(refused)) == sizeof(refused),
+              "a sender reported its refusals");
+        refused_total += refused;
+    }
+    for (pid_t child : producer) {
+        check(exited_cleanly(child), "no sender ever waited on the reader");
+    }
+    check(refused_total > 0, "the mailbox did fill, and the senders were told");
+    check(received > Local_Bus::CAPACITY, "while the reader kept taking frames out");
+    check(in_order, "every frame it got whole, in its sender's order, and none twice");
+    for (int end : {joined[0], go[0], go[1], refusals[0]}) {
+        close(end);
+    }
+    alarm(0);
+}
+
 // Nobody builds the bus in advance here: the components start at the same
 // moment and race to create it. Exactly one wins the IPC_EXCL semaphore, the
 // rest wait for it, and all of them end up on the same segment, which is what
@@ -1524,6 +1623,63 @@ void processes_that_start_together_find_one_bus() {
         close(end);
     }
     alarm(0);
+}
+
+// The premise of the drain, on the kernel and not on a model of it. A socket
+// in O_ASYNC raises SIGIO when data arrives, and signal(7) says a standard
+// signal does not queue. With SIGIO blocked while a burst lands, which is what
+// happens whenever frames arrive faster than the handler runs, the kernel marks
+// it pending once: many datagrams, one signal. The same writes spaced out, the
+// handler free to run between them, raise one signal each. Any socket shows it;
+// a Unix datagram pair needs no root, unlike AF_PACKET.
+volatile sig_atomic_t sigio_raised;
+
+void count_sigio(int) {
+    sigio_raised = sigio_raised + 1;
+}
+
+void a_burst_on_a_real_socket_raises_one_sigio() {
+    const int BURST = 100;
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "a pair of datagram sockets");
+
+    struct sigaction action = {};
+    struct sigaction previous = {};
+    action.sa_handler = &count_sigio;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGIO, &action, &previous);
+    fcntl(pair[1], F_SETOWN, getpid());
+    fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_ASYNC | O_NONBLOCK);
+
+    sigset_t io;
+    sigemptyset(&io);
+    sigaddset(&io, SIGIO);
+    sigio_raised = 0;
+    sigprocmask(SIG_BLOCK, &io, nullptr);
+    bool written = true;
+    for (int i = 0; i < BURST; ++i) {
+        written &= write(pair[0], "x", 1) == 1;
+    }
+    sigprocmask(SIG_UNBLOCK, &io, nullptr);
+    int queued = 0;
+    char byte;
+    while (recv(pair[1], &byte, 1, 0) == 1) {
+        ++queued;
+    }
+    check(written && queued == BURST, "the whole burst is in the socket");
+    check(sigio_raised == 1, "behind a single SIGIO");
+
+    sigio_raised = 0;
+    for (int i = 0; i < BURST; ++i) {
+        written &= write(pair[0], "x", 1) == 1;
+        while (recv(pair[1], &byte, 1, 0) == 1) {
+        }
+    }
+    check(written && sigio_raised == BURST, "while the same writes spaced out raise one each");
+
+    close(pair[0]);
+    close(pair[1]);
+    sigaction(SIGIO, &previous, nullptr);
 }
 
 // A signal the process catches interrupts semop, which the kernel never
@@ -2005,7 +2161,10 @@ void several_application_threads_share_one_end_point() {
         }
     });
 
-    // A send whose pool is momentarily empty reports failure rather than blocking.
+    // Each thread holds at most one send buffer at a time, and there are fewer
+    // threads than send buffers, so no send can find the pool empty.
+    static_assert(THREADS < Traits<NIC<Bus_Engine<0x14>>>::SEND_BUFFERS,
+                  "a buffer for every thread");
     Counter sent;
     std::vector<std::thread> senders;
     for (unsigned int id = 0; id < THREADS; ++id) {
@@ -2013,9 +2172,9 @@ void several_application_threads_share_one_end_point() {
             for (unsigned int i = 0; i < PER_THREAD; ++i) {
                 Exchange question = {ASK, id * PER_THREAD + i};
                 Message outgoing(&question, sizeof(question));
-                while (!endpoint.send(&outgoing)) {
+                if (endpoint.send(&outgoing)) {
+                    sent.increment();
                 }
-                sent.increment();
             }
         });
     }
@@ -2279,12 +2438,15 @@ void a_received_message_reports_its_origin() {
 }  // namespace
 
 int main() {
-    // These fork, so they run before any thread exists.
+    // These fork, or count signals the process receives, so they run before
+    // any thread exists.
+    a_burst_on_a_real_socket_raises_one_sigio();
     private_memory_does_not_cross_a_process_boundary();
     the_local_bus_carries_frames_between_processes();
     a_full_mailbox_only_costs_its_own_reader();
     producers_in_parallel_do_not_corrupt_a_mailbox();
     processes_that_start_together_find_one_bus();
+    a_mailbox_under_load_refuses_without_blocking_or_corrupting();
     a_signal_while_joining_does_not_break_the_join();
     a_mailbox_nobody_holds_is_skipped();
     a_bus_takes_at_most_its_members();

@@ -25,7 +25,7 @@ end note
 CO -> CO : updated() devolve o Buffer*
 CO -> P : receive(buf, &from, data(), MAX_SIZE)
 P -> P : unmarshal(), recorta ao que chegou,\nfree(buf)
-P --> CO : bytes de payload, ou −1
+P --> CO : bytes de payload
 CO -> CO : message->origin(from),\nmessage->size(size)
 CO --> APP : true
 @enduml

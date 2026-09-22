@@ -35,7 +35,7 @@
 
 = Mudanças da reentrega da P1
 
-== Concorrência: o escopo decide a primitiva
+== O escopo decide a primitiva
 
 #align(center)[
   #table(
@@ -52,7 +52,7 @@
 
 O erro da P1 não era o tipo: cada processo tinha a sua cópia da variável, e nenhum outro a enxergava.
 
-== Empacotamento: biblioteca estática
+== Biblioteca estática
 
 #dgm("assets/p1-biblioteca.png")
 
@@ -65,9 +65,11 @@ O erro da P1 não era o tipo: cada processo tinha a sua cópia da variável, e n
 - Componentes: `NIC<Shared_Engine>`, sem socket.
 - Gateway do veículo: entra no barramento e é o único com a `Engine` do raw socket; manda ao fio tudo menos o que é para o próprio MAC, e traz do fio para todos.
 
-== Barramento: uma caixa por processo
+== Uma caixa por processo
 
-#dgm("assets/p2-barramento.png")
+#dgm("assets/p2-barramento.png", h: 70%)
+
+O produtor-consumidor de Dijkstra, uma caixa por leitor, com todos os semáforos `pshared = 1` dentro do segmento.
 
 == Quem cria o barramento
 
@@ -75,13 +77,13 @@ O erro da P1 não era o tipo: cada processo tinha a sua cópia da variável, e n
 
 Só `shmget` funciona aqui: a imagem não monta `/dev/shm`, e `shm_open` falha com ENOENT dentro da VM.
 
-== Um quadro entre irmãos, e a caixa cheia
+== Quadro entre irmãos
 
 #dgm("assets/p2-sequencia.png", h: 77%)
 
 Quem escreve nunca espera quem lê: a caixa cheia recusa, e o `send` devolve falha.
 
-== Endereços: cada forma é uma forma de comunicação
+== Endereço = forma de comunicação
 
 #align(center)[
   #table(
@@ -105,7 +107,7 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
 
 #dgm("assets/p2-mensagem.png")
 
-== Testes do barramento, cada um quebrado de propósito
+== Testes do barramento
 
 #text(size: 12pt)[
 #align(center)[
@@ -144,6 +146,68 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
 ]
 ]
 
+
+= Diagramas
+
+== Classes: a aplicação
+
+#dgm("assets/diagrama-de-classes-aplicacao.png", h: 84%)
+
+== Classes: a fachada
+
+#dgm("assets/diagrama-de-classes-fachada.png", h: 84%)
+
+== Classes: a pilha
+
+#dgm("assets/diagrama-de-classes-pilha.png", h: 84%)
+
+== Classes: as duas Engines
+
+#dgm("assets/diagrama-de-classes-engine.png", h: 84%)
+
+== Classes: Observer condicional
+
+#dgm("assets/diagrama-de-classes-observer-condicional.png", h: 84%)
+
+== Classes: Observer concorrente
+
+#dgm("assets/diagrama-de-classes-observer-concorrente.png", h: 84%)
+
+== Classes: dados
+
+#dgm("assets/diagrama-de-classes-dados.png", h: 84%)
+
+== Envio: da aplicação à NIC
+
+#dgm("assets/sequencia-envio-de-mensagem.png", h: 84%)
+
+== Envio: da NIC ao fio
+
+#dgm("assets/sequencia-envio-ao-fio.png", h: 84%)
+
+== Recepção: do fio à NIC
+
+#dgm("assets/sequencia-recepcao-assincrona-1.png", h: 84%)
+
+== Recepção: da NIC à aplicação
+
+#dgm("assets/sequencia-recepcao-assincrona-2.png", h: 84%)
+
+== Subida da pilha
+
+#dgm("assets/sequencia-subida-da-pilha.png", h: 84%)
+
+== Descida da pilha
+
+#dgm("assets/sequencia-descida-da-pilha.png", h: 84%)
+
+== A vida do gateway
+
+#dgm("assets/p2-gateway-vida.png", h: 84%)
+
+== Medição de latência
+
+#dgm("assets/sequencia-medicao-de-latencia.png", h: 84%)
 
 = Latência
 

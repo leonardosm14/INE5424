@@ -91,6 +91,7 @@ def main():
         raise SystemExit("nenhuma amostra RTT encontrada")
 
     rtts = [sample[3] for sample in samples]
+    plt.rcParams.update({"font.size": 16})
     plt.figure(figsize=(11, 5))
     plt.plot(range(1, len(rtts) + 1), rtts, ".", markersize=5)
     plt.axhline(sum(rtts) / len(rtts), color="tab:red", linestyle="--", label="media")

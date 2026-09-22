@@ -169,6 +169,9 @@ class Protocol : private NIC::Observer {
     }
 
     static int send(Address from, Address to, const void *data, unsigned int size) {
+        // Checked here and not left to NIC::alloc: near 2^32, sizeof(Header) +
+        // size wraps around to a small number that alloc would accept, and the
+        // copy below would then run gigabytes past the buffer.
         if (size > MTU) {
             return -1;
         }
@@ -193,11 +196,9 @@ class Protocol : private NIC::Observer {
         int unmarshalled = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
         _nic->free(buf);
 
-        if (unmarshalled < static_cast<int>(sizeof(Header))) {
-            return -1;
-        }
-        // A header claiming more payload than arrived is either a truncated
-        // frame or a peer that is not one of ours. Take what is really there
+        // update() only lets through frames holding both headers, so a header
+        // is always here. One claiming more payload than arrived is a truncated
+        // frame or a peer that is not one of ours: take what is really there
         // instead of reading past the buffer.
         unsigned int available = unmarshalled - sizeof(Header);
         unsigned int payload = packet.header()->size();
@@ -205,9 +206,7 @@ class Protocol : private NIC::Observer {
             payload = available;
         }
         std::memcpy(data, packet.template data<unsigned char>(), payload);
-        if (from != nullptr) {
-            *from = Address(src, packet.header()->from());
-        }
+        *from = Address(src, packet.header()->from());
         return payload;
     }
 

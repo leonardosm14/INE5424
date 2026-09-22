@@ -150,8 +150,8 @@ class Local_Bus {
         return static_cast<int>(size);
     }
 
-    // Posted once per frame a sibling leaves here. The gateway's Engine also
-    // posts it from its SIGIO handler, so one wait covers both media.
+    // Posted once per frame left here. In the gateway the Engine's SIGIO
+    // handler posts it too, so one wait covers both media.
     Semaphore &arrival() {
         return _shared->mailbox[_slot].arrival;
     }

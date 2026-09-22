@@ -26,9 +26,4 @@ class "Slot" as SL <<comm>> {
 SH *-- MB
 MB *-- SL
 
-note bottom of MB
-  O produtor-consumidor de Dijkstra, uma caixa por leitor: free conta as vagas,
-  used os quadros, lock protege head e tail. Todos com pshared 1, dentro do
-  segmento. arrival é o que acorda a thread de recepção do dono.
-end note
 @enduml

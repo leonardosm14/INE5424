@@ -139,8 +139,8 @@ class NIC : public Ethernet,
 
  protected:
     // Separate step, called by the facade once the whole stack exists. Any
-    // earlier and it drains with no observers attached, dropping frames the
-    // kernel already queued. Idempotent, so the facade can call it freely.
+    // earlier and it drains with no observers attached, dropping frames already
+    // waiting in the Engine. Idempotent, so the facade can call it freely.
     void start() {
         std::call_once(_started, [this] {
             _receive_thread = std::thread(&NIC::receive_loop, this);

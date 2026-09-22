@@ -20,23 +20,10 @@ class "Concurrent_Observed<D, C>" as COD <<obs>> {
   + notify_all(c, d) : bool
   - deliver(c, d, todos) : bool
 }
-class "Conditional_Data_Observer<T, C>" as CDO <<obs>> {
-  + update(observed, c, d) «puro»
-}
-class "Conditionally_Data_Observed<T, C>" as CDOD <<obs>> {
-  + MAX_OBSERVERS = 8
-  - _mutex : std::mutex
-  + attach(o, c) / detach(o, c)
-  + notify(c, d) : bool
-}
 class "Communicator<Channel>" as CO <<comm>>
 class "Protocol<NIC>" as P <<proto>>
-class "NIC<Engine>" as N <<nic>>
 
 CO   --|> COBS : público
-P    ..|> CDO  : privado
-N    --|> CDOD : público
 COD  "1" o-- "N" COBS : Ordered_List por porta
-CDOD "1" o-- "N" CDO  : Ordered_List por ethertype
 P    "1" *-- "1" COD  : _observed «static»
 @enduml
