@@ -156,14 +156,15 @@ No fio o destino de enlace é sempre broadcast; o veículo de destino vai no cab
     stroke: 0.5pt,
     inset: 7pt,
     [*Caminho*], [*Amostras*], [*Mín.*], [*Média*], [*P95*], [*Máx.*], [*Desvio*],
-    [entre veículos], [360], [1,350 ms], [5,092 ms], [10,483 ms], [16,733 ms], [2,883 ms],
-    [dentro do veículo], [90], [0,378 ms], [5,565 ms], [13,057 ms], [21,391 ms], [4,191 ms],
+    [entre veículos], [360], [0,738 ms], [2,188 ms], [3,819 ms], [5,606 ms], [0,853 ms],
+    [dentro do veículo], [90], [0,073 ms], [0,662 ms], [1,163 ms], [4,316 ms], [0,498 ms],
   )
 ]
 
 - Entre veículos: da captura de quem perguntou, só ECUs remotos.
 - Dentro do veículo: o sensor mede com `CLOCK_MONOTONIC`, e o carimbo volta na própria resposta.
-- TCG (x86 emulado num Apple M2): em três execuções, médias de 5,1 a 7,4 ms e de 5,6 a 9,0 ms. Com KVM a P1 deu cerca de 2 ms.
+- 5 capturas, 6768 quadros vistos; 6528 do protocolo `0x88b5`, todos para `ff:ff:ff:ff:ff:ff`.
+- Origens observadas no fio: `02:00:00:00:00:01` a `02:00:00:00:00:05`.
 
 == Gráfico de dispersão
 

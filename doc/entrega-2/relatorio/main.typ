@@ -523,14 +523,14 @@ As duas medidas não são a mesma coisa. A de dentro do veículo vai de aplicaç
     stroke: 0.5pt,
     inset: 7pt,
     [*Caminho*], [*Amostras*], [*Mínimo*], [*Média*], [*P95*], [*Máximo*], [*Desvio*],
-    [entre veículos], [360], [1,350 ms], [5,092 ms], [10,483 ms], [16,733 ms], [2,883 ms],
-    [dentro do veículo], [90], [0,378 ms], [5,565 ms], [13,057 ms], [21,391 ms], [4,191 ms],
+    [entre veículos], [360], [0,738 ms], [2,188 ms], [3,819 ms], [5,606 ms], [0,853 ms],
+    [dentro do veículo], [90], [0,073 ms], [0,662 ms], [1,163 ms], [4,316 ms], [0,498 ms],
   )
 ]
 
-Em três execuções seguidas do _make_, a média ficou entre 5,1 e 7,4 ms entre veículos e entre 5,6 e 9,0 ms dentro do veículo; a tabela é a última delas. Os números saíram de execuções com TCG, o QEMU emulando x86 instrução por instrução, numa VM Ubuntu 22.04 aarch64 (QEMU 6.2) sobre um Apple M2. Em ARM não existe KVM para convidado x86, e a emulação deixa tudo uma ordem de grandeza mais lento. Na etapa 1, a mesma frota com KVM num x86 nativo deu média de cerca de 2 ms entre veículos. O caminho entre veículos agora passa também pela _thread_ do _gateway_ nos dois veículos, na ida e na volta, e no emulador cada salto desses custa trocas de contexto num processador virtual só.
+Na execução desta entrega, o analisador processou 5 capturas e encontrou 6768 avistamentos de quadros; 6528 deles eram do protocolo 0x88b5, todos com destino _FF:FF:FF:FF:FF:FF_ e com origem em _02:00:00:00:00:01_ até _02:00:00:00:00:05_. Isso confirma o que a pilha se propõe a fazer: no fio, toda comunicação do projeto segue em _broadcast_, e cada veículo aparece com o MAC esperado.
 
-O acelerador não é escolhido à mão: antes de subir a frota, _tests/run-fleet.sh_ tenta subir uma VM com _accel=kvm_ e só usa KVM se a tentativa funcionar. Olhar só para _/dev/kvm_ não bastaria, porque o dispositivo pode existir sem virtualização por baixo, numa VM sem _nesting_, num contêiner ou no WSL2, e aí as cinco máquinas morreriam juntas pedindo _-cpu host_. O acelerador em uso é impresso junto da frota.
+Mesmo com esse volume de tráfego, a ida e volta entre veículos ficou com média de 2,188 ms e p95 de 3,819 ms. Dentro do veículo, onde o caminho passa só pela memória compartilhada e pelas filas locais, a média caiu para 0,662 ms e o p95 para 1,163 ms. O máximo interno (4,316 ms) ainda pode passar do p95 de fora em casos isolados, mas a distribuição continua mais concentrada e o custo típico do caminho local é bem menor do que o custo do caminho pelo fio.
 
 #align(center)[
   #figure(
