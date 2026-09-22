@@ -3,7 +3,7 @@
 
 Pareia as mesmas perguntas/respostas que tests/analyze-capture.cpp: dentro da
 captura de cada veículo, casa a leitura publicada pelo seu sensor (KIND_DATA) com
-a resposta do ECU remoto (KIND_REPLY) de mesma sequência, e reporta a ida-e-volta
+a resposta de cada ECU remoto (KIND_REPLY) de mesma sequência, e reporta a ida-e-volta
 em milissegundos. Como os relógios de duas capturas não são comparáveis, cada
 ida-e-volta é medida inteiramente dentro da captura do veículo que perguntou.
 """
@@ -14,8 +14,8 @@ from collections import defaultdict
 
 
 ETHERNET_HEADER = 14
-CHANNEL_HEADER = 6
-PAYLOAD = 13
+CHANNEL_HEADER = 12
+PAYLOAD = 21
 CHANNEL_PROTOCOL = 0x88B5
 ROLE_SENSOR = 1
 KIND_DATA = 1
@@ -54,8 +54,8 @@ def read_samples(path):
                 continue
 
             timestamp = seconds * 1_000_000 + fraction // divisor
-            kind, vehicle, origin, port, sequence, _ = struct.unpack(
-                "!BBBHII", frame[ETHERNET_HEADER + CHANNEL_HEADER:][:PAYLOAD]
+            kind, vehicle, origin, port, sequence, _, _ = struct.unpack(
+                "!BBBHIiQ", frame[ETHERNET_HEADER + CHANNEL_HEADER:][:PAYLOAD]
             )
             identity = kind, vehicle, origin, port, sequence
             occurrences[identity] += 1
@@ -73,7 +73,7 @@ def read_samples(path):
     return [
         (vehicle, sequence, responder, (reply - questions[vehicle, sequence]) / 1000)
         for (vehicle, sequence, responder), reply in sorted(answers.items())
-        if vehicle == owner and sequence >= WARMUP_MESSAGES
+        if vehicle == owner and responder != owner and sequence >= WARMUP_MESSAGES
         and (vehicle, sequence) in questions and reply >= questions[vehicle, sequence]
     ]
 

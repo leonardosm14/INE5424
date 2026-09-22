@@ -1,0 +1,202 @@
+/**
+ * local_bus.h
+ * INE5424
+ *
+ * The shared-memory medium between the processes of one vehicle. Every process
+ * that joins gets a mailbox: a bounded ring guarded the way Dijkstra's
+ * producer/consumer is, with `free` counting empty slots, `used` counting full
+ * ones and `lock` around the ring's head and tail. A sender writes into the
+ * mailbox of every other member and reads only its own.
+ *
+ * It is the Engine's second medium, beside the raw socket, and lives in a class
+ * of its own only so the unit tests can exercise it without a network interface.
+ *
+ * Copyright (c) 2026. All rights reserved.
+ */
+
+#ifndef LOCAL_BUS_H_
+#define LOCAL_BUS_H_
+
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+
+#include <cerrno>
+#include <cstring>
+#include <new>
+#include <stdexcept>
+
+#include "lib/include/ethernet.h"
+#include "lib/include/utils/semaphore.h"
+#include "lib/include/utils/traits.h"
+
+class Local_Bus {
+ public:
+    static const unsigned int MEMBERS = Traits<Engine>::LOCAL_MEMBERS;
+    static const unsigned int CAPACITY = Traits<Engine>::LOCAL_CAPACITY;
+
+    // Joins the bus of this key, creating it if nobody holds it yet.
+    explicit Local_Bus(key_t key) {
+        // Creating the System V semaphore is the atomic step: exactly one
+        // process gets it with IPC_EXCL, and Linux starts it at 0 (semget(2)).
+        // Everyone else blocks on it until the creator has built the segment and
+        // lets them in, so no one ever reads a half-built bus.
+        _registry = semget(key, 1, IPC_CREAT | IPC_EXCL | 0600);
+        bool creator = _registry != -1;
+        if (!creator) {
+            _registry = semget(key, 1, 0600);
+            if (_registry == -1) {
+                throw std::runtime_error("failed to reach the local bus");
+            }
+            lock_registry();
+        }
+
+        // A failure here leaves the registry held on purpose: letting the others
+        // in would hand them a segment nobody built.
+        _segment = shmget(key, sizeof(Shared), IPC_CREAT | 0600);
+        void *memory = shmat(_segment, nullptr, 0);
+        if (memory == reinterpret_cast<void *>(-1)) {
+            throw std::runtime_error("failed to map the local bus");
+        }
+        // Nothing in Shared is a pointer, because every process maps the
+        // segment at an address of its own.
+        _shared = creator ? new (memory) Shared : static_cast<Shared *>(memory);
+
+        if (_shared->joined == MEMBERS) {
+            unlock_registry();
+            throw std::runtime_error("the local bus has no mailbox left");
+        }
+        // Mailboxes are never handed out twice, so none is ever reset, and no
+        // semaphore is ever initialised a second time (sem_init(3): undefined).
+        _slot = _shared->joined++;
+        ++_shared->present;
+        Mailbox &own = _shared->mailbox[_slot];
+        own.lock.p();
+        own.member = true;
+        own.lock.v();
+        unlock_registry();
+    }
+
+    ~Local_Bus() {
+        Mailbox &own = _shared->mailbox[_slot];
+        own.lock.p();
+        own.member = false;
+        own.lock.v();
+
+        lock_registry();
+        bool last = --_shared->present == 0;
+        shmdt(_shared);
+        if (last) {
+            // Removed while still holding the registry, so a process that tries
+            // to join right now fails loudly instead of landing on a bus that is
+            // being torn down. The next one to come creates a fresh bus.
+            shmctl(_segment, IPC_RMID, nullptr);
+            semctl(_registry, 0, IPC_RMID);
+        } else {
+            unlock_registry();
+        }
+    }
+
+    Local_Bus(const Local_Bus &) = delete;
+    Local_Bus &operator=(const Local_Bus &) = delete;
+
+    // Copies the frame into the mailbox of every other member. A sender never
+    // waits on a reader, so a slow one cannot hold up the rest of the vehicle:
+    // a full mailbox refuses the frame, and the call says so by returning false.
+    bool produce(const void *frame, unsigned int size) {
+        bool delivered = true;
+        for (unsigned int i = 0; i < MEMBERS; ++i) {
+            if (i == _slot) {
+                continue;
+            }
+            Mailbox &box = _shared->mailbox[i];
+            box.lock.p();
+            if (!box.member) {
+                box.lock.v();
+                continue;
+            }
+            if (!box.free.try_p()) {
+                box.lock.v();
+                delivered = false;
+                continue;
+            }
+            Slot &slot = box.ring[box.tail];
+            slot.size = size;
+            std::memcpy(slot.frame, frame, size);
+            box.tail = (box.tail + 1) % CAPACITY;
+            box.lock.v();
+            box.used.v();
+            box.arrival.v();
+        }
+        return delivered;
+    }
+
+    // The next frame from a sibling, or 0 when the mailbox is empty.
+    int consume(void *frame) {
+        Mailbox &own = _shared->mailbox[_slot];
+        if (!own.used.try_p()) {
+            return 0;
+        }
+        own.lock.p();
+        Slot &slot = own.ring[own.head];
+        unsigned int size = slot.size;
+        std::memcpy(frame, slot.frame, size);
+        own.head = (own.head + 1) % CAPACITY;
+        own.lock.v();
+        own.free.v();
+        return static_cast<int>(size);
+    }
+
+    // Posted once per frame a sibling leaves here. The Engine also posts it from
+    // its SIGIO handler, so one wait covers both media.
+    Semaphore &arrival() {
+        return _shared->mailbox[_slot].arrival;
+    }
+
+ private:
+    struct Slot {
+        unsigned int size;
+        unsigned char frame[sizeof(Ethernet::Frame)];
+    };
+
+    struct Mailbox {
+        bool member = false;
+        Semaphore arrival{0, true};
+        Semaphore free{CAPACITY, true};
+        Semaphore used{0, true};
+        Semaphore lock{1, true};
+        unsigned int head = 0;
+        unsigned int tail = 0;
+        Slot ring[CAPACITY];
+    };
+
+    struct Shared {
+        unsigned int joined = 0;
+        unsigned int present = 0;
+        Mailbox mailbox[MEMBERS];
+    };
+
+    // semop is not async-signal-safe, which is why the registry is the only
+    // System V semaphore here: it is touched on joining and leaving, never on
+    // the data path nor in the SIGIO handler.
+    void lock_registry() {
+        sembuf down = {0, -1, 0};
+        while (semop(_registry, &down, 1) == -1) {
+            if (errno != EINTR) {
+                throw std::runtime_error("the local bus was removed while joining it");
+            }
+        }
+    }
+
+    void unlock_registry() {
+        sembuf up = {0, 1, 0};
+        semop(_registry, &up, 1);
+    }
+
+    int _registry;
+    int _segment;
+    Shared *_shared;
+    unsigned int _slot;
+};
+
+#endif  // LOCAL_BUS_H_

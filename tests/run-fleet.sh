@@ -241,5 +241,10 @@ if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAI
     exit 1
 fi
 
+# The round trips inside each vehicle go through shared memory, never the wire,
+# so the captures do not have them. The sensors print them once they are done,
+# and the analyser reads them from here.
+grep -ho 'LOCAL vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" >"$LOGS/local.txt"
+
 echo "fleet: $EXPECTED components each took the readings of all $((VM_COUNT * COMPONENTS - 1)) other components, with no sequence gaps"
 echo "fleet: and each of the $VM_COUNT vehicles reached the other $((VM_COUNT - 1)) on the same API"

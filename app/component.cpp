@@ -1,6 +1,6 @@
 /**
  * component.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -8,6 +8,7 @@
 #include "app/component.h"
 
 #include <arpa/inet.h>
+#include <endian.h>
 #include <time.h>
 
 #include <cerrno>
@@ -36,6 +37,12 @@ std::int32_t to_network(std::int32_t value) {
     return static_cast<std::int32_t>(htonl(static_cast<std::uint32_t>(value)));
 }
 
+std::int64_t monotonic_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 * 1000 * 1000 + now.tv_nsec;
+}
+
 }  // namespace
 
 Component::Component(const char *role, Role port, unsigned int vehicle)
@@ -58,6 +65,7 @@ void Component::run(unsigned int messages) {
     publisher.join();
 
     report();
+    report_latency();
 }
 
 // Five components share one serial console, so a report goes out as one line in
@@ -122,6 +130,7 @@ void Component::publish(unsigned int messages) {
         data.port = htons(_port);
         data.seq = htonl(seq);
         data.value = to_network(produce());
+        data.stamp = htobe64(static_cast<std::uint64_t>(monotonic_ns()));
 
         if (send(data)) {
             ++_sent;
@@ -178,6 +187,22 @@ void ECU::react(const Payload &data) {
     reply.origin = data.vehicle;
     reply.port = htons(port());
     reply.seq = data.seq;
+    reply.stamp = data.stamp;
 
     send(reply);
+}
+
+void Sensor::react(const Payload &data) {
+    if (data.kind != KIND_REPLY || data.origin != vehicle() || data.vehicle != vehicle()) {
+        return;
+    }
+    std::int64_t sent = static_cast<std::int64_t>(be64toh(data.stamp));
+    _local.push_back(Sample{ntohl(data.seq), monotonic_ns() - sent});
+}
+
+void Sensor::report_latency() const {
+    for (const Sample &sample : _local) {
+        std::printf("LOCAL vm=%u seq=%u rtt_ns=%lld\n", vehicle(), sample.seq,
+                    static_cast<long long>(sample.nanoseconds));
+    }
 }

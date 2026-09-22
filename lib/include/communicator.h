@@ -44,11 +44,6 @@ class Communicator
                                message->size()) > 0);
     }
 
-    // Same as send(), but to one logical address instead of every listener.
-    bool send(Address to, const Message *message) {
-        return (_channel->send(_address, to, message->data(), message->size()) > 0);
-    }
-
     // Detaches first so nothing more is delivered here, then posts the semaphore
     // once. What was already queued still comes out of receive() normally, and
     // the extra post is what makes the call after the last of them return false

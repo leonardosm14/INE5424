@@ -1,12 +1,17 @@
 /**
  * analyze-capture.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * Reads the per-vehicle captures QEMU writes and works out the numbers the
- * evaluation asks for. It runs on the host, and it is the only place latency can
- * come from: with clocks unsynchronised there is no common time base inside the
- * guests yet. It also checks the frame layout, so a run with malformed frames
- * fails the build.
+ * evaluation asks for. It runs on the host, and it is where the latency between
+ * vehicles comes from: with clocks unsynchronised there is no common time base
+ * inside the guests yet. It also checks the frame layout, so a run with
+ * malformed frames fails the build.
+ *
+ * The latency inside a vehicle never reaches the wire, since it travels through
+ * shared memory. Each sensor times it against its own clock and prints the
+ * samples once the run is over; they arrive here on standard input, as the
+ * LOCAL lines the fleet script collects from the consoles.
  *
  * A vehicle's round trip is measured inside that vehicle's own capture, its
  * question going out and the answers coming back, so nothing here assumes the
@@ -236,10 +241,14 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
 
 // Question out and answer back, both stamped by the same capture, so any offset
 // between captures cancels out.
+// The vehicle's own ECU is left out: its answer comes through shared memory
+// and goes on the wire only on its way to the other vehicles, so here it would
+// time the two writes of one send rather than a crossing of the network.
 void pair_exchanges(const Capture &capture, std::vector<double> *samples) {
     for (const auto &answer : capture.answers) {
         if (answer.first.seq < WARMUP_MESSAGES ||
-            static_cast<int>(answer.first.vehicle) != capture.owner) {
+            static_cast<int>(answer.first.vehicle) != capture.owner ||
+            answer.first.responder == answer.first.vehicle) {
             continue;
         }
         auto question = capture.questions.find(Exchange{answer.first.vehicle, answer.first.seq, 0});
@@ -285,6 +294,12 @@ Summary summarise(std::vector<double> *samples) {
     // instead would land one place higher.
     summary.percentile = (*samples)[(summary.count * 95 + 99) / 100 - 1];
     return summary;
+}
+
+void print(const Summary &summary) {
+    std::printf("  samples %u  min %.3f ms  mean %.3f ms  p95 %.3f ms  max %.3f ms  stddev %.3f ms\n",
+                summary.count, summary.min, summary.mean, summary.percentile, summary.max,
+                summary.deviation);
 }
 
 }  // namespace
@@ -364,10 +379,28 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    std::printf("latency: round-trip of a sensor reading and the acknowledgement of a remote ECU,\n");
-    std::printf("         both stamped by the capture of the vehicle that asked, warm-up discarded\n");
-    std::printf("  samples %u  min %.3f ms  mean %.3f ms  p95 %.3f ms  max %.3f ms  stddev %.3f ms\n",
-                latency.count, latency.min, latency.mean, latency.percentile, latency.max,
-                latency.deviation);
+    std::vector<double> local;
+    char line[256];
+    while (std::fgets(line, sizeof(line), stdin) != nullptr) {
+        unsigned int vehicle = 0;
+        unsigned int seq = 0;
+        long long nanoseconds = 0;
+        if (std::sscanf(line, "LOCAL vm=%u seq=%u rtt_ns=%lld", &vehicle, &seq, &nanoseconds) == 3 &&
+            seq >= WARMUP_MESSAGES) {
+            local.push_back(nanoseconds / 1e6);
+        }
+    }
+    Summary inside = summarise(&local);
+    if (inside.count == 0) {
+        std::fprintf(stderr, "analyze-capture: no sensor reported a round trip inside its vehicle\n");
+        return 1;
+    }
+
+    std::printf("latency between vehicles: a sensor reading and the answer of a remote ECU, both\n");
+    std::printf("         stamped by the capture of the vehicle that asked, warm-up discarded\n");
+    print(latency);
+    std::printf("latency inside a vehicle: a sensor reading and the answer of its own ECU, both\n");
+    std::printf("         through shared memory, timed by the sensor, warm-up discarded\n");
+    print(inside);
     return 0;
 }

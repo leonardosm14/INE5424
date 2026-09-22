@@ -1,6 +1,6 @@
 /**
  * unit-tests.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * The library checked without a socket, at two levels. First the pieces alone:
  * wire layouts, byte order, addressing, both Observer x Observed pairs, and who
@@ -23,9 +23,11 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "lib/include/local_bus.h"
 #include "lib/include/stack.h"
 #include "lib/include/utils/list.h"
 #include "lib/include/utils/semaphore.h"
@@ -96,13 +98,16 @@ void protocol_addressing() {
 }
 
 void protocol_header_is_network_order() {
-    Channel::Header header(0x0102, 0x0304, 0x0506);
-    check(header.from() == 0x0102 && header.to() == 0x0304 && header.size() == 0x0506,
+    const Ethernet::Address host(0x02, 0x00, 0x00, 0x00, 0x00, 0x07);
+    Channel::Header header(host, 0x0102, 0x0304, 0x0506);
+    check(header.host() == host && header.from() == 0x0102 && header.to() == 0x0304 &&
+                  header.size() == 0x0506,
           "header fields survive the round trip");
 
     unsigned char wire[sizeof(Channel::Header)];
     std::memcpy(wire, &header, sizeof(wire));
-    const unsigned char expected[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07,
+                                      0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
     check(std::memcmp(wire, expected, sizeof(wire)) == 0, "header goes out in network order");
     check(sizeof(Channel::Packet) == sizeof(Channel::Header) + Channel::MTU,
           "a packet is its header followed by its data");
@@ -720,7 +725,7 @@ unsigned int lay_out(Ethernet::Frame *frame, Ethernet::Protocol ethertype, unsig
     frame->header.dst = Ethernet::Address::BROADCAST;
     frame->header.src = Ethernet::Address(0x02, 0x00, 0x00, 0x00, 0x00, 0x99);
     frame->header.prot = htons(ethertype);
-    Lone_Channel::Header header(from, to, sizeof(payload));
+    Lone_Channel::Header header(Ethernet::Address::BROADCAST, from, to, sizeof(payload));
     std::memcpy(frame->payload, &header, sizeof(header));
     std::memcpy(frame->payload + sizeof(header), &payload, sizeof(payload));
     return sizeof(Ethernet::Header) + sizeof(header) + sizeof(payload);
@@ -1225,6 +1230,202 @@ void private_memory_does_not_cross_a_process_boundary() {
 }
 
 // ---------------------------------------------------------------------------
+// The local bus, between real processes. Each test forks the components it
+// needs; a child reports through its exit status, since its checks run in a copy
+// of this process. alarm() bounds a child that would otherwise wait forever, so
+// a broken bus fails the build instead of hanging it.
+
+struct Numbered {
+    std::uint8_t producer;
+    std::uint32_t seq;
+    std::uint8_t filler[1400];
+} __attribute__((packed));
+
+Numbered numbered(std::uint8_t producer, std::uint32_t seq) {
+    Numbered frame;
+    frame.producer = producer;
+    frame.seq = seq;
+    std::memset(frame.filler, static_cast<int>(producer * 31 + seq), sizeof(frame.filler));
+    return frame;
+}
+
+bool intact(const Numbered &frame) {
+    for (std::uint8_t byte : frame.filler) {
+        if (byte != static_cast<std::uint8_t>(frame.producer * 31 + frame.seq)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// One bus per test, so a test that fails and leaves its bus behind cannot hand a
+// stale one to the next.
+key_t bus_key(int test) {
+    return getpid() * 8 + test;
+}
+
+bool exited_cleanly(pid_t child) {
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool wait_for(int pipe_end, unsigned int count) {
+    char byte;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (read(pipe_end, &byte, 1) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Two components woken by the frames a third one sends, which only works if the
+// semaphores in the segment are shared between processes. Created private, the
+// post happens in the sender's futex and the readers never wake.
+void the_local_bus_carries_frames_between_processes() {
+    const key_t key = bus_key(1);
+    const unsigned int READERS = 2;
+    int ready[2];
+    check(pipe(ready) == 0, "a pipe for the readers to say they joined");
+
+    {
+        Local_Bus bus(key);
+        pid_t reader[READERS];
+        for (pid_t &child : reader) {
+            child = fork();
+            if (child == 0) {
+                alarm(10);
+                bool in_order = true;
+                {
+                    Local_Bus mine(key);
+                    in_order &= write(ready[1], "r", 1) == 1;
+                    for (std::uint32_t seq = 0; seq < Local_Bus::CAPACITY; ++seq) {
+                        mine.arrival().p();
+                        Numbered frame;
+                        in_order &= mine.consume(&frame) == sizeof(frame) && frame.seq == seq &&
+                                    intact(frame);
+                    }
+                }
+                _exit(in_order ? 0 : 1);
+            }
+        }
+        check(wait_for(ready[0], READERS), "both readers joined");
+
+        bool accepted = true;
+        for (std::uint32_t seq = 0; seq < Local_Bus::CAPACITY; ++seq) {
+            Numbered frame = numbered(0, seq);
+            accepted &= bus.produce(&frame, sizeof(frame));
+        }
+        check(accepted, "every frame fits while the readers keep up");
+        for (pid_t child : reader) {
+            check(exited_cleanly(child), "each reader woke for every frame and got them in order");
+        }
+    }
+
+    check(semget(key, 1, 0600) == -1 && shmget(key, 0, 0600) == -1,
+          "and the last one to leave removes the bus, so no run leaks it into the next");
+    close(ready[0]);
+    close(ready[1]);
+}
+
+// A reader that stops reading must not stall the sender. Its mailbox fills,
+// the next frame is refused, and the sender is told.
+void a_full_mailbox_refuses_the_frame_and_says_so() {
+    const key_t key = bus_key(2);
+    int ready[2];
+    int go[2];
+    check(pipe(ready) == 0 && pipe(go) == 0, "pipes to hold the reader back");
+
+    Local_Bus bus(key);
+    pid_t reader = fork();
+    if (reader == 0) {
+        alarm(10);
+        unsigned int count = 0;
+        bool in_order = true;
+        {
+            Local_Bus mine(key);
+            in_order &= write(ready[1], "r", 1) == 1 && wait_for(go[0], 1);
+            Numbered frame;
+            while (mine.consume(&frame) > 0) {
+                in_order &= frame.seq == count && intact(frame);
+                ++count;
+            }
+        }
+        _exit(in_order && count == Local_Bus::CAPACITY ? 0 : 1);
+    }
+    check(wait_for(ready[0], 1), "the reader joined");
+
+    bool accepted = true;
+    for (std::uint32_t seq = 0; seq < Local_Bus::CAPACITY; ++seq) {
+        Numbered frame = numbered(0, seq);
+        accepted &= bus.produce(&frame, sizeof(frame));
+    }
+    check(accepted, "a mailbox takes as many frames as it has slots");
+    Numbered extra = numbered(0, Local_Bus::CAPACITY);
+    check(!bus.produce(&extra, sizeof(extra)), "and refuses the next one, without waiting");
+
+    check(write(go[1], "g", 1) == 1, "the reader is let go");
+    check(exited_cleanly(reader), "which finds exactly what fit, in order, and nothing else");
+    for (int end : {ready[0], ready[1], go[0], go[1]}) {
+        close(end);
+    }
+}
+
+// Several processes writing into one mailbox at the same moment. The lock
+// around head and tail is what keeps two of them from taking the same slot;
+// without it frames get overwritten and this count comes up short.
+void producers_in_parallel_do_not_corrupt_a_mailbox() {
+    const key_t key = bus_key(3);
+    const unsigned int PRODUCERS = 4;
+    const unsigned int EACH = Local_Bus::CAPACITY / PRODUCERS;
+    int ready[2];
+    int go[2];
+    check(pipe(ready) == 0 && pipe(go) == 0, "pipes to start the producers together");
+
+    Local_Bus bus(key);
+    pid_t producer[PRODUCERS];
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        producer[id] = fork();
+        if (producer[id] == 0) {
+            alarm(10);
+            bool accepted = true;
+            {
+                Local_Bus mine(key);
+                accepted &= write(ready[1], "r", 1) == 1 && wait_for(go[0], 1);
+                for (std::uint32_t seq = 0; seq < EACH; ++seq) {
+                    Numbered frame = numbered(static_cast<std::uint8_t>(id), seq);
+                    accepted &= mine.produce(&frame, sizeof(frame));
+                }
+            }
+            _exit(accepted ? 0 : 1);
+        }
+    }
+    check(wait_for(ready[0], PRODUCERS), "every producer joined");
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        check(write(go[1], "g", 1) == 1, "a producer is let go");
+    }
+    for (pid_t child : producer) {
+        check(exited_cleanly(child), "every producer had its frames accepted");
+    }
+
+    std::uint32_t next[PRODUCERS] = {};
+    unsigned int total = 0;
+    bool in_order = true;
+    Numbered frame;
+    while (bus.consume(&frame) > 0) {
+        in_order &= frame.producer < PRODUCERS && frame.seq == next[frame.producer]++ &&
+                    intact(frame);
+        ++total;
+    }
+    check(total == PRODUCERS * EACH, "every frame written arrives, none lost to a race");
+    check(in_order, "each one whole, and in the order its producer wrote them");
+    for (int end : {ready[0], ready[1], go[0], go[1]}) {
+        close(end);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A component publishes on one thread while answering on another, so its
 // end-point is shared. This is that, under contention.
 typedef Bus_NIC<0x14> Busy_NIC;
@@ -1327,6 +1528,7 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
 
     Lone_Channel::Header header;
     std::memcpy(&header, wire.data() + sizeof(Ethernet::Header), sizeof(header));
+    check(header.host() == Ethernet::Address::BROADCAST, "the packet is for every vehicle");
     check(header.from() == PORT_A, "the packet says which port asked");
     check(header.to() == Lone_Channel::PORT_ANY, "and that it is addressed to every port");
     check(header.size() == sizeof(reading), "and how many bytes of payload it carries");
@@ -1335,6 +1537,76 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
           "with the payload the application handed over, unchanged");
 
     nic.stop();
+}
+
+// The table in protocol.h, one row at a time. One host sends, in this order, to
+// one component of the second host, to one of its own components, to that role
+// on every host, and finally to everyone. Each host's inbox is first in first
+// out, so the order a receiver sees tells what reached it and what did not,
+// without waiting for something that should not arrive.
+void an_address_reaches_exactly_what_it_names() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+    Lone_NIC lone;
+    Lone_Channel channel_lone(&lone);
+    lone.start();
+
+    Two_Endpoint on_two(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+    Lone_Endpoint on_lone(&channel_lone, Lone_Channel::Address(lone.address(), PORT_B));
+
+    std::string heard_on_two;
+    std::string heard_on_lone;
+    Latch finished;
+    auto listen = [&finished](auto *end_point, std::string *heard) {
+        Message message;
+        while (end_point->receive(&message)) {
+            char letter = *static_cast<const char *>(message.data());
+            heard->push_back(letter);
+            if (letter == 'E') {
+                finished.arrive();
+                return;
+            }
+        }
+    };
+    std::thread reader_two(listen, &on_two, &heard_on_two);
+    std::thread reader_lone(listen, &on_lone, &heard_on_lone);
+
+    const One_Channel::Address from(one.address(), PORT_A);
+    auto send = [&](const One_Channel::Address &to, char letter) {
+        check(One_Channel::send(from, to, &letter, 1) == 1, "the protocol sends");
+        return Test_Bus::last();
+    };
+    auto link_destination = [](const std::vector<unsigned char> &wire) {
+        Ethernet::Header header;
+        std::memcpy(&header, wire.data(), sizeof(header));
+        return header.dst;
+    };
+
+    std::vector<unsigned char> unicast =
+            send(One_Channel::Address(two.address(), PORT_B), 'U');
+    check(link_destination(unicast) == Ethernet::Address::BROADCAST,
+          "a frame for one other vehicle still goes out as a link-layer broadcast");
+    std::vector<unsigned char> inside = send(One_Channel::Address(one.address(), PORT_B), 'I');
+    check(link_destination(inside) == one.address(),
+          "a frame for this vehicle carries our own MAC, which keeps it off the wire");
+    send(One_Channel::Address(Ethernet::Address::BROADCAST, PORT_B), 'M');
+    send(One_Channel::Address::BROADCAST, 'E');
+
+    check(finished.reached(2), "both receivers got the closing broadcast");
+    on_two.stop();
+    on_lone.stop();
+    reader_two.join();
+    reader_lone.join();
+    check(heard_on_two == "UME", "the second host gets its unicast, the multicast and the broadcast");
+    check(heard_on_lone == "ME", "the third gets neither the unicast nor the local frame");
+
+    one.stop();
+    two.stop();
+    lone.stop();
 }
 
 // Leaving is one way only, and has to leave nothing behind: no buffer held by a
@@ -1420,7 +1692,11 @@ void a_received_message_reports_its_origin() {
 }  // namespace
 
 int main() {
-    private_memory_does_not_cross_a_process_boundary();  // forks, so before any thread exists
+    // These fork, so they run before any thread exists.
+    private_memory_does_not_cross_a_process_boundary();
+    the_local_bus_carries_frames_between_processes();
+    a_full_mailbox_refuses_the_frame_and_says_so();
+    producers_in_parallel_do_not_corrupt_a_mailbox();
     ethernet_layout();
     protocol_addressing();
     protocol_header_is_network_order();
@@ -1442,6 +1718,7 @@ int main() {
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
     a_received_message_reports_its_origin();
+    an_address_reaches_exactly_what_it_names();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

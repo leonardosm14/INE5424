@@ -1,6 +1,6 @@
 /**
  * vehicle.h
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * The vehicle: one QEMU VM, and the process that forks a child per component.
  * The fork comes before any component builds its stack, so each child opens its

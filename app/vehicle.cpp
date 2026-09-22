@@ -1,6 +1,6 @@
 /**
  * vehicle.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * Copyright (c) 2026. All rights reserved.
  */
