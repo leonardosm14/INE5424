@@ -1,0 +1,39 @@
+@startuml
+!include _cls.iuml
+left to right direction
+skinparam nodesep 30
+skinparam ranksep 40
+
+class "Buffer<T>" as B <<plain>> {
+  - _frame : T
+  - _size : unsigned int
+  - _holders : unsigned int
+  - _mutex : Semaphore
+  + frame() : T*
+  + busy() / take()
+  + hold(extra)
+  + release() : unsigned int
+}
+class Statistics <<plain>> {
+  + tx_packets / tx_bytes / tx_errors
+  + rx_packets / rx_bytes
+  + rx_dropped / rx_errors
+  - _mutex : Semaphore
+  + tx_ok / tx_fail
+  + rx_ok / rx_fail / rx_drop
+}
+class Message <<plain>> {
+  + MAX_SIZE = Traits<Message>::MAX_SIZE
+  - _origin : {paddr, port}
+  - _size : unsigned int
+  - _data : unsigned char[MAX_SIZE]
+  + data() : void*
+  + size() / size(n)
+}
+class "NIC<Engine>" as N <<nic>>
+class "Communicator<Channel>" as CO <<comm>>
+
+N  "1" *-- "BUFFER_SIZE" B
+N  "1" *-- "1" Statistics
+CO ..> Message
+@enduml

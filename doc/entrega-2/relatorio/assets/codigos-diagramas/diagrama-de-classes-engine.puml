@@ -1,0 +1,41 @@
+@startuml
+!include _cls.iuml
+left to right direction
+skinparam nodesep 30
+skinparam ranksep 40
+
+class "NIC<Shared_Engine>" as N <<nic>>
+
+class Shared_Engine <<engine>> {
+  - _bus : Local_Bus
+  - _address : Ethernet::Address
+  # send(frame, size) : int
+  # receive(frame, size) : int
+  # address() / wait_event() / signal_event()
+}
+class Local_Bus <<engine>> {
+  + MEMBERS = 8 · CAPACITY = 64
+  - _registry : semáforo System V
+  - _shared : Shared* (shmat)
+  + produce(frame, size) : bool
+  + consume(frame) : int
+  + arrival() : Semaphore&
+}
+class "Gateway<Wire>" as G <<proto>> {
+  - _bus : Local_Bus
+  - _wire : Wire
+  - _thread : std::thread
+  - forward()
+}
+class Engine <<nic>> {
+  - _socket : int
+  + Engine(arrival)
+  + send / receive / address
+  - {static} handle_sigio(sig)
+}
+
+N ..|> Shared_Engine : privado
+Shared_Engine *-- Local_Bus
+G *-- Local_Bus
+G *-- Engine : Wire = Engine
+@enduml

@@ -20,13 +20,15 @@
 // way this project uses them: the counts stay in the tens, nowhere near
 // SEM_VALUE_MAX, and every semaphore lives for the whole run.
 //
-// pshared is 0 because everything synchronised here lives in one process: the
-// NIC's receive thread against the application's threads. Nothing is shared
-// across processes; between them the medium is the Ethernet bus.
+// Most of these synchronise threads of one process, the NIC's receive thread
+// against the application's, and are private to it. The ones in the local bus
+// synchronise the processes of a vehicle, so they are created shared and live
+// inside the shared segment, where every process that maps it reaches the same
+// counter.
 class Semaphore {
  public:
-    explicit Semaphore(unsigned int value = 0) {
-        sem_init(&_semaphore, 0, value);
+    explicit Semaphore(unsigned int value = 0, bool between_processes = false) {
+        sem_init(&_semaphore, between_processes ? 1 : 0, value);
     }
 
     ~Semaphore() {
@@ -41,6 +43,11 @@ class Semaphore {
     void p() {
         while (sem_wait(&_semaphore) == -1 && errno == EINTR) {
         }
+    }
+
+    // Takes a unit only if one is there, for a caller that must not block.
+    bool try_p() {
+        return sem_trywait(&_semaphore) == 0;
     }
 
     void v() {

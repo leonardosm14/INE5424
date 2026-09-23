@@ -1,0 +1,82 @@
+@startuml
+!include _cls.iuml
+skinparam nodesep 24
+skinparam ranksep 36
+
+class Vehicle <<app>> {
+  - _id : unsigned int
+  - _messages : unsigned int
+  + Vehicle(id, messages)
+  + run() : int
+  - run_component(index) : int
+  - announce() : unsigned int
+  run() sobe o Vehicle_Gateway
+}
+class Sensor <<app>> {
+  # react(payload) «override»
+  # report_latency() «override»
+}
+class Powertrain <<app>> {
+  (herda Component)
+}
+class ECU <<app>> {
+  # react(payload) «override»
+}
+class Actuator <<app>> {
+  (herda Component)
+}
+class Fusor <<app>> {
+  (herda Component)
+}
+class Component <<app>> {
+  - _endpoint : Endpoint
+  - _role : const char*
+  - _port : Role
+  - _vehicle : unsigned int
+  + Component(role, port, vehicle)
+  + run(messages)
+  # produce() : int32_t «puro»
+  # react(payload) «virtual»
+  # send(payload) : bool
+  # report_latency() «virtual»
+  - publish() / serve() / report()
+}
+class Payload <<plain>> {
+  + kind, vehicle, origin : uint8_t
+  + port : uint16_t · seq : uint32_t
+  + value : int32_t · stamp : uint64_t
+}
+class Message <<plain>> {
+  + MAX_SIZE = Traits<Message>::MAX_SIZE
+  + origin() : {paddr, port}
+  + data() : void* · size() / size(n)
+}
+class "Endpoint" as EP <<comm>>
+class "Vehicle_Gateway" as VG <<proto>>
+
+together {
+  class Sensor
+  class Powertrain
+  class ECU
+  class Actuator
+  class Fusor
+}
+Sensor     -[hidden]r- Powertrain
+Powertrain -[hidden]r- ECU
+ECU        -[hidden]r- Actuator
+Actuator   -[hidden]r- Fusor
+
+Vehicle ..> Component : fork, um processo\npor componente
+Vehicle *-- VG : sobe depois do fork
+Vehicle ..> EP : o veículo também é agente
+
+Sensor     --|> Component
+Powertrain --|> Component
+ECU        --|> Component
+Actuator   --|> Component
+Fusor      --|> Component
+
+Component "1" *-- "1" EP
+Component ..> Payload
+Component ..> Message
+@enduml

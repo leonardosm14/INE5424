@@ -1,64 +1,31 @@
 @startuml
 !include _seq.iuml
 
-' Ordem física do caminho: o kernel fala com a Engine, a Engine com a thread
-' da NIC, e a thread com o Protocol. O tratador fica ao lado do kernel porque
-' é ele quem o dispara.
-participant "kernel do guest"             as K #64748B
-participant "tratador de SIGIO"           as H #64748B
-participant "Engine"                      as E #059669
-participant "thread de recepção\nda NIC"  as N #0D9488
-participant "Channel\n«Protocol»"         as P #0E7490
+participant "kernel"              as K #64748B
+participant "tratador\nde SIGIO"  as H #64748B
+participant "gateway"             as G #0E7490
+participant "Shared_Engine\ndo componente" as E #059669
+participant "thread\nda NIC"      as N #0D9488
+participant "Channel\n«Protocol»" as P #0E7490
 
-K -> K : chega um quadro de ethertype 0x88B5
-note over K
-  o socket foi ligado a esse ethertype no bind, então o
-  kernel descarta todo o resto — o IPv6 do próprio guest
-  incluído — antes de acordar o processo
+K -> H : SIGIO: chegou quadro\ndo ethertype 0x88B5
+H -> G : arrival.v()
+note over H
+  só sem_post,
+  com errno salvo
 end note
 
-K -> H : SIGIO
-note over K, H
-  o socket está em O_ASYNC e o dono é este processo,
-  posto por fcntl(F_SETOWN, getpid())
-end note
-
-H -> N : arrival.v()
-note over H, E
-  o tratador salva errno, dá um V e restaura errno.
-  sem_post é a única primitiva de sincronização que
-  signal-safety(7) permite dentro de um tratador
-end note
-
-N -> N : wait_event() retorna: arrival.p()
-
-group drain(), repete até a fila esvaziar
-  N -> N : allocate_buffer(SEND_BUFFERS, BUFFER_SIZE)
-  note over N
-    metade de recepção do pool. Sem vaga, marca _pool_exhausted,
-    tenta outra vez e desiste: o quadro fica no socket, nada se perde
-  end note
-
-  N -> E : receive(buf->frame(), sizeof(Frame))
-  E -> K : recvfrom(MSG_DONTWAIT)
-  K --> E : bytes, ou EAGAIN se o socket está vazio
-  note over E
-    o quadro cujo src é o nosso próprio MAC é descartado aqui:
-    o barramento multicast do QEMU devolve o broadcast a quem o enviou
-  end note
-  E --> N : received (0 = vazio, −1 = falha)
-
-  N -> N : buf->size(received), rx_ok(received)
-  N -> P : Observed::notify(ethertype, Buffer*)
-  note over N, P
-    par condicional, síncrono: roda na thread da NIC. Sem observador
-    para aquele ethertype, a NIC conta rx_drop() e devolve o buffer
-  end note
+group o gateway esvazia o socket
+  G -> K : recvfrom(MSG_DONTWAIT)
+  K --> G : quadro, ou EAGAIN
+  G -> E : produce: na caixa\nde cada processo
 end
 
-P -> P : update()
-note over N, P
-  lê a porta de destino do cabeçalho do protocolo.
-  Segue no diagrama de recepção assíncrona 2
-end note
+E -> N : arrival.v()
+group drain(), até a caixa esvaziar
+  N -> E : receive()
+  E --> N : quadro, ou 0
+  N -> P : notify(ethertype, Buffer*)
+end
+P -> P : update(),\nna recepção 2
 @enduml

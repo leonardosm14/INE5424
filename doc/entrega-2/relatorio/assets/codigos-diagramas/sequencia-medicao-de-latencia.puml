@@ -21,8 +21,10 @@ end note
 
 EC -> C : KIND_REPLY, origin = 1, seq = N, vehicle = k
 note over EC
-  ECU::react só responde a KIND_DATA
-  vindo da porta do sensor
+  ECU::react responde a KIND_DATA vindo da
+  porta do sensor. A resposta do ECU da própria
+  VM 1 fica fora desta conta: ela vem pela
+  memória compartilhada e é medida pelo sensor
 end note
 note over C
   t1 = carimbo de CADA resposta.

@@ -3,18 +3,19 @@
 skinparam nodesep 22
 skinparam ranksep 30
 
-class "Local_Bus\n(segmento System V)" as LB <<engine>> {
-  + ready
-  + registry : sem_t
-  + mailbox[LOCAL_PARTICIPANTS]
+class "Shared\n(segmento System V)" as SH <<engine>> {
+  + joined / present
+  + mailbox[MEMBERS]
 }
 
 class "Mailbox\n(uma por processo)" as MB <<nic>> {
-  + owner : pid_t
-  + free / used / lock : sem_t
-  + event : sem_t
+  + member : bool
+  + free : Semaphore(CAPACITY)
+  + used : Semaphore(0)
+  + lock : Semaphore(1)
+  + arrival : Semaphore(0)
   + head / tail
-  + ring[LOCAL_CAPACITY]
+  + ring[CAPACITY]
 }
 
 class "Slot" as SL <<comm>> {
@@ -22,12 +23,7 @@ class "Slot" as SL <<comm>> {
   + frame[]
 }
 
-LB *-- MB
+SH *-- MB
 MB *-- SL
 
-note bottom of MB
-  Produtor-consumidor clássico: vários produtores escrevem, um único
-  consumidor (o dono) lê. free conta as vagas, used conta os cheios e
-  lock protege head/tail. Semáforos POSIX pshared, tocáveis no tratador.
-end note
 @enduml

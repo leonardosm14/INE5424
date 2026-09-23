@@ -1,0 +1,25 @@
+@startuml
+!include _seq.iuml
+
+participant "processo\ndo veículo" as V #4338CA
+participant "componentes" as C #0D9488
+participant "Gateway" as G #0E7490
+participant "Engine\n(raw socket)" as E #059669
+
+V -> C : fork(), um por componente
+V -> G : Gateway(), só depois do fork
+G -> G : entra no barramento
+G -> E : Engine(&arrival):\nsocket, bind, SIGIO, O_ASYNC
+G -> G : thread forward()
+V -> V : announce(), com a sua pilha
+V -> C : waitpid() de cada um
+note over V, G
+  o gateway é o caminho dos componentes
+  até os outros veículos: só cai depois
+  que o último terminou
+end note
+V -> G : ~Gateway
+G -> G : para a thread e a reúne
+G -> E : ~Engine: tira O_ASYNC,\nSIGIO ignorado, close
+G -> G : sai do barramento
+@enduml

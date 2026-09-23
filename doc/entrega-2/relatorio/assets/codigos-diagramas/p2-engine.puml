@@ -1,28 +1,22 @@
 @startuml
 !include _cls.iuml
-skinparam nodesep 22
-skinparam ranksep 30
+skinparam nodesep 30
+skinparam ranksep 36
 
-class "Componentes / Veículo" as APP <<app>>
-class "NIC · Protocol · Communicator" as STK <<proto>>
+class "componente\nNIC<Shared_Engine>" as C1 <<app>>
+class "componente\nNIC<Shared_Engine>" as C2 <<app>>
+class "barramento\nmemória compartilhada" as B <<comm>>
+class "gateway do veículo\nGateway<Engine>" as G <<proto>>
+class "raw socket\noutros veículos" as S <<nic>>
 
-class "Engine" as E <<engine>> {
-  + send() / receive()
-  + address()
-  + wait_event() / signal_event()
-  - produce_local() / consume_local()
-}
+C1 --> B
+C2 --> B
+G --> B
+G --> S
 
-class "raw socket AF_PACKET\ncomunicação entre VMs" as SOCK <<nic>>
-class "memória compartilhada System V\ncomunicação dentro da VM" as SHM <<comm>>
-
-APP --> STK
-STK --> E
-E --> SOCK
-E --> SHM
-
-note bottom of E
-  Toda a diferenciação de meio fica na Engine. NIC, Protocol e
-  Communicator não sabem por onde o quadro saiu nem por onde chegou.
+note right of G
+  do barramento para o fio: tudo,
+  menos o que é para o próprio MAC;
+  do fio para o barramento: tudo
 end note
 @enduml

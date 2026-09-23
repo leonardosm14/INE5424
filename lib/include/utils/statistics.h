@@ -21,9 +21,9 @@ class Statistics {
     unsigned int rx_packets = 0;
     unsigned int rx_bytes = 0;
     // Frames that arrived with an ethertype no protocol had registered for. A
-    // frame that found no free buffer is not counted here: it stays in the socket.
+    // frame that found no free buffer is not counted here: it stays in the Engine.
     unsigned int rx_dropped = 0;
-    // Reads that failed on the socket, as opposed to finding it empty. The
+    // Reads the Engine reported as failed, as opposed to finding nothing. The
     // receive thread has no way to report a fault upwards, so it counts it here.
     unsigned int rx_errors = 0;
 

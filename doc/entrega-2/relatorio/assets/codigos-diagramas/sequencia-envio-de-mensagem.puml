@@ -5,13 +5,10 @@ participant "Component"                as APP #4338CA
 participant "Endpoint\n«Communicator»" as CO  #4F46E5
 participant "Channel\n«Protocol»"      as P   #0E7490
 participant "NIC"                      as N   #0D9488
-participant "Engine"                   as E   #059669
-participant "kernel do guest"          as K   #64748B
-
 APP -> CO : send(&message)
 note over APP, CO
-  Message carrega os 13 bytes do Payload.
-  A biblioteca não olha dentro: M = {.*}
+  Message carrega os 21 bytes do Payload.
+  A biblioteca não olha dentro do payload
 end note
 
 CO -> P : send(_address, BROADCAST, data(), size())
@@ -20,32 +17,23 @@ note over CO
   quem age é decidido acima, nunca pela rede
 end note
 
-P -> N : alloc(to.paddr(), PROTO, sizeof(Header) + size)
+P -> N : alloc(BROADCAST, PROTO, sizeof(Header) + size)
 note over P
-  size > MTU devolve −1 antes de tocar no pool
+  size > MTU devolve −1 antes de tocar no pool.
+  O MAC de destino é sempre broadcast, exceto quando
+  o destino lógico é este veículo: aí vai o MAC próprio
 end note
 N -> N : allocate_buffer(0, SEND_BUFFERS)
 N --> P : Buffer* da metade de envio do pool
-note over N
-  pool fixo de BUFFER_SIZE quadros, dividido em duas
-  metades. Sem alocação dinâmica no caminho de dados.
-  Sem buffer livre: tx_fail() e nullptr
-end note
 
-P -> P : Header(from.port(), to.port(), size)\nsobre o payload do quadro, dados logo depois
+P -> P : Header(to.paddr(),\nfrom, to, size)\ne os dados
 P -> N : send(Buffer*)
-N -> E : send(buf->frame(), buf->size())
-E -> K : sendto(AF_PACKET/SOCK_RAW, dst do cabeçalho)
-K --> E : bytes escritos
-E --> N : sent
-N -> N : tx_ok(sent), ou tx_fail() se sent <= 0
-N --> P : sent
-
-P -> N : free(Buffer*)
 note over N
-  release() chega a zero: a vaga volta ao pool
+  segue no diagrama seguinte: da NIC ao fio
 end note
 
+N --> P : sent, depois de tx_ok ou tx_fail
+P -> N : free(Buffer*)
 P --> CO : size, ou −1 se sent <= 0
 CO --> APP : true se o retorno for > 0
 @enduml

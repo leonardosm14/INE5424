@@ -3,9 +3,10 @@
  * INE5424
  *
  * The library's entry point, and the only header an application includes. It
- * assembles the stack, Communicator over Protocol over NIC over Engine, and
- * hands out the channel, so no application ever names a layer below its own
- * end-point.
+ * assembles the stack, Communicator over Protocol over NIC over Shared_Engine,
+ * and hands out the channel, so no application ever names a layer below its own
+ * end-point. It also names the gateway, which the vehicle runs to connect its
+ * components to the other vehicles.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -15,15 +16,17 @@
 
 #include "lib/include/communicator.h"
 #include "lib/include/engine.h"
+#include "lib/include/gateway.h"
 #include "lib/include/message.h"
 #include "lib/include/nic.h"
 #include "lib/include/protocol.h"
+#include "lib/include/shared_engine.h"
 
 // NIC and Protocol have protected constructors, so a stack is built by
 // specialising them rather than by instantiating them directly. This is the
 // library's own specialisation, so re-exposing the NIC's start() costs nothing.
 // The unit tests specialise them too, which is how they reach the layers.
-class Network_Interface : public NIC<Engine> {
+class Network_Interface : public NIC<Shared_Engine> {
  public:
     using NIC::start;  // protected in NIC, public here
     using NIC::stop;
@@ -36,6 +39,7 @@ class Channel : public Protocol<Network_Interface> {
 };
 
 typedef Communicator<Channel> Endpoint;
+typedef Gateway<Engine> Vehicle_Gateway;
 typedef Channel::Address Address;
 typedef Channel::Port Port;
 

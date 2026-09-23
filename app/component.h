@@ -1,11 +1,11 @@
 /**
  * component.h
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * A component of a vehicle: sensor, powertrain, ECU, actuator or fusor, each a
  * POSIX process with its own end-point. They all publish a reading on a period.
- * The ECU also answers the sensor readings of other vehicles, and that
- * question/answer pair is what the latency measurement is taken from.
+ * The ECU also answers every sensor reading, its own vehicle's included, and
+ * those question/answer pairs are what both latency measurements come from.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <random>
+#include <vector>
 
 #include "lib/include/stack.h"
 
@@ -33,8 +34,11 @@ enum Role : Port {
     ROLE_FUSOR = 5
 };
 
-// The library sees this as opaque bytes, since a message is M = {.*} at this
-// stage. Saying who sent what is the application's job, and it rides in here.
+// The payload of M = {origin, payload}: opaque bytes to the library. The vehicle
+// and port in it are the application's own record of who sent a reading, which
+// the capture analysis reads straight off the wire. The stamp is taken from the
+// sender's CLOCK_MONOTONIC and an answer carries it back unchanged, so the
+// sender can time the round trip without keeping anything between its threads.
 // Multibyte fields are in network order.
 struct Payload {
     std::uint8_t kind;
@@ -43,11 +47,12 @@ struct Payload {
     std::uint16_t port;
     std::uint32_t seq;
     std::int32_t value;
+    std::uint64_t stamp;
 } __attribute__((packed));
 
 // This one is a plain aggregate, unlike the library's frame layouts, so packed
 // really does apply. The assertion is what proves it did.
-static_assert(sizeof(Payload) == 13, "the payload goes to the wire without padding");
+static_assert(sizeof(Payload) == 21, "the payload goes to the wire without padding");
 
 enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2, KIND_HELLO = 3 };
 
@@ -64,9 +69,10 @@ const Port PORT_VEHICLE = ROLE_FUSOR + 1;
 const long PERIOD_NS = 1000L * 1000 * 1000;
 
 // An absolute deadline does not drift the way sleeping for an interval does,
-// and a signal costs it nothing, which matters here because SIGIO arrives on
-// every frame: the deadline is unchanged on the way back in, and that is what
-// the EINTR loop in wait_until() counts on. Both periodic agents use these.
+// and a signal costs it nothing, which matters in the vehicle's process, where
+// the gateway catches SIGIO on every frame from the wire: the deadline is
+// unchanged on the way back in, and that is what the EINTR loop in wait_until()
+// counts on. Both periodic agents use these.
 void advance(timespec *deadline, long nanoseconds);
 void wait_until(const timespec &deadline);
 
@@ -83,9 +89,14 @@ class Component {
  protected:
     virtual std::int32_t produce() = 0;
 
-    // What this role does with a message from another vehicle. Most only
-    // listen; the one that answers overrides this.
+    // What this role does with a message it hears. Most only listen; the ones
+    // that answer or time an answer override this.
     virtual void react(const Payload &) {
+    }
+
+    // Printed after the run, never during it, so it costs the measurement
+    // nothing.
+    virtual void report_latency() const {
     }
 
     bool send(const Payload &payload);
@@ -106,7 +117,7 @@ class Component {
     void serve();
     void report() const;
 
-    // What was heard from one remote component. The span of sequence numbers
+    // What was heard from one other component. The span of sequence numbers
     // sits next to the count because a late start and a lost reading look alike
     // in a total: booting late moves `first`, a loss leaves a hole.
     struct Source {
@@ -122,10 +133,17 @@ class Component {
     Endpoint _endpoint;
     unsigned int _sent;
     unsigned int _received;
+    // Messages whose origin, as the library delivered it, names a different
+    // port than the one the sender wrote in the payload. The fleet fails unless
+    // this ends at zero: it is how M = {origin, payload} gets checked end to end.
+    unsigned int _wrong_origin;
     std::uint32_t _peers;
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };
 
+// The sensor times the answer of its own vehicle's ECU, which travels through
+// shared memory both ways. Both ends read the same clock, so that round trip is
+// measured here; the one between vehicles comes from the captures.
 class Sensor : public Component {
  public:
     explicit Sensor(unsigned int vehicle) : Component("sensor", ROLE_SENSOR, vehicle) {
@@ -135,6 +153,17 @@ class Sensor : public Component {
     std::int32_t produce() override {
         return random(-40, 120);  // celsius
     }
+
+    void react(const Payload &data) override;
+    void report_latency() const override;
+
+ private:
+    struct Sample {
+        std::uint32_t seq;
+        std::int64_t nanoseconds;
+    };
+
+    std::vector<Sample> _local;
 };
 
 class Powertrain : public Component {
@@ -148,9 +177,9 @@ class Powertrain : public Component {
     }
 };
 
-// The ECU answers the sensor readings of the other vehicles. The capture
-// analysis pairs each reading with the answer carrying the same sequence number,
-// and the gap between them is the round-trip latency.
+// The ECU answers every sensor reading. The capture analysis pairs a reading with
+// the answers of the other vehicles' ECUs, and the sensor itself times the one
+// from its own vehicle.
 class ECU : public Component {
  public:
     explicit ECU(unsigned int vehicle) : Component("ecu", ROLE_ECU, vehicle) {

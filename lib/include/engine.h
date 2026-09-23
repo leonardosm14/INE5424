@@ -2,10 +2,13 @@
  * engine.h
  * INE5424
  *
- * Transport for the NIC. Between VMs it is an AF_PACKET raw socket carrying
- * whole Ethernet frames; between processes of the same VM it is a shared-memory
- * producer/consumer bus. Both feed the same arrival event, so the NIC above
- * does not know which medium a frame came from.
+ * The raw socket between vehicles: an AF_PACKET socket carrying whole Ethernet
+ * frames, plus the arrival notification. The kernel raises SIGIO when a frame
+ * of our ethertype shows up, and the handler posts the semaphore it was given
+ * and does nothing else. Only the vehicle's gateway holds one, and uses it
+ * directly: in the first stage it was the Engine under the NIC, and now the NIC
+ * runs on Shared_Engine, so it takes the semaphore to post instead of keeping
+ * one of its own.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -14,39 +17,31 @@
 #define ENGINE_H_
 
 #include "lib/include/ethernet.h"
+#include "lib/include/utils/semaphore.h"
 
 class Engine {
- protected:
-    Engine();
+ public:
+    // SIGIO posts `arrival`, so whoever waits on it wakes for the wire too.
+    explicit Engine(Semaphore *arrival);
     ~Engine();
+
+    Engine(const Engine &) = delete;
+    Engine &operator=(const Engine &) = delete;
 
     int send(const void *frame, unsigned int size);
 
-    // Size of the next frame from a peer, 0 when both media are empty, -1 when
-    // the socket failed. Frames this host sent are dropped here.
+    // Size of the next frame from another vehicle, 0 when the socket is empty,
+    // -1 when it failed. Frames this vehicle sent are dropped here.
     int receive(void *frame, unsigned int size);
 
     const Ethernet::Address &address() const;
 
-    void wait_event();
-    void signal_event();
-
  private:
-    struct Local_Bus;
-
     static void handle_sigio(int sig);
-
-    void open_local_bus();
-    void close_local_bus();
-    int produce_local(const void *frame, unsigned int size);
-    int consume_local(void *frame, unsigned int size);
 
     int _socket;
     int _ifindex;
     Ethernet::Address _address;
-    int _shm;
-    Local_Bus *_bus;
-    unsigned int _slot;
 };
 
 #endif  // ENGINE_H_

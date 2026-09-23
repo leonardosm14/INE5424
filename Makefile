@@ -37,7 +37,7 @@ all: test
 test: $(UNIT_TESTS) $(IMAGE) $(ANALYZER)
 	./$(UNIT_TESTS)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
-	./$(ANALYZER) $(LOGS)/vm*.pcap
+	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/local.txt
 
 app: $(APP)
 image: $(IMAGE)
@@ -46,7 +46,7 @@ fleet: $(IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
 
 latency: $(ANALYZER)
-	./$(ANALYZER) $(LOGS)/vm*.pcap
+	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/local.txt
 
 # Lib
 $(BUILD)/lib/%.o: lib/source/%.cpp $(LIB_HEADERS)

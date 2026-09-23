@@ -1,6 +1,6 @@
 /**
  * component.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -8,6 +8,7 @@
 #include "app/component.h"
 
 #include <arpa/inet.h>
+#include <endian.h>
 #include <time.h>
 
 #include <cerrno>
@@ -36,6 +37,12 @@ std::int32_t to_network(std::int32_t value) {
     return static_cast<std::int32_t>(htonl(static_cast<std::uint32_t>(value)));
 }
 
+std::int64_t monotonic_ns() {
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 * 1000 * 1000 + now.tv_nsec;
+}
+
 }  // namespace
 
 Component::Component(const char *role, Role port, unsigned int vehicle)
@@ -46,6 +53,7 @@ Component::Component(const char *role, Role port, unsigned int vehicle)
           _endpoint(channel(), local(port)),
           _sent(0),
           _received(0),
+          _wrong_origin(0),
           _peers(0),
           _heard{} {
 }
@@ -58,6 +66,7 @@ void Component::run(unsigned int messages) {
     publisher.join();
 
     report();
+    report_latency();
 }
 
 // Five components share one serial console, so a report goes out as one line in
@@ -98,7 +107,7 @@ void Component::report() const {
             // there. Boot skew cannot explain a hole, it only moves the first
             // one. This compares counts, so a duplicate would hide a loss; the
             // only frame that ever comes back twice is our own echo, and the
-            // Engine drops that one by source address.
+            // library drops that one by source address.
             unsigned int span = source.last - source.first + 1;
             if (span > source.count) {
                 gaps += span - source.count;
@@ -107,8 +116,9 @@ void Component::report() const {
     }
 
     std::printf("RESULT vm=%u port=%u role=%s sent=%u received=%u sources=%u scarcest=%u gaps=%u "
-                "peers=%s\n",
-                _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, peers);
+                "wrong_origin=%u peers=%s\n",
+                _vehicle, _port, _role, _sent, _received, sources, scarcest, gaps, _wrong_origin,
+                peers);
 }
 
 void Component::publish(unsigned int messages) {
@@ -122,6 +132,7 @@ void Component::publish(unsigned int messages) {
         data.port = htons(_port);
         data.seq = htonl(seq);
         data.value = to_network(produce());
+        data.stamp = htobe64(static_cast<std::uint64_t>(monotonic_ns()));
 
         if (send(data)) {
             ++_sent;
@@ -145,6 +156,9 @@ void Component::serve() {
         std::memcpy(&data, message.data(), sizeof(data));
 
         ++_received;
+        if (message.origin().port != ntohs(data.port)) {
+            ++_wrong_origin;
+        }
         if (data.vehicle < 32) {
             _peers |= 1u << data.vehicle;
         }
@@ -178,6 +192,22 @@ void ECU::react(const Payload &data) {
     reply.origin = data.vehicle;
     reply.port = htons(port());
     reply.seq = data.seq;
+    reply.stamp = data.stamp;
 
     send(reply);
+}
+
+void Sensor::react(const Payload &data) {
+    if (data.kind != KIND_REPLY || data.origin != vehicle() || data.vehicle != vehicle()) {
+        return;
+    }
+    std::int64_t sent = static_cast<std::int64_t>(be64toh(data.stamp));
+    _local.push_back(Sample{ntohl(data.seq), monotonic_ns() - sent});
+}
+
+void Sensor::report_latency() const {
+    for (const Sample &sample : _local) {
+        std::printf("LOCAL vm=%u seq=%u rtt_ns=%lld\n", vehicle(), sample.seq,
+                    static_cast<long long>(sample.nanoseconds));
+    }
 }

@@ -68,9 +68,9 @@ class Ordered_List {
     unsigned int _size;
 };
 
-// Single producer, single consumer ring. The receive thread inserts and the
-// application thread removes; a semaphore guards _head/_tail themselves, since
-// each side reads the index the other side writes.
+// A bounded ring. The receive thread inserts and application threads remove;
+// a semaphore held as a mutex guards _head and _tail, since each side reads the
+// index the other side writes.
 template <typename T, unsigned int MAX>
 class List {
  public:

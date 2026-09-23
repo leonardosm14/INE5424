@@ -1,0 +1,16 @@
+@startuml
+!include _seq.iuml
+
+participant "primeiro\nprocesso" as A #059669
+participant "semáforo\nSystem V" as K #64748B
+participant "segmento" as G #0E7490
+participant "outro\nprocesso" as O #0D9488
+
+A -> K : semget(EXCL): cria, vale 0
+O -> K : semop(−1): espera
+A -> G : shmget, shmat,\nconstrói as caixas
+A -> K : semop(+1)
+K --> O : libera
+O -> G : shmat, pega\na próxima caixa
+O -> K : semop(+1)
+@enduml
