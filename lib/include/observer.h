@@ -195,9 +195,9 @@ class Concurrent_Observer {
         return _data.remove();
     }
 
-    // Wakes a thread blocked in updated(), which finds no data and can leave.
-    // Only the semaphore is touched: the queue has one producer, the notifying
-    // thread, and inserting here would race it.
+    // Wakes a thread blocked in updated(), which finds the queue empty, gets
+    // null from remove() and can leave. The null is the signal, so nothing has
+    // to be inserted: only the semaphore is touched.
     void stop() {
         _semaphore.v();
     }

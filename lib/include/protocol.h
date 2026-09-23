@@ -7,6 +7,20 @@
  * without looking anything up. It observes the NIC by ethertype, and the
  * communicators observe it by port.
  *
+ * What an address reaches, decided in send() and update():
+ *
+ *   {own MAC,   port}      one component of this vehicle, never on the wire
+ *   {own MAC,   PORT_ANY}  every component of this vehicle, never on the wire
+ *   {other MAC, port}      one component of another vehicle
+ *   {other MAC, PORT_ANY}  every component of another vehicle
+ *   {BROADCAST, port}      that role on every vehicle, this one included
+ *   {BROADCAST, PORT_ANY}  everyone
+ *
+ * On the wire the link-layer destination is always broadcast, so the vehicle a
+ * frame is for travels in the header, and update() drops what is not for us.
+ * Keeping a frame off the wire is the gateway's call, made from the link-layer
+ * destination: this host's own MAC means the frame stays in the vehicle.
+ *
  * The observed list is static, as the specification writes it. The NIC pointer
  * was made static to match, because the send/receive/attach/detach entry points
  * the specification declares are static and have to reach it; that is also why
@@ -83,18 +97,23 @@ class Protocol : private NIC::Observer {
         Port _port;
     };
 
-    // Both ports plus the payload length. The length travels instead of being
-    // derived from the frame size because a frame can carry more bytes than the
-    // payload: real Ethernet pads anything under 60 bytes, and the padding is
-    // indistinguishable from payload on the other side.
+    // The destination vehicle, both ports and the payload length. Only the
+    // destination's MAC is here: the sender's already travels as the Ethernet
+    // source. The length travels instead of being derived from the frame size
+    // because a frame can carry more bytes than the payload: real Ethernet pads
+    // anything under 60 bytes, and the padding is indistinguishable from
+    // payload on the other side.
     class Header {
      public:
-        Header() : _from(0), _to(0), _size(0) {
+        Header() : _host(), _from(0), _to(0), _size(0) {
         }
-        Header(Port from, Port to, unsigned short size)
-                : _from(htons(from)), _to(htons(to)), _size(htons(size)) {
+        Header(Physical_Address host, Port from, Port to, unsigned short size)
+                : _host(host), _from(htons(from)), _to(htons(to)), _size(htons(size)) {
         }
 
+        const Physical_Address &host() const {
+            return _host;
+        }
         Port from() const {
             return ntohs(_from);
         }
@@ -106,6 +125,7 @@ class Protocol : private NIC::Observer {
         }
 
      private:
+        Physical_Address _host;
         unsigned short _from;
         unsigned short _to;
         unsigned short _size;
@@ -134,7 +154,7 @@ class Protocol : private NIC::Observer {
 
     // send() and update() lay a Packet straight over the frame payload, so the
     // header has to come first with the data right behind it.
-    static_assert(sizeof(Header) == 6, "protocol header is three 16-bit fields");
+    static_assert(sizeof(Header) == 12, "protocol header is a MAC and three 16-bit fields");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "packet must be header plus data");
 
  protected:
@@ -149,15 +169,20 @@ class Protocol : private NIC::Observer {
     }
 
     static int send(Address from, Address to, const void *data, unsigned int size) {
+        // Checked here and not left to NIC::alloc: near 2^32, sizeof(Header) +
+        // size wraps around to a small number that alloc would accept, and the
+        // copy below would then run gigabytes past the buffer.
         if (size > MTU) {
             return -1;
         }
-        Buffer *buf = _nic->alloc(to.paddr(), PROTO, sizeof(Header) + size);
+        bool inside = to.paddr() == _nic->address();
+        Buffer *buf = _nic->alloc(inside ? _nic->address() : Physical_Address::BROADCAST, PROTO,
+                                  sizeof(Header) + size);
         if (buf == nullptr) {
             return -1;
         }
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
-        *packet->header() = Header(from.port(), to.port(), size);
+        *packet->header() = Header(to.paddr(), from.port(), to.port(), size);
         std::memcpy(packet->template data<unsigned char>(), data, size);
 
         int sent = _nic->send(buf);
@@ -171,11 +196,9 @@ class Protocol : private NIC::Observer {
         int unmarshalled = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
         _nic->free(buf);
 
-        if (unmarshalled < static_cast<int>(sizeof(Header))) {
-            return -1;
-        }
-        // A header claiming more payload than arrived is either a truncated
-        // frame or a peer that is not one of ours. Take what is really there
+        // update() only lets through frames holding both headers, so a header
+        // is always here. One claiming more payload than arrived is a truncated
+        // frame or a peer that is not one of ours: take what is really there
         // instead of reading past the buffer.
         unsigned int available = unmarshalled - sizeof(Header);
         unsigned int payload = packet.header()->size();
@@ -183,9 +206,7 @@ class Protocol : private NIC::Observer {
             payload = available;
         }
         std::memcpy(data, packet.template data<unsigned char>(), payload);
-        if (from != nullptr) {
-            *from = Address(src, packet.header()->from());
-        }
+        *from = Address(src, packet.header()->from());
         return payload;
     }
 
@@ -204,6 +225,11 @@ class Protocol : private NIC::Observer {
             return;
         }
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
+        const Physical_Address &host = packet->header()->host();
+        if (host != Physical_Address::BROADCAST && host != _nic->address()) {
+            _nic->free(buf);
+            return;
+        }
         Port to = packet->header()->to();
 
         // Whoever takes the buffer releases it, and one nobody takes goes

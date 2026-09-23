@@ -1,6 +1,6 @@
 /**
  * unit-tests.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * The library checked without a socket, at two levels. First the pieces alone:
  * wire layouts, byte order, addressing, both Observer x Observed pairs, and who
@@ -12,7 +12,11 @@
  */
 
 #include <arpa/inet.h>
+#include <sched.h>
+#include <signal.h>
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -21,11 +25,14 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "lib/include/local_bus.h"
 #include "lib/include/stack.h"
 #include "lib/include/utils/list.h"
 #include "lib/include/utils/semaphore.h"
@@ -96,13 +103,16 @@ void protocol_addressing() {
 }
 
 void protocol_header_is_network_order() {
-    Channel::Header header(0x0102, 0x0304, 0x0506);
-    check(header.from() == 0x0102 && header.to() == 0x0304 && header.size() == 0x0506,
+    const Ethernet::Address host(0x02, 0x00, 0x00, 0x00, 0x00, 0x07);
+    Channel::Header header(host, 0x0102, 0x0304, 0x0506);
+    check(header.host() == host && header.from() == 0x0102 && header.to() == 0x0304 &&
+                  header.size() == 0x0506,
           "header fields survive the round trip");
 
     unsigned char wire[sizeof(Channel::Header)];
     std::memcpy(wire, &header, sizeof(wire));
-    const unsigned char expected[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07,
+                                      0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
     check(std::memcmp(wire, expected, sizeof(wire)) == 0, "header goes out in network order");
     check(sizeof(Channel::Packet) == sizeof(Channel::Header) + Channel::MTU,
           "a packet is its header followed by its data");
@@ -118,6 +128,8 @@ void message_clamps_to_its_capacity() {
 
     Message empty;
     check(empty.size() == 0, "a fresh message is empty");
+    check(empty.origin().paddr == Ethernet::Address() && empty.origin().port == 0,
+          "and has no origin until one is delivered");
 }
 
 void ordered_list_selects_by_condition() {
@@ -718,7 +730,7 @@ unsigned int lay_out(Ethernet::Frame *frame, Ethernet::Protocol ethertype, unsig
     frame->header.dst = Ethernet::Address::BROADCAST;
     frame->header.src = Ethernet::Address(0x02, 0x00, 0x00, 0x00, 0x00, 0x99);
     frame->header.prot = htons(ethertype);
-    Lone_Channel::Header header(from, to, sizeof(payload));
+    Lone_Channel::Header header(Ethernet::Address::BROADCAST, from, to, sizeof(payload));
     std::memcpy(frame->payload, &header, sizeof(header));
     std::memcpy(frame->payload + sizeof(header), &payload, sizeof(payload));
     return sizeof(Ethernet::Header) + sizeof(header) + sizeof(payload);
@@ -979,7 +991,8 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
 // wake-up. signal(7): "Standard signals do not queue [...] only one instance of
 // the signal is marked as pending." A burst therefore raises one SIGIO that
 // survives, and the rest of it would sit in the socket with nothing left coming
-// to collect it. Measured on a real AF_PACKET pair: 512 frames, one signal.
+// to collect it. a_burst_on_a_real_socket_raises_one_sigio shows the kernel
+// doing that; this test shows what it costs a reader that does not drain.
 //
 // This wire raises a wake-up only when none is already pending, and is an
 // ordinary test wire otherwise. Frames are planted through the class because the
@@ -998,6 +1011,30 @@ class Coalescing_Wire {
         {
             std::lock_guard<std::mutex> lock(guard());
             state().inbox.emplace_back(bytes, bytes + size);
+            raise = !state().pending;
+            state().pending = true;
+            if (raise) {
+                ++state().wakeups;
+            }
+        }
+        if (raise) {
+            event().v();
+        }
+    }
+
+    // A whole burst queued behind a single edge-triggered notification: the
+    // frames all land in one critical section and raise at most one wake-up, the
+    // way a run of arrivals sits in the socket behind one SIGIO. Planting them
+    // one by one instead lets the reader re-park mid-burst and a later frame
+    // raise a second wake-up, which is the arrival pattern this does not model.
+    static void plant_burst(const void *frame, unsigned int size, unsigned int count) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        bool raise = false;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            for (unsigned int i = 0; i < count; ++i) {
+                state().inbox.emplace_back(bytes, bytes + size);
+            }
             raise = !state().pending;
             state().pending = true;
             if (raise) {
@@ -1154,9 +1191,7 @@ void a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained() {
         check(arrived.reached(1), "the receive thread delivers a lone frame");
 
         unsigned int before = Coalescing_Wire::wakeups();
-        for (unsigned int i = 0; i < BURST; ++i) {
-            Coalescing_Wire::plant(&frame, size);
-        }
+        Coalescing_Wire::plant_burst(&frame, size, BURST);
         check(arrived.reached(1 + BURST), "and the whole burst that followed it");
         check(Coalescing_Wire::wakeups() - before == 1, "having been woken once for all of it");
 
@@ -1170,10 +1205,10 @@ void a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained() {
 }
 
 // ---------------------------------------------------------------------------
-// Everything this library synchronises lives in one process: the receive thread
-// against the application's threads. Between components the medium is the
-// Ethernet bus, never memory. That difference decides which primitive is
-// correct, so it gets a test rather than a paragraph.
+// Ordinary memory stays in its process. Threads of one process share it; two
+// processes only share what is mapped into both, which is why the local bus is
+// a shared segment and its semaphores are created shared. That difference
+// decides which primitive is correct, so it gets a test rather than a paragraph.
 void private_memory_does_not_cross_a_process_boundary() {
     unsigned int private_counter = 0;
 
@@ -1198,6 +1233,887 @@ void private_memory_does_not_cross_a_process_boundary() {
     check(*shared_counter == 1, "and only a shared mapping carries it across");
 
     munmap(shared, sizeof(unsigned int));
+}
+
+// ---------------------------------------------------------------------------
+// The local bus, between real processes. Each test forks the components it
+// needs; a child reports through its exit status, since its checks run in a copy
+// of this process. alarm() bounds every process in these tests, the parent
+// included, so a bus that blocks where it should not fails the build instead of
+// hanging it.
+
+struct Numbered {
+    std::uint8_t producer;
+    std::uint32_t seq;
+    std::uint8_t filler[1400];
+} __attribute__((packed));
+
+Numbered numbered(std::uint8_t producer, std::uint32_t seq) {
+    Numbered frame;
+    frame.producer = producer;
+    frame.seq = seq;
+    std::memset(frame.filler, static_cast<int>(producer * 31 + seq), sizeof(frame.filler));
+    return frame;
+}
+
+bool intact(const Numbered &frame) {
+    for (std::uint8_t byte : frame.filler) {
+        if (byte != static_cast<std::uint8_t>(frame.producer * 31 + frame.seq)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// One bus per test, so a test that fails and leaves its bus behind cannot hand a
+// stale one to the next.
+key_t bus_key(int test) {
+    return getpid() * 16 + test;
+}
+
+bool bus_is_gone(key_t key) {
+    return semget(key, 1, 0600) == -1 && shmget(key, 0, 0600) == -1;
+}
+
+bool exited_cleanly(pid_t child) {
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool say(int pipe_end, unsigned int count = 1) {
+    for (unsigned int i = 0; i < count; ++i) {
+        if (write(pipe_end, "x", 1) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool wait_for(int pipe_end, unsigned int count = 1) {
+    char byte;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (read(pipe_end, &byte, 1) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reads `count` frames the way the NIC's thread does, waking on arrival.
+bool receive_in_order(Local_Bus *bus, std::uint32_t first, std::uint32_t count) {
+    bool in_order = true;
+    for (std::uint32_t seq = first; seq < first + count; ++seq) {
+        bus->arrival().p();
+        Numbered frame;
+        in_order &= bus->consume(&frame) == sizeof(frame) && frame.seq == seq && intact(frame);
+    }
+    return in_order;
+}
+
+// Two components woken by the frames a third one sends, which only works if the
+// semaphores in the segment are shared between processes. Created private, the
+// post happens in the sender's futex and the readers never wake.
+void the_local_bus_carries_frames_between_processes() {
+    alarm(20);
+    const key_t key = bus_key(1);
+    const unsigned int READERS = 2;
+    int joined[2];
+    check(pipe(joined) == 0, "a pipe for the readers to say they joined");
+
+    {
+        Local_Bus bus(key);
+        pid_t reader[READERS];
+        for (pid_t &child : reader) {
+            child = fork();
+            if (child == 0) {
+                alarm(10);
+                bool ok;
+                {
+                    Local_Bus mine(key);
+                    ok = say(joined[1]) && receive_in_order(&mine, 0, Local_Bus::CAPACITY);
+                }
+                _exit(ok ? 0 : 1);
+            }
+        }
+        close(joined[1]);
+        check(wait_for(joined[0], READERS), "both readers joined");
+
+        bool accepted = true;
+        for (std::uint32_t seq = 0; seq < Local_Bus::CAPACITY; ++seq) {
+            Numbered frame = numbered(0, seq);
+            accepted &= bus.produce(&frame, sizeof(frame));
+        }
+        check(accepted, "every frame fits while the readers keep up");
+        for (pid_t child : reader) {
+            check(exited_cleanly(child), "each reader woke for every frame and got them in order");
+        }
+    }
+
+    check(bus_is_gone(key), "and the last one to leave removes the bus, so no run leaks it");
+    close(joined[0]);
+    alarm(0);
+}
+
+// A reader that stops reading must not stall the sender, nor cost the readers
+// that keep up. Its mailbox fills and the next frame is refused for it alone:
+// the sender is told, and the other reader still gets that frame. With a single
+// ring for everybody, the stopped reader would hold back the active one too.
+void a_full_mailbox_only_costs_its_own_reader() {
+    alarm(20);
+    const key_t key = bus_key(2);
+    int joined[2];
+    int active_done[2];
+    int release[2];
+    check(pipe(joined) == 0 && pipe(active_done) == 0 && pipe(release) == 0,
+          "pipes to hold the readers back");
+
+    Local_Bus bus(key);
+    pid_t stopped = fork();
+    if (stopped == 0) {
+        alarm(10);
+        bool ok;
+        {
+            Local_Bus mine(key);
+            ok = say(joined[1]) && wait_for(release[0]);
+            std::uint32_t count = 0;
+            Numbered frame;
+            while (mine.consume(&frame) > 0) {
+                ok &= frame.seq == count++ && intact(frame);
+            }
+            ok &= count == Local_Bus::CAPACITY;
+        }
+        _exit(ok ? 0 : 1);
+    }
+    pid_t active = fork();
+    if (active == 0) {
+        alarm(10);
+        bool ok;
+        {
+            Local_Bus mine(key);
+            ok = say(joined[1]) && receive_in_order(&mine, 0, Local_Bus::CAPACITY) &&
+                 say(active_done[1]) && receive_in_order(&mine, Local_Bus::CAPACITY, 1);
+        }
+        _exit(ok ? 0 : 1);
+    }
+    close(joined[1]);
+    close(active_done[1]);
+    check(wait_for(joined[0], 2), "both readers joined");
+
+    bool accepted = true;
+    for (std::uint32_t seq = 0; seq < Local_Bus::CAPACITY; ++seq) {
+        Numbered frame = numbered(0, seq);
+        accepted &= bus.produce(&frame, sizeof(frame));
+    }
+    check(accepted, "a mailbox takes as many frames as it has slots");
+    check(wait_for(active_done[0]), "the active reader took them all");
+
+    Numbered extra = numbered(0, Local_Bus::CAPACITY);
+    check(!bus.produce(&extra, sizeof(extra)), "the next one is refused, without waiting");
+    check(exited_cleanly(active), "yet the reader that keeps up still gets it");
+
+    check(say(release[1]), "the stopped reader is let go");
+    check(exited_cleanly(stopped), "and finds exactly what fit, in order, and nothing else");
+    for (int end : {joined[0], active_done[0], release[0], release[1]}) {
+        close(end);
+    }
+    alarm(0);
+}
+
+// Several processes writing into one mailbox at the same moment. The lock
+// around head and tail is what keeps two of them from taking the same slot;
+// without it frames get overwritten and this count comes up short.
+void producers_in_parallel_do_not_corrupt_a_mailbox() {
+    alarm(20);
+    const key_t key = bus_key(3);
+    const unsigned int PRODUCERS = 4;
+    const unsigned int EACH = Local_Bus::CAPACITY / PRODUCERS;
+    int joined[2];
+    int go[2];
+    check(pipe(joined) == 0 && pipe(go) == 0, "pipes to start the producers together");
+
+    Local_Bus bus(key);
+    pid_t producer[PRODUCERS];
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        producer[id] = fork();
+        if (producer[id] == 0) {
+            alarm(10);
+            bool ok;
+            {
+                Local_Bus mine(key);
+                ok = say(joined[1]) && wait_for(go[0]);
+                for (std::uint32_t seq = 0; seq < EACH; ++seq) {
+                    Numbered frame = numbered(static_cast<std::uint8_t>(id), seq);
+                    ok &= mine.produce(&frame, sizeof(frame));
+                }
+            }
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(joined[1]);
+    check(wait_for(joined[0], PRODUCERS), "every producer joined");
+    check(say(go[1], PRODUCERS), "the producers are let go together");
+    for (pid_t child : producer) {
+        check(exited_cleanly(child), "every producer had its frames accepted");
+    }
+
+    std::uint32_t next[PRODUCERS] = {};
+    unsigned int total = 0;
+    bool in_order = true;
+    Numbered frame;
+    while (bus.consume(&frame) > 0) {
+        in_order &= frame.producer < PRODUCERS && frame.seq == next[frame.producer]++ &&
+                    intact(frame);
+        ++total;
+    }
+    check(total == PRODUCERS * EACH, "every frame written arrives, none lost to a race");
+    check(in_order, "each one whole, and in the order its producer wrote them");
+    for (int end : {joined[0], go[0], go[1]}) {
+        close(end);
+    }
+    alarm(0);
+}
+
+// Exhaustion under load: three processes send as fast as they can to a reader
+// that is alive and reading, just slower than all of them together. Its mailbox
+// fills over and over. What has to hold: the senders are told and never wait,
+// and what the reader does get is whole, in each sender's order, never twice.
+// Each sender ends with a marker it resends until it goes through, so the reader
+// knows when to stop without anyone sleeping.
+void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
+    alarm(30);
+    const key_t key = bus_key(12);
+    const unsigned int PRODUCERS = 3;
+    const std::uint32_t EACH = 500;
+    const std::uint32_t LAST = EACH;
+    int joined[2];
+    int go[2];
+    int refusals[2];
+    check(pipe(joined) == 0 && pipe(go) == 0 && pipe(refusals) == 0,
+          "pipes to start the senders and collect their refusals");
+
+    Local_Bus reader(key);
+    pid_t producer[PRODUCERS];
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        producer[id] = fork();
+        if (producer[id] == 0) {
+            alarm(20);
+            unsigned int refused = 0;
+            bool ok;
+            {
+                Local_Bus mine(key);
+                ok = say(joined[1]) && wait_for(go[0]);
+                Numbered drop;
+                for (std::uint32_t seq = 0; seq <= LAST; ++seq) {
+                    Numbered frame = numbered(static_cast<std::uint8_t>(id), seq);
+                    while (!mine.produce(&frame, sizeof(frame))) {
+                        ++refused;
+                        if (seq != LAST) {
+                            break;
+                        }
+                        while (mine.consume(&drop) > 0) {
+                        }
+                    }
+                    while (mine.consume(&drop) > 0) {
+                    }
+                }
+            }
+            ok &= write(refusals[1], &refused, sizeof(refused)) == sizeof(refused);
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(joined[1]);
+    close(refusals[1]);
+    check(wait_for(joined[0], PRODUCERS), "every sender joined");
+    check(say(go[1], PRODUCERS), "the senders are let go together");
+
+    std::uint32_t next[PRODUCERS] = {};
+    bool finished[PRODUCERS] = {};
+    unsigned int done = 0;
+    unsigned int received = 0;
+    bool in_order = true;
+    while (done < PRODUCERS) {
+        reader.arrival().p();
+        Numbered frame;
+        while (reader.consume(&frame) > 0) {
+            if (frame.producer >= PRODUCERS || !intact(frame)) {
+                in_order = false;
+                continue;
+            }
+            if (frame.seq == LAST) {
+                done += finished[frame.producer] ? 0 : 1;
+                finished[frame.producer] = true;
+                continue;
+            }
+            in_order &= frame.seq >= next[frame.producer];
+            next[frame.producer] = frame.seq + 1;
+            ++received;
+        }
+    }
+
+    unsigned int refused_total = 0;
+    for (unsigned int id = 0; id < PRODUCERS; ++id) {
+        unsigned int refused = 0;
+        check(read(refusals[0], &refused, sizeof(refused)) == sizeof(refused),
+              "a sender reported its refusals");
+        refused_total += refused;
+    }
+    for (pid_t child : producer) {
+        check(exited_cleanly(child), "no sender ever waited on the reader");
+    }
+    check(refused_total > 0, "the mailbox did fill, and the senders were told");
+    check(received > Local_Bus::CAPACITY, "while the reader kept taking frames out");
+    check(in_order, "every frame it got whole, in its sender's order, and none twice");
+    for (int end : {joined[0], go[0], go[1], refusals[0]}) {
+        close(end);
+    }
+    alarm(0);
+}
+
+// Nobody builds the bus in advance here: the components start at the same
+// moment and race to create it. Exactly one wins the IPC_EXCL semaphore, the
+// rest wait for it, and all of them end up on the same segment, which is what
+// each hearing every other one proves. Two separate buses would leave them deaf
+// to each other.
+void processes_that_start_together_find_one_bus() {
+    alarm(20);
+    const key_t key = bus_key(4);
+    const unsigned int COMPONENTS = 5;
+    int go[2];
+    int joined[2];
+    int talk[2];
+    check(pipe(go) == 0 && pipe(joined) == 0 && pipe(talk) == 0,
+          "pipes to start the components together");
+
+    pid_t component[COMPONENTS];
+    for (unsigned int id = 0; id < COMPONENTS; ++id) {
+        component[id] = fork();
+        if (component[id] == 0) {
+            alarm(10);
+            bool ok = wait_for(go[0]);
+            {
+                Local_Bus mine(key);
+                ok &= say(joined[1]) && wait_for(talk[0]);
+                Numbered hello = numbered(static_cast<std::uint8_t>(id), 0);
+                ok &= mine.produce(&hello, sizeof(hello));
+                bool heard[COMPONENTS] = {};
+                for (unsigned int other = 1; other < COMPONENTS; ++other) {
+                    mine.arrival().p();
+                    Numbered frame;
+                    ok &= mine.consume(&frame) == sizeof(frame) && frame.producer < COMPONENTS &&
+                          frame.producer != id && !heard[frame.producer] && intact(frame);
+                    heard[frame.producer % COMPONENTS] = true;
+                }
+                ok &= say(joined[1]) && wait_for(talk[0]);
+            }
+            _exit(ok ? 0 : 1);
+        }
+    }
+    close(joined[1]);
+    check(say(go[1], COMPONENTS), "the components are let go together");
+    check(wait_for(joined[0], COMPONENTS), "every component joined");
+    check(say(talk[1], COMPONENTS), "and they all talk");
+    check(wait_for(joined[0], COMPONENTS), "every component heard the others");
+    check(say(talk[1], COMPONENTS), "and they all leave");
+    for (pid_t child : component) {
+        check(exited_cleanly(child), "each one heard every other one, so there was a single bus");
+    }
+    check(bus_is_gone(key), "which the last to leave removed");
+    for (int end : {go[0], go[1], joined[0], talk[0], talk[1]}) {
+        close(end);
+    }
+    alarm(0);
+}
+
+// The premise of the drain, on the kernel and not on a model of it. A socket
+// in O_ASYNC raises SIGIO when data arrives, and signal(7) says a standard
+// signal does not queue. With SIGIO blocked while a burst lands, which is what
+// happens whenever frames arrive faster than the handler runs, the kernel marks
+// it pending once: many datagrams, one signal. The same writes spaced out, the
+// handler free to run between them, raise one signal each. Any socket shows it;
+// a Unix datagram pair needs no root, unlike AF_PACKET.
+volatile sig_atomic_t sigio_raised;
+
+void count_sigio(int) {
+    sigio_raised = sigio_raised + 1;
+}
+
+void a_burst_on_a_real_socket_raises_one_sigio() {
+    const int BURST = 100;
+    int pair[2];
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "a pair of datagram sockets");
+
+    struct sigaction action = {};
+    struct sigaction previous = {};
+    action.sa_handler = &count_sigio;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGIO, &action, &previous);
+    fcntl(pair[1], F_SETOWN, getpid());
+    fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_ASYNC | O_NONBLOCK);
+
+    sigset_t io;
+    sigemptyset(&io);
+    sigaddset(&io, SIGIO);
+    sigio_raised = 0;
+    sigprocmask(SIG_BLOCK, &io, nullptr);
+    bool written = true;
+    for (int i = 0; i < BURST; ++i) {
+        written &= write(pair[0], "x", 1) == 1;
+    }
+    sigprocmask(SIG_UNBLOCK, &io, nullptr);
+    int queued = 0;
+    char byte;
+    while (recv(pair[1], &byte, 1, 0) == 1) {
+        ++queued;
+    }
+    check(written && queued == BURST, "the whole burst is in the socket");
+    check(sigio_raised == 1, "behind a single SIGIO");
+
+    sigio_raised = 0;
+    for (int i = 0; i < BURST; ++i) {
+        written &= write(pair[0], "x", 1) == 1;
+        while (recv(pair[1], &byte, 1, 0) == 1) {
+        }
+    }
+    check(written && sigio_raised == BURST, "while the same writes spaced out raise one each");
+
+    close(pair[0]);
+    close(pair[1]);
+    sigaction(SIGIO, &previous, nullptr);
+}
+
+// A signal the process catches interrupts semop, which the kernel never
+// restarts. The vehicle's process hits that for real: its gateway has SIGIO
+// armed by the time its own stack joins the bus. Here the registry is held so
+// the joiner blocks, and the kernel's own count of waiters says when it has.
+// Then it takes a signal. A signal is handled on the way out of the interrupted
+// call, so once the handler has written to the pipe, semop has already failed
+// with EINTR; only then is the registry let go. The joiner has to go back to
+// waiting and join, not give up.
+int signal_seen;
+
+void on_signal(int) {
+    int saved = errno;
+    ssize_t written = write(signal_seen, "s", 1);
+    (void)written;
+    errno = saved;
+}
+
+void a_signal_while_joining_does_not_break_the_join() {
+    alarm(20);
+    const key_t key = bus_key(11);
+    int seen[2];
+    check(pipe(seen) == 0, "a pipe for the handler to say it ran");
+    Local_Bus bus(key);
+    int registry = semget(key, 1, 0600);
+    sembuf hold = {0, -1, 0};
+    check(registry != -1 && semop(registry, &hold, 1) == 0, "the test holds the registry");
+
+    pid_t joiner = fork();
+    if (joiner == 0) {
+        alarm(10);
+        signal_seen = seen[1];
+        struct sigaction action = {};
+        action.sa_handler = &on_signal;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGUSR1, &action, nullptr);
+        bool joined = false;
+        try {
+            Local_Bus mine(key);
+            joined = true;
+        } catch (const std::runtime_error &) {
+        }
+        _exit(joined ? 0 : 1);
+    }
+
+    while (semctl(registry, 0, GETNCNT) != 1) {
+        sched_yield();
+    }
+    kill(joiner, SIGUSR1);
+    check(wait_for(seen[0]), "the joiner took the signal while blocked");
+    sembuf release = {0, 1, 0};
+    semop(registry, &release, 1);
+    check(exited_cleanly(joiner), "and still joins once the registry is free");
+    close(seen[0]);
+    close(seen[1]);
+    alarm(0);
+}
+
+// A mailbox nobody holds, never taken or already given up, is not written to.
+// Otherwise it would fill with frames nobody reads and make every send report a
+// refusal.
+void a_mailbox_nobody_holds_is_skipped() {
+    alarm(20);
+    const key_t key = bus_key(5);
+    Local_Bus bus(key);
+    pid_t leaver = fork();
+    if (leaver == 0) {
+        { Local_Bus mine(key); }
+        _exit(0);
+    }
+    check(exited_cleanly(leaver), "a component joins and leaves");
+
+    bool accepted = true;
+    for (std::uint32_t seq = 0; seq <= Local_Bus::CAPACITY; ++seq) {
+        Numbered frame = numbered(0, seq);
+        accepted &= bus.produce(&frame, sizeof(frame));
+    }
+    check(accepted, "sending more than a mailbox holds is never refused when nobody else is on");
+    alarm(0);
+}
+
+// Every mailbox is handed out once, so the bus holds a fixed number of members.
+// One past it is refused with an error instead of writing past the array.
+void a_bus_takes_at_most_its_members() {
+    alarm(20);
+    const key_t key = bus_key(6);
+    std::vector<std::unique_ptr<Local_Bus>> members;
+    for (unsigned int i = 0; i < Local_Bus::MEMBERS; ++i) {
+        members.push_back(std::make_unique<Local_Bus>(key));
+    }
+    bool refused = false;
+    try {
+        Local_Bus extra(key);
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    check(refused, "the bus refuses a member past the ones it has room for");
+    members.clear();
+    check(bus_is_gone(key), "and goes away with the last of them");
+    alarm(0);
+}
+
+// ---------------------------------------------------------------------------
+// The whole stack over the real Shared_Engine, between two processes, the way
+// two components of one vehicle talk: NIC, Protocol and Communicator on both
+// sides and nothing but shared memory between them.
+
+key_t shared_stack_key;
+
+class Test_Shared_Engine : public Shared_Engine {
+ protected:
+    Test_Shared_Engine() : Shared_Engine(shared_stack_key, Ethernet::Address(0x02, 0, 0, 0, 0, 0x31)) {
+    }
+};
+
+// Named outside the class: inside it, Test_Shared_Engine would find the NIC's
+// private base rather than this type.
+typedef NIC<Test_Shared_Engine> Shared_NIC_Base;
+
+class Shared_NIC : public Shared_NIC_Base {
+ public:
+    using Shared_NIC_Base::start;
+    using Shared_NIC_Base::stop;
+};
+
+class Shared_Channel : public Protocol<Shared_NIC> {
+ public:
+    explicit Shared_Channel(Shared_NIC *nic) : Protocol<Shared_NIC>(nic) {
+    }
+};
+
+typedef Communicator<Shared_Channel> Shared_Endpoint;
+
+void the_whole_stack_runs_over_shared_memory_between_processes() {
+    alarm(20);
+    shared_stack_key = bus_key(7);
+    int joined[2];
+    check(pipe(joined) == 0, "a pipe for the second component to say it joined");
+
+    pid_t other = fork();
+    if (other == 0) {
+        alarm(10);
+        bool ok;
+        {
+            Shared_NIC nic;
+            Shared_Channel channel(&nic);
+            nic.start();
+            Shared_Endpoint ecu(&channel, Shared_Channel::Address(nic.address(), PORT_B));
+            ok = say(joined[1]);
+
+            Message question;
+            ok &= ecu.receive(&question) && question.size() == sizeof(Exchange) &&
+                  question.origin().port == PORT_A;
+            Exchange answer = {ANSWER, 1};
+            Message reply(&answer, sizeof(answer));
+            ok &= ecu.send(&reply);
+            nic.stop();
+        }
+        _exit(ok ? 0 : 1);
+    }
+
+    {
+        Shared_NIC nic;
+        Shared_Channel channel(&nic);
+        nic.start();
+        Shared_Endpoint sensor(&channel, Shared_Channel::Address(nic.address(), PORT_A));
+        close(joined[1]);
+        check(wait_for(joined[0]), "the second component joined");
+
+        Exchange ask = {ASK, 1};
+        Message question(&ask, sizeof(ask));
+        check(sensor.send(&question), "the first component sends through shared memory");
+
+        Message answer;
+        check(sensor.receive(&answer), "and gets the answer back through it");
+        Exchange got = {};
+        std::memcpy(&got, answer.data(), sizeof(got));
+        check(got.kind == ANSWER && answer.origin().port == PORT_B &&
+                      answer.origin().paddr == nic.address(),
+              "from the port that answered, on this same vehicle");
+        check(exited_cleanly(other), "the second component got the question, with its origin");
+        nic.stop();
+    }
+    check(bus_is_gone(shared_stack_key), "and the bus goes away with them");
+    close(joined[0]);
+    alarm(0);
+}
+
+// ---------------------------------------------------------------------------
+// The gateway, over a stand-in for the socket. A component on the bus sends a
+// frame for its own vehicle and then a broadcast: only the broadcast may reach
+// the wire. The bus keeps a mailbox first in first out, so by the time the
+// broadcast is on the wire the local frame has already been dealt with, and its
+// absence there is final. Then a frame comes in from the wire and has to reach
+// the component.
+class Test_Wire {
+ public:
+    explicit Test_Wire(Semaphore *arrival) {
+        std::lock_guard<std::mutex> lock(guard());
+        state().arrival = arrival;
+    }
+
+    int send(const void *frame, unsigned int size) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            state().sent.emplace_back(bytes, bytes + size);
+        }
+        state().went_out.arrive();
+        return static_cast<int>(size);
+    }
+
+    int receive(void *frame, unsigned int) {
+        std::lock_guard<std::mutex> lock(guard());
+        if (state().inbox.empty()) {
+            return 0;
+        }
+        std::vector<unsigned char> first = std::move(state().inbox.front());
+        state().inbox.pop_front();
+        std::memcpy(frame, first.data(), first.size());
+        return static_cast<int>(first.size());
+    }
+
+    const Ethernet::Address &address() const {
+        static const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
+        return own;
+    }
+
+    // What SIGIO does for the real socket: the frames are there, post arrival.
+    // Once for the whole burst, because a signal does not queue.
+    static void inject(const void *frame, unsigned int size, unsigned int copies = 1) {
+        const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        Semaphore *arrival;
+        {
+            std::lock_guard<std::mutex> lock(guard());
+            for (unsigned int i = 0; i < copies; ++i) {
+                state().inbox.emplace_back(bytes, bytes + size);
+            }
+            arrival = state().arrival;
+        }
+        arrival->v();
+    }
+
+    static std::vector<std::vector<unsigned char>> sent() {
+        std::lock_guard<std::mutex> lock(guard());
+        return state().sent;
+    }
+
+    static bool went_out(unsigned int frames) {
+        return state().went_out.reached(frames);
+    }
+
+ private:
+    struct State {
+        Semaphore *arrival = nullptr;
+        std::deque<std::vector<unsigned char>> inbox;
+        std::vector<std::vector<unsigned char>> sent;
+        Latch went_out;
+    };
+
+    static State &state() {
+        static State shared;
+        return shared;
+    }
+    static std::mutex &guard() {
+        static std::mutex lock;
+        return lock;
+    }
+};
+
+void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
+    alarm(20);
+    const key_t key = bus_key(8);
+    {
+        Gateway<Test_Wire> gateway(key);
+        Local_Bus component(key);
+        const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
+
+        Ethernet::Frame local = {};
+        local.header.dst = own;
+        local.header.src = own;
+        local.payload[0] = 'L';
+        check(component.produce(&local, sizeof(Ethernet::Header) + 1), "a frame for this vehicle");
+
+        Ethernet::Frame outgoing = {};
+        outgoing.header.dst = Ethernet::Address::BROADCAST;
+        outgoing.header.src = own;
+        outgoing.payload[0] = 'B';
+        check(component.produce(&outgoing, sizeof(Ethernet::Header) + 1), "and a broadcast");
+
+        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        check(wire.size() == 1 && wire[0][sizeof(Ethernet::Header)] == 'B',
+              "and it alone: the frame for this vehicle never leaves it");
+
+        Ethernet::Frame incoming = {};
+        incoming.header.dst = Ethernet::Address::BROADCAST;
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        incoming.payload[0] = 'W';
+        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1);
+
+        component.arrival().p();
+        Ethernet::Frame delivered = {};
+        check(component.consume(&delivered) == sizeof(Ethernet::Header) + 1 &&
+                      delivered.payload[0] == 'W',
+              "a frame from another vehicle reaches the component through the bus");
+    }
+    check(bus_is_gone(key), "and the bus goes when the gateway and the component leave");
+    alarm(0);
+}
+
+// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
+// to empty the socket: reading one frame per wake-up would strand the rest of
+// the burst until more traffic happened to come.
+void the_gateway_drains_a_burst_behind_one_notification() {
+    alarm(20);
+    const key_t key = bus_key(9);
+    const unsigned int BURST = 16;
+    {
+        Gateway<Test_Wire> gateway(key);
+        Local_Bus component(key);
+
+        Ethernet::Frame incoming = {};
+        incoming.header.dst = Ethernet::Address::BROADCAST;
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1, BURST);
+
+        bool all = true;
+        for (unsigned int i = 0; i < BURST; ++i) {
+            component.arrival().p();
+            Ethernet::Frame delivered;
+            all &= component.consume(&delivered) == sizeof(Ethernet::Header) + 1;
+        }
+        check(all, "every frame of the burst reaches the component, woken once");
+    }
+    alarm(0);
+}
+
+// One vehicle, whole: two components with the real stack over Shared_Engine and
+// the gateway, over the wire stand-in. Everything the address table promises,
+// end to end. A frame for this vehicle reaches the sibling and stays off the
+// wire; a frame for another vehicle goes out and is not delivered here; a
+// broadcast does both; and a frame from another vehicle comes in carrying its
+// sender as the origin.
+key_t vehicle_key;
+const Ethernet::Address VEHICLE_MAC(0x02, 0, 0, 0, 0, 0x41);
+
+template <int COMPONENT>
+class Sibling_Engine : public Shared_Engine {
+ protected:
+    Sibling_Engine() : Shared_Engine(vehicle_key, VEHICLE_MAC) {
+    }
+};
+
+template <int COMPONENT>
+class Sibling_NIC : public NIC<Sibling_Engine<COMPONENT>> {
+ public:
+    using NIC<Sibling_Engine<COMPONENT>>::start;
+    using NIC<Sibling_Engine<COMPONENT>>::stop;
+};
+
+template <int COMPONENT>
+class Sibling_Channel : public Protocol<Sibling_NIC<COMPONENT>> {
+ public:
+    explicit Sibling_Channel(Sibling_NIC<COMPONENT> *nic) : Protocol<Sibling_NIC<COMPONENT>>(nic) {
+    }
+};
+
+void a_vehicle_talks_inside_and_out_through_its_gateway() {
+    alarm(20);
+    vehicle_key = bus_key(10);
+    {
+        Gateway<Test_Wire> gateway(vehicle_key);
+        Sibling_NIC<1> sensor_nic;
+        Sibling_Channel<1> sensor_channel(&sensor_nic);
+        sensor_nic.start();
+        Sibling_NIC<2> ecu_nic;
+        Sibling_Channel<2> ecu_channel(&ecu_nic);
+        ecu_nic.start();
+        Communicator<Sibling_Channel<2>> ecu(&ecu_channel,
+                                             Sibling_Channel<2>::Address(VEHICLE_MAC, PORT_B));
+
+        std::string heard;
+        Ethernet::Address last_origin;
+        Latch finished;
+        std::thread reader([&] {
+            Message message;
+            while (ecu.receive(&message)) {
+                char letter = *static_cast<const char *>(message.data());
+                heard.push_back(letter);
+                if (letter == 'W') {
+                    last_origin = message.origin().paddr;
+                    finished.arrive();
+                    return;
+                }
+            }
+        });
+
+        const unsigned int before = static_cast<unsigned int>(Test_Wire::sent().size());
+        const Sibling_Channel<1>::Address from(VEHICLE_MAC, PORT_A);
+        const Ethernet::Address other(0x02, 0, 0, 0, 0, 0x42);
+        const char inside = 'I';
+        const char out = 'O';
+        const char everyone = 'E';
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(VEHICLE_MAC, PORT_B), &inside, 1);
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(other, PORT_B), &out, 1);
+        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address::BROADCAST, &everyone, 1);
+
+        check(Test_Wire::went_out(before + 2), "two frames leave the vehicle");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        const unsigned int letter_at = sizeof(Ethernet::Header) + sizeof(Sibling_Channel<1>::Header);
+        check(wire.size() == before + 2 && wire[before][letter_at] == 'O' &&
+                      wire[before + 1][letter_at] == 'E',
+              "the one for the other vehicle and the broadcast, never the one for this vehicle");
+
+        Ethernet::Frame incoming = {};
+        Exchange payload = {'W', 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<2>::PROTO, PORT_A, PORT_B, payload);
+        incoming.header.src = other;
+        Test_Wire::inject(&incoming, size);
+
+        check(finished.reached(1), "the frame from the wire reaches the component");
+        ecu.stop();
+        reader.join();
+        check(heard == "IEW",
+              "which hears its sibling's local frame, the broadcast and the one from outside, and "
+              "not the one meant for the other vehicle");
+        check(last_origin == other, "the one from outside naming the vehicle that sent it");
+        sensor_nic.stop();
+        ecu_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "and the bus goes with the vehicle");
+    alarm(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,7 +2161,10 @@ void several_application_threads_share_one_end_point() {
         }
     });
 
-    // A send whose pool is momentarily empty reports failure rather than blocking.
+    // Each thread holds at most one send buffer at a time, and there are fewer
+    // threads than send buffers, so no send can find the pool empty.
+    static_assert(THREADS < Traits<NIC<Bus_Engine<0x14>>>::SEND_BUFFERS,
+                  "a buffer for every thread");
     Counter sent;
     std::vector<std::thread> senders;
     for (unsigned int id = 0; id < THREADS; ++id) {
@@ -1253,9 +2172,9 @@ void several_application_threads_share_one_end_point() {
             for (unsigned int i = 0; i < PER_THREAD; ++i) {
                 Exchange question = {ASK, id * PER_THREAD + i};
                 Message outgoing(&question, sizeof(question));
-                while (!endpoint.send(&outgoing)) {
+                if (endpoint.send(&outgoing)) {
+                    sent.increment();
                 }
-                sent.increment();
             }
         });
     }
@@ -1303,6 +2222,7 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
 
     Lone_Channel::Header header;
     std::memcpy(&header, wire.data() + sizeof(Ethernet::Header), sizeof(header));
+    check(header.host() == Ethernet::Address::BROADCAST, "the packet is for every vehicle");
     check(header.from() == PORT_A, "the packet says which port asked");
     check(header.to() == Lone_Channel::PORT_ANY, "and that it is addressed to every port");
     check(header.size() == sizeof(reading), "and how many bytes of payload it carries");
@@ -1310,6 +2230,128 @@ void a_sent_frame_has_the_layout_the_capture_expects() {
                       sizeof(reading)) == 0,
           "with the payload the application handed over, unchanged");
 
+    nic.stop();
+}
+
+// The table in protocol.h, one row at a time. One host sends to one component
+// of the second host, to every component of it, to one of its own components,
+// to all of its own, to that role on every host, and finally to everyone. The
+// second host listens on two ports, so a frame for the other port shows up as a
+// frame that should not have arrived. Each host's inbox is first in first out,
+// so the order a receiver sees tells what reached it and what did not, without
+// waiting for something that should not arrive. Siblings on the same host are
+// processes, which this bus does not have; that half is the local bus's tests.
+void an_address_reaches_exactly_what_it_names() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+    Lone_NIC lone;
+    Lone_Channel channel_lone(&lone);
+    lone.start();
+
+    Two_Endpoint on_two(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+    Two_Endpoint other_port(&channel_two, Two_Channel::Address(two.address(), PORT_A));
+    Lone_Endpoint on_lone(&channel_lone, Lone_Channel::Address(lone.address(), PORT_B));
+
+    std::string heard_on_two;
+    std::string heard_on_other_port;
+    std::string heard_on_lone;
+    Latch finished;
+    auto listen = [&finished](auto *end_point, std::string *heard) {
+        Message message;
+        while (end_point->receive(&message)) {
+            char letter = *static_cast<const char *>(message.data());
+            heard->push_back(letter);
+            if (letter == 'E') {
+                finished.arrive();
+                return;
+            }
+        }
+    };
+    std::thread reader_two(listen, &on_two, &heard_on_two);
+    std::thread reader_other_port(listen, &other_port, &heard_on_other_port);
+    std::thread reader_lone(listen, &on_lone, &heard_on_lone);
+
+    const One_Channel::Address from(one.address(), PORT_A);
+    auto send = [&](const One_Channel::Address &to, char letter) {
+        check(One_Channel::send(from, to, &letter, 1) == 1, "the protocol sends");
+        return Test_Bus::last();
+    };
+    auto link_destination = [](const std::vector<unsigned char> &wire) {
+        Ethernet::Header header;
+        std::memcpy(&header, wire.data(), sizeof(header));
+        return header.dst;
+    };
+
+    std::vector<unsigned char> unicast =
+            send(One_Channel::Address(two.address(), PORT_B), 'U');
+    check(link_destination(unicast) == Ethernet::Address::BROADCAST,
+          "a frame for one other vehicle still goes out as a link-layer broadcast");
+    std::vector<unsigned char> whole =
+            send(One_Channel::Address(two.address(), One_Channel::PORT_ANY), 'A');
+    check(link_destination(whole) == Ethernet::Address::BROADCAST,
+          "and so does a frame for every component of another vehicle");
+    std::vector<unsigned char> inside = send(One_Channel::Address(one.address(), PORT_B), 'I');
+    check(link_destination(inside) == one.address(),
+          "a frame for this vehicle carries our own MAC, which keeps it off the wire");
+    std::vector<unsigned char> all_inside =
+            send(One_Channel::Address(one.address(), One_Channel::PORT_ANY), 'L');
+    check(link_destination(all_inside) == one.address(),
+          "and so does one for every component of this vehicle");
+    send(One_Channel::Address(Ethernet::Address::BROADCAST, PORT_B), 'M');
+    send(One_Channel::Address::BROADCAST, 'E');
+
+    check(finished.reached(3), "every receiver got the closing broadcast");
+    on_two.stop();
+    other_port.stop();
+    on_lone.stop();
+    reader_two.join();
+    reader_other_port.join();
+    reader_lone.join();
+    check(heard_on_two == "UAME",
+          "the second host's port gets its unicast, the whole-vehicle frame, the multicast and "
+          "the broadcast");
+    check(heard_on_other_port == "AE",
+          "its other port gets only what was for every port: no unicast, no multicast");
+    check(heard_on_lone == "ME", "the third host gets neither the other vehicle's frames nor ours");
+
+    one.stop();
+    two.stop();
+    lone.stop();
+}
+
+// A frame cut short on the way, or sent by a peer that is not one of ours, can
+// have a header announcing more payload than the frame carries. The receiver
+// gets what is really there, never bytes read past the end of the frame.
+void a_header_claiming_more_than_arrived_is_cut_to_what_did() {
+    Lone_NIC nic;
+    Lone_Channel channel(&nic);
+    nic.start();
+    Lone_Endpoint endpoint(&channel, Lone_Channel::Address(nic.address(), PORT_A));
+
+    Ethernet::Frame frame = {};
+    Exchange payload = {ANSWER, 7};
+    unsigned int size = lay_out(&frame, Lone_Channel::PROTO, PORT_B, PORT_A, payload);
+    const unsigned int MISSING = 2;
+    Test_Bus::plant(&frame, size - MISSING);
+
+    Message message;
+    Latch arrived;
+    std::thread reader([&] {
+        if (endpoint.receive(&message)) {
+            arrived.arrive();
+        }
+    });
+    check(arrived.reached(1), "the truncated frame is still delivered");
+    endpoint.stop();
+    reader.join();
+
+    check(message.size() == sizeof(payload) - MISSING,
+          "holding only the payload bytes that arrived, not the size its header claims");
+    check(std::memcmp(message.data(), &payload, message.size()) == 0, "and those bytes intact");
     nic.stop();
 }
 
@@ -1357,10 +2399,58 @@ void a_stopped_end_point_stops_being_delivered_to() {
     nic.stop();
 }
 
+// M = {origin, payload}: the library stamps the sender's address on reception,
+// so a message can be answered without the payload carrying the sender.
+void a_received_message_reports_its_origin() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+
+    One_Endpoint sender(&channel_one, One_Channel::Address(one.address(), PORT_A));
+    Two_Endpoint receiver(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+
+    Message incoming;
+    Latch arrived;
+    std::thread reader([&] {
+        if (receiver.receive(&incoming)) {
+            arrived.arrive();
+        }
+    });
+
+    Exchange question = {ASK, 1};
+    Message outgoing(&question, sizeof(question));
+    check(sender.send(&outgoing), "the sender puts a message on the channel");
+    check(arrived.reached(1), "which the receiver gets");
+    check(incoming.origin().paddr == one.address(),
+          "stamped with the sender's physical address");
+    check(incoming.origin().port == PORT_A, "and the sender's port");
+
+    receiver.stop();
+    reader.join();
+    one.stop();
+    two.stop();
+}
+
 }  // namespace
 
 int main() {
-    private_memory_does_not_cross_a_process_boundary();  // forks, so before any thread exists
+    // These fork, or count signals the process receives, so they run before
+    // any thread exists.
+    a_burst_on_a_real_socket_raises_one_sigio();
+    private_memory_does_not_cross_a_process_boundary();
+    the_local_bus_carries_frames_between_processes();
+    a_full_mailbox_only_costs_its_own_reader();
+    producers_in_parallel_do_not_corrupt_a_mailbox();
+    processes_that_start_together_find_one_bus();
+    a_mailbox_under_load_refuses_without_blocking_or_corrupting();
+    a_signal_while_joining_does_not_break_the_join();
+    a_mailbox_nobody_holds_is_skipped();
+    a_bus_takes_at_most_its_members();
+    the_whole_stack_runs_over_shared_memory_between_processes();
     ethernet_layout();
     protocol_addressing();
     protocol_header_is_network_order();
@@ -1378,9 +2468,15 @@ int main() {
     frames_that_cannot_be_read_go_back_to_the_pool();
     a_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
     a_stopped_end_point_stops_being_delivered_to();
+    a_header_claiming_more_than_arrived_is_cut_to_what_did();
     a_burst_coalesces_into_one_wakeup_so_the_socket_has_to_be_drained();
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
+    a_received_message_reports_its_origin();
+    an_address_reaches_exactly_what_it_names();
+    the_gateway_keeps_local_frames_in_and_carries_the_rest();
+    the_gateway_drains_a_burst_behind_one_notification();
+    a_vehicle_talks_inside_and_out_through_its_gateway();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

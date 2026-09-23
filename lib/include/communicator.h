@@ -56,22 +56,17 @@ class Communicator
     }
 
     bool receive(Message *message) {
-        for (;;) {
-            Buffer *buf = Observer::updated();  // block until a notification is triggered
-            if (buf == nullptr) {
-                return false;  // released by Concurrent_Observer::stop()
-            }
-            // The protocol reports the sender and this end-point throws it
-            // away. End-points carry no explicit addressing, so identifying the
-            // origin is the message's own job.
-            Address from;
-            int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
-            if (size < 0) {
-                continue;  // unreadable packet, not the end of the stream
-            }
-            message->size(size);
-            return true;
+        Buffer *buf = Observer::updated();  // block until a notification is triggered
+        if (buf == nullptr) {
+            return false;  // released by Concurrent_Observer::stop()
         }
+        // The sender comes from the headers the frame already carries, and goes
+        // into the message so it can be answered: M = {origin, payload}.
+        Address from;
+        int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
+        message->origin(from.paddr(), from.port());
+        message->size(size);
+        return true;
     }
 
  private:

@@ -1,6 +1,6 @@
 /**
  * vehicle.cpp
- * INE5424 - P1 (Stage 1)
+ * INE5424
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -69,8 +69,8 @@ int Vehicle::run() {
         if (child[index] == 0) {
             // exit() rather than _exit(): this component's stack lives in
             // function-local statics and only exit() destroys them, which stops
-            // the receive thread and closes the socket. Nothing is buffered
-            // here, so flushing an inherited buffer cannot duplicate output.
+            // the receive thread and leaves the bus. Nothing is buffered here,
+            // so flushing an inherited buffer cannot duplicate output.
             std::exit(run_component(index));
         }
         if (child[index] < 0) {
@@ -81,12 +81,16 @@ int Vehicle::run() {
         ++started;
     }
 
-    // Only now, never before the fork. The socket, the SIGIO owner the kernel
-    // records for it, and the flag saying the receive thread is up would all be
-    // inherited by every child, and no child would start a thread of its own.
+    // Only now, never before the fork. The gateway's socket and the SIGIO owner
+    // the kernel records for it, the gateway's thread, this process's stack and
+    // the flag saying its receive thread is up would all be copied into every
+    // child, and fork() copies no thread. The gateway is how the components
+    // reach the other vehicles, so it lives until they have all been waited for.
+    std::unique_ptr<Vehicle_Gateway> gateway;
     unsigned int peers = 0;
     if (complete) {
         try {
+            gateway.reset(new Vehicle_Gateway);
             peers = announce();
         } catch (const std::exception &error) {
             // Same treatment the children get. Without it, a socket that fails
