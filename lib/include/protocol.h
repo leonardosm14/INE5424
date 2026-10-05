@@ -2,10 +2,17 @@
  * protocol.h
  * INE5424
  *
- * Protocol<NIC> turns Ethernet addresses into logical ones. An address is
+ * Protocol turns Ethernet addresses into logical ones. An address is
  * {vehicle MAC, component port}, which any vehicle can build for any other
- * without looking anything up. It observes the NIC by ethertype, and the
- * communicators observe it by port.
+ * without looking anything up. The communicators observe it by port.
+ *
+ * It is also where a frame's medium is decided, so no application ever chooses
+ * between the bus and the socket. Every Protocol observes a local NIC, over
+ * Shared_Engine, which is the bus the processes of one vehicle share. The
+ * vehicle's gateway binds a second NIC to that same Protocol, a NIC<Engine>
+ * over the raw socket to the other vehicles, the very interface the first stage
+ * used; that single binding is what makes a process the gateway, and the
+ * routing between the two media lives here, not in the application.
  *
  * What an address reaches, decided in send() and update():
  *
@@ -16,19 +23,25 @@
  *   {BROADCAST, port}      that role on every vehicle, this one included
  *   {BROADCAST, PORT_ANY}  everyone
  *
- * On the wire the link-layer destination is always broadcast, so the vehicle a
- * frame is for travels in the header, and update() drops what is not for us.
- * Keeping a frame off the wire is the gateway's call, made from the link-layer
- * destination: this host's own MAC means the frame stays in the vehicle.
+ * On the external interface the link-layer destination is always broadcast, so
+ * the vehicle a frame is for travels in the header. A component's Protocol
+ * delivers to its own end-points and drops what is not for us. The gateway's
+ * Protocol carries the two media: a frame off the bus bound outside the vehicle
+ * goes out the external interface, and a frame off it is put back on the bus
+ * verbatim so every component receives it with its true origin. Keeping a frame
+ * in is decided from the link-layer destination: this host's own MAC means the
+ * frame stays inside.
  *
- * The observed list is static, as the specification writes it. The NIC pointer
- * was made static to match, because the send/receive/attach/detach entry points
- * the specification declares are static and have to reach it; that is also why
- * the constructor assigns it in the body where the specification uses an
- * initialiser list. Two protocols of the same type in one process therefore
- * share both. The general unit test gets around that by giving each of its
- * hosts a different engine type, which yields a different Protocol type with
- * its own statics.
+ * The observed list and the NIC pointers are static, as the specification
+ * writes it for the NIC pointer and the observed. The send/receive/attach/detach
+ * entry points the specification declares are static and have to reach them;
+ * that is also why the constructor assigns them in the body where the
+ * specification uses an initialiser list. Exactly one Protocol is built per
+ * process, so these statics are its own, and the gateway binds its external NIC
+ * to that one Protocol instead of standing up a second: a process has a single
+ * stack, whether it bridges or not. The general unit test gives each of its
+ * hosts a different engine type, which yields a different Protocol type with its
+ * own statics.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -44,7 +57,7 @@
 #include "lib/include/observer.h"
 #include "lib/include/utils/traits.h"
 
-template <typename NIC>
+template <typename NIC, typename External>
 class Protocol : private NIC::Observer {
  public:
     static const typename NIC::Protocol_Number PROTO =
@@ -158,14 +171,36 @@ class Protocol : private NIC::Observer {
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "packet must be header plus data");
 
  protected:
+    // Every process builds exactly one of these, over its local bus. A gateway
+    // then binds an external NIC to it with bind_external(); nothing else does.
     Protocol(NIC *nic) {
         _nic = nic;
+        _external = nullptr;
         _nic->attach(this, PROTO);
     }
 
  public:
     ~Protocol() {
         _nic->detach(this, PROTO);
+        if (_external != nullptr) {
+            _external->detach(this, PROTO);
+        }
+    }
+
+    // Makes this process the gateway: the one Protocol it already has starts
+    // carrying a second medium, the external interface to the other vehicles.
+    // The routing between the two then lives in send() and update(); the caller
+    // only owns the external NIC's lifetime.
+    void bind_external(External *external) {
+        _external = external;
+        _external->attach(this, PROTO);
+    }
+
+    void unbind_external() {
+        if (_external != nullptr) {
+            _external->detach(this, PROTO);
+            _external = nullptr;
+        }
     }
 
     static int send(Address from, Address to, const void *data, unsigned int size) {
@@ -185,7 +220,13 @@ class Protocol : private NIC::Observer {
         *packet->header() = Header(to.paddr(), from.port(), to.port(), size);
         std::memcpy(packet->template data<unsigned char>(), data, size);
 
+        // The bus reaches the siblings, and a component's own gateway picks the
+        // frame up there to carry it out. A gateway end-point short-cuts that
+        // and puts an outward-bound frame on the external interface itself.
         int sent = _nic->send(buf);
+        if (_external != nullptr && !inside) {
+            _external->send(buf);
+        }
         _nic->free(buf);
         return sent > 0 ? static_cast<int>(size) : -1;
     }
@@ -219,12 +260,43 @@ class Protocol : private NIC::Observer {
     }
 
  private:
-    void update(typename NIC::Observed *, typename NIC::Protocol_Number, Buffer *buf) override {
+    void update(typename NIC::Observed *obs, typename NIC::Protocol_Number, Buffer *buf) override {
+        bool from_external =
+                (_external != nullptr) && (obs == static_cast<typename External::Observed *>(_external));
+
         if (buf->size() < sizeof(Ethernet::Header) + sizeof(Header)) {
+            if (from_external) {
+                _external->free(buf);
+            } else {
+                _nic->free(buf);
+            }
+            return;
+        }
+
+        // A frame from another vehicle. The gateway puts it back on the bus
+        // exactly as it arrived, so every component receives it with its true
+        // origin, then lets it go. The gateway keeps no end-points of its own.
+        if (from_external) {
+            _nic->send(buf);
+            _external->free(buf);
+            return;
+        }
+
+        Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
+
+        // A frame off the bus, seen by the gateway: carry it out unless it is
+        // for this vehicle. The link-layer destination the sender set is the
+        // whole decision, so own MAC keeps the frame inside.
+        if (_external != nullptr) {
+            if (buf->frame()->header.dst != _nic->address()) {
+                _external->send(buf);
+            }
             _nic->free(buf);
             return;
         }
-        Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
+
+        // A frame off the bus, seen by a component: deliver it to this process's
+        // end-points, dropping what is not for us.
         const Physical_Address &host = packet->header()->host();
         if (host != Physical_Address::BROADCAST && host != _nic->address()) {
             _nic->free(buf);
@@ -241,22 +313,29 @@ class Protocol : private NIC::Observer {
     }
 
     static NIC *_nic;
+    // The external interface, present only in the vehicle's gateway: a
+    // NIC<Engine> over the raw socket. A null here is what tells a component's
+    // Protocol apart from its gateway's.
+    static External *_external;
     // Channel protocols are usually singletons, and this one is: the library
     // builds one stack per process and hands it out.
     static Observed _observed;
 };
 
-template <typename NIC>
-const typename NIC::Protocol_Number Protocol<NIC>::PROTO;
+template <typename NIC, typename External>
+const typename NIC::Protocol_Number Protocol<NIC, External>::PROTO;
 
-template <typename NIC>
-NIC *Protocol<NIC>::_nic = nullptr;
+template <typename NIC, typename External>
+NIC *Protocol<NIC, External>::_nic = nullptr;
 
-template <typename NIC>
-typename Protocol<NIC>::Observed Protocol<NIC>::_observed;
+template <typename NIC, typename External>
+External *Protocol<NIC, External>::_external = nullptr;
 
-template <typename NIC>
-const typename Protocol<NIC>::Address Protocol<NIC>::Address::BROADCAST(
-        Ethernet::Address::BROADCAST, Protocol<NIC>::PORT_ANY);
+template <typename NIC, typename External>
+typename Protocol<NIC, External>::Observed Protocol<NIC, External>::_observed;
+
+template <typename NIC, typename External>
+const typename Protocol<NIC, External>::Address Protocol<NIC, External>::Address::BROADCAST(
+        Ethernet::Address::BROADCAST, Protocol<NIC, External>::PORT_ANY);
 
 #endif  // PROTOCOL_H_

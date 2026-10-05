@@ -3,14 +3,12 @@
  * INE5424
  *
  * The vehicle's gateway, its RCU: the one process of the vehicle that holds the
- * raw socket. It joins the local bus like any component and carries frames
- * between the two media. A frame a component sends goes to the wire unless it
- * is addressed to this vehicle's own MAC, which keeps it inside; a frame from
- * the wire goes to every process of the vehicle. Deciding whether a frame is
- * for them stays with each process's protocol.
- *
- * Wire is the transport to the other vehicles: Engine in the library, a stand-in
- * in the unit tests.
+ * raw socket. It is not a forwarder of its own any more; it is just the process
+ * that runs a Protocol over both media at once. That Protocol, built with a
+ * second NIC for the wire, is where frames are routed between the vehicle's bus
+ * and the other vehicles. Building the two NICs and the Protocol is the whole
+ * job: the NICs' own receive threads drive the bridging, so there is no loop to
+ * run here.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -18,73 +16,52 @@
 #ifndef GATEWAY_H_
 #define GATEWAY_H_
 
-#include <thread>
+#include "lib/include/engine.h"
+#include "lib/include/nic.h"
+#include "lib/include/protocol.h"
+#include "lib/include/shared_engine.h"
 
-#include "lib/include/ethernet.h"
-#include "lib/include/local_bus.h"
-#include "lib/include/utils/semaphore.h"
-#include "lib/include/utils/traits.h"
-
-template <typename Wire>
-class Gateway {
+// NIC's start()/stop() are protected, so each medium is a trivial subclass that
+// re-exposes them, the same way the component stack does for its own NIC.
+class Gateway_Local_NIC : public NIC<Shared_Engine> {
  public:
-    explicit Gateway(key_t key = Traits<Local_Bus>::KEY)
-            : _bus(key), _wire(&_bus.arrival()), _running(true), _thread(&Gateway::forward, this) {
+    using NIC::start;
+    using NIC::stop;
+};
+
+class Gateway_Wire_NIC : public NIC<Engine> {
+ public:
+    using NIC::start;
+    using NIC::stop;
+};
+
+class Vehicle_Gateway {
+ public:
+    // The Protocol spanning the bus and the wire. A different type from the
+    // components' Channel, so it carries its own statics; they run in separate
+    // processes regardless.
+    typedef Protocol<Gateway_Local_NIC, Gateway_Wire_NIC> Bridge;
+
+    // The receive threads start once both NICs and the Protocol exist, so no
+    // frame is drained before the Protocol is there to route it.
+    Vehicle_Gateway() : _bridge(&_local, &_wire) {
+        _local.start();
+        _wire.start();
     }
 
-    // The thread stops before the wire and the bus it uses are destroyed, and
-    // the wire, which uninstalls the SIGIO handler, goes before the bus whose
-    // semaphore that handler posts.
-    ~Gateway() {
-        _state.p();
-        _running = false;
-        _state.v();
-        _bus.arrival().v();
-        _thread.join();
+    // The threads stop before the NICs they drain cease to exist.
+    ~Vehicle_Gateway() {
+        _local.stop();
+        _wire.stop();
     }
 
-    Gateway(const Gateway &) = delete;
-    Gateway &operator=(const Gateway &) = delete;
+    Vehicle_Gateway(const Vehicle_Gateway &) = delete;
+    Vehicle_Gateway &operator=(const Vehicle_Gateway &) = delete;
 
  private:
-    // Both media post the same semaphore, so one wait covers both, and each
-    // wake-up drains both: a signal does not queue, and neither does a burst.
-    // Nobody is left to tell when a send fails here, since the sender returned
-    // long ago; the frame is lost the way it would be on a noisy wire.
-    void forward() {
-        Ethernet::Frame frame;
-        while (running()) {
-            for (;;) {
-                int size = _bus.consume(&frame);
-                if (size > 0) {
-                    if (frame.header.dst != _wire.address()) {
-                        _wire.send(&frame, size);
-                    }
-                    continue;
-                }
-                size = _wire.receive(&frame, sizeof(frame));
-                if (size > 0) {
-                    _bus.produce(&frame, size);
-                    continue;
-                }
-                break;
-            }
-            _bus.arrival().p();
-        }
-    }
-
-    bool running() {
-        _state.p();
-        bool result = _running;
-        _state.v();
-        return result;
-    }
-
-    Local_Bus _bus;
-    Wire _wire;
-    Semaphore _state{1};
-    bool _running;
-    std::thread _thread;
+    Gateway_Local_NIC _local;
+    Gateway_Wire_NIC _wire;
+    Bridge _bridge;
 };
 
 #endif  // GATEWAY_H_

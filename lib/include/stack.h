@@ -16,7 +16,6 @@
 
 #include "lib/include/communicator.h"
 #include "lib/include/engine.h"
-#include "lib/include/gateway.h"
 #include "lib/include/message.h"
 #include "lib/include/nic.h"
 #include "lib/include/protocol.h"
@@ -32,6 +31,17 @@ class Network_Interface : public NIC<Shared_Engine> {
     using NIC::stop;
 };
 
+// The external interface is nothing but the stage-one NIC<Engine> over the raw
+// socket. Only the gateway ever builds one.
+class External_Interface : public NIC<Engine> {
+ public:
+    using NIC::start;
+    using NIC::stop;
+};
+
+// The one Channel every agent uses: a component, or the vehicle itself when it
+// talks to the others. It spans the bus alone; reaching the other vehicles is
+// the gateway's job, over the same bus.
 class Channel : public Protocol<Network_Interface> {
  public:
     explicit Channel(Network_Interface *nic) : Protocol<Network_Interface>(nic) {
@@ -39,7 +49,6 @@ class Channel : public Protocol<Network_Interface> {
 };
 
 typedef Communicator<Channel> Endpoint;
-typedef Gateway<Engine> Vehicle_Gateway;
 typedef Channel::Address Address;
 typedef Channel::Port Port;
 
@@ -54,5 +63,41 @@ Channel *channel();
 // This host's address on the given port. The physical half comes from the
 // interface, which is the library's business and not the application's.
 Address local(Port port);
+
+// The vehicle's gateway. It carries no end-points of its own: it is a Protocol
+// over its own membership of the bus and the external interface, and it only
+// routes between the two. That is why it is a type apart from Channel, with its
+// own statics and its own bus slot: sharing the agents' slot would hide from
+// them every frame it put back on the bus, since the bus never delivers to the
+// sender's own slot. Build it after the components are forked, as fork copies no
+// thread and no socket.
+class Bridge : public Protocol<Network_Interface, External_Interface> {
+ public:
+    explicit Bridge(Network_Interface *nic)
+            : Protocol<Network_Interface, External_Interface>(nic) {
+    }
+};
+
+class Gateway {
+ public:
+    Gateway() : _bridge(&_local) {
+        _bridge.bind_external(&_external);
+        _local.start();
+        _external.start();
+    }
+    ~Gateway() {
+        _external.stop();
+        _local.stop();
+        _bridge.unbind_external();
+    }
+
+    Gateway(const Gateway &) = delete;
+    Gateway &operator=(const Gateway &) = delete;
+
+ private:
+    Network_Interface _local;
+    External_Interface _external;
+    Bridge _bridge;
+};
 
 #endif  // STACK_H_

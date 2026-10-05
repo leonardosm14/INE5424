@@ -23,7 +23,7 @@ class Message;
 template <typename Engine>
 class NIC;
 
-template <typename NIC>
+template <typename NIC, typename External = NIC>
 class Protocol;
 
 // Two halves rather than one pool, so a burst of arrivals cannot leave the
@@ -35,8 +35,10 @@ struct Traits<NIC<Engine>> {
     static constexpr unsigned int RECEIVE_BUFFERS = 16;
 };
 
-template <typename NIC>
-struct Traits<Protocol<NIC>> {
+// The ethertype is the project's, the same whichever media the protocol spans,
+// so the specialisation covers every pairing of local and external NIC.
+template <typename NIC, typename External>
+struct Traits<Protocol<NIC, External>> {
     // IANA's IEEE 802 registry reserves 88B5 and 88B6 as local experimental
     // ethertypes, for in-house protocols like this one. The unit tests use the
     // other one as the number nobody registered for.

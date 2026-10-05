@@ -86,11 +86,11 @@ int Vehicle::run() {
     // the flag saying its receive thread is up would all be copied into every
     // child, and fork() copies no thread. The gateway is how the components
     // reach the other vehicles, so it lives until they have all been waited for.
-    std::unique_ptr<Vehicle_Gateway> gateway;
+    std::unique_ptr<Gateway> gateway;
     unsigned int peers = 0;
     if (complete) {
         try {
-            gateway.reset(new Vehicle_Gateway);
+            gateway.reset(new Gateway);
             peers = announce();
         } catch (const std::exception &error) {
             // Same treatment the children get. Without it, a socket that fails

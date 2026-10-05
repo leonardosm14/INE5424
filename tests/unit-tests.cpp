@@ -1870,17 +1870,27 @@ void the_whole_stack_runs_over_shared_memory_between_processes() {
 }
 
 // ---------------------------------------------------------------------------
-// The gateway, over a stand-in for the socket. A component on the bus sends a
-// frame for its own vehicle and then a broadcast: only the broadcast may reach
-// the wire. The bus keeps a mailbox first in first out, so by the time the
-// broadcast is on the wire the local frame has already been dealt with, and its
-// absence there is final. Then a frame comes in from the wire and has to reach
-// the component.
+// The gateway. In the library it is the one Channel of the process with an
+// external interface bound to it; here it is the same, over test media: a local
+// NIC on the vehicle bus and an external NIC on a stand-in for the socket. The
+// routing between the two lives in the Protocol, so these tests build a gateway
+// exactly as the library does and drive the Protocol through it.
+//
+// Test_Wire is that stand-in: a NIC engine like the real NIC<Engine>. It records
+// what the gateway sends out and lets a test inject frames as if they came from
+// another vehicle, posting the arrival its receive thread sleeps on the way
+// SIGIO does for the socket.
 class Test_Wire {
- public:
-    explicit Test_Wire(Semaphore *arrival) {
+ protected:
+    Test_Wire() {
         std::lock_guard<std::mutex> lock(guard());
-        state().arrival = arrival;
+        state().arrival = &_arrival;
+    }
+    ~Test_Wire() {
+        std::lock_guard<std::mutex> lock(guard());
+        if (state().arrival == &_arrival) {
+            state().arrival = nullptr;
+        }
     }
 
     int send(const void *frame, unsigned int size) {
@@ -1889,7 +1899,7 @@ class Test_Wire {
             std::lock_guard<std::mutex> lock(guard());
             state().sent.emplace_back(bytes, bytes + size);
         }
-        state().went_out.arrive();
+        state().progressed.notify_all();
         return static_cast<int>(size);
     }
 
@@ -1909,11 +1919,19 @@ class Test_Wire {
         return own;
     }
 
+    void wait_event() {
+        _arrival.p();
+    }
+    void signal_event() {
+        _arrival.v();
+    }
+
+ public:
     // What SIGIO does for the real socket: the frames are there, post arrival.
     // Once for the whole burst, because a signal does not queue.
     static void inject(const void *frame, unsigned int size, unsigned int copies = 1) {
         const unsigned char *bytes = static_cast<const unsigned char *>(frame);
-        Semaphore *arrival;
+        Semaphore *arrival = nullptr;
         {
             std::lock_guard<std::mutex> lock(guard());
             for (unsigned int i = 0; i < copies; ++i) {
@@ -1921,7 +1939,9 @@ class Test_Wire {
             }
             arrival = state().arrival;
         }
-        arrival->v();
+        if (arrival != nullptr) {
+            arrival->v();
+        }
     }
 
     static std::vector<std::vector<unsigned char>> sent() {
@@ -1929,8 +1949,19 @@ class Test_Wire {
         return state().sent;
     }
 
+    // Blocks until at least this many frames have left, so a test never races
+    // the gateway's receive thread.
     static bool went_out(unsigned int frames) {
-        return state().went_out.reached(frames);
+        std::unique_lock<std::mutex> lock(guard());
+        return state().progressed.wait_for(lock, std::chrono::seconds(10),
+                                           [frames] { return state().sent.size() >= frames; });
+    }
+
+    // The recorded state is shared and static, so each test starts it clean.
+    static void reset() {
+        std::lock_guard<std::mutex> lock(guard());
+        state().inbox.clear();
+        state().sent.clear();
     }
 
  private:
@@ -1938,7 +1969,7 @@ class Test_Wire {
         Semaphore *arrival = nullptr;
         std::deque<std::vector<unsigned char>> inbox;
         std::vector<std::vector<unsigned char>> sent;
-        Latch went_out;
+        std::condition_variable progressed;
     };
 
     static State &state() {
@@ -1949,85 +1980,17 @@ class Test_Wire {
         static std::mutex lock;
         return lock;
     }
+
+    Semaphore _arrival{0};
 };
 
-void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
-    alarm(20);
-    const key_t key = bus_key(8);
-    {
-        Gateway<Test_Wire> gateway(key);
-        Local_Bus component(key);
-        const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
-
-        Ethernet::Frame local = {};
-        local.header.dst = own;
-        local.header.src = own;
-        local.payload[0] = 'L';
-        check(component.produce(&local, sizeof(Ethernet::Header) + 1), "a frame for this vehicle");
-
-        Ethernet::Frame outgoing = {};
-        outgoing.header.dst = Ethernet::Address::BROADCAST;
-        outgoing.header.src = own;
-        outgoing.payload[0] = 'B';
-        check(component.produce(&outgoing, sizeof(Ethernet::Header) + 1), "and a broadcast");
-
-        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
-        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
-        check(wire.size() == 1 && wire[0][sizeof(Ethernet::Header)] == 'B',
-              "and it alone: the frame for this vehicle never leaves it");
-
-        Ethernet::Frame incoming = {};
-        incoming.header.dst = Ethernet::Address::BROADCAST;
-        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
-        incoming.payload[0] = 'W';
-        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1);
-
-        component.arrival().p();
-        Ethernet::Frame delivered = {};
-        check(component.consume(&delivered) == sizeof(Ethernet::Header) + 1 &&
-                      delivered.payload[0] == 'W',
-              "a frame from another vehicle reaches the component through the bus");
-    }
-    check(bus_is_gone(key), "and the bus goes when the gateway and the component leave");
-    alarm(0);
-}
-
-// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
-// to empty the socket: reading one frame per wake-up would strand the rest of
-// the burst until more traffic happened to come.
-void the_gateway_drains_a_burst_behind_one_notification() {
-    alarm(20);
-    const key_t key = bus_key(9);
-    const unsigned int BURST = 16;
-    {
-        Gateway<Test_Wire> gateway(key);
-        Local_Bus component(key);
-
-        Ethernet::Frame incoming = {};
-        incoming.header.dst = Ethernet::Address::BROADCAST;
-        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
-        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1, BURST);
-
-        bool all = true;
-        for (unsigned int i = 0; i < BURST; ++i) {
-            component.arrival().p();
-            Ethernet::Frame delivered;
-            all &= component.consume(&delivered) == sizeof(Ethernet::Header) + 1;
-        }
-        check(all, "every frame of the burst reaches the component, woken once");
-    }
-    alarm(0);
-}
-
-// One vehicle, whole: two components with the real stack over Shared_Engine and
-// the gateway, over the wire stand-in. Everything the address table promises,
-// end to end. A frame for this vehicle reaches the sibling and stays off the
-// wire; a frame for another vehicle goes out and is not delivered here; a
-// broadcast does both; and a frame from another vehicle comes in carrying its
-// sender as the origin.
+// The vehicle every gateway test shares: one bus, one MAC the whole vehicle
+// answers to. The key is set per test so each runs on a bus of its own.
 key_t vehicle_key;
 const Ethernet::Address VEHICLE_MAC(0x02, 0, 0, 0, 0, 0x41);
 
+// A component of the vehicle, with the real stack over the shared bus. The tag
+// gives each its own Protocol statics, as the bus engine does for its NIC.
 template <int COMPONENT>
 class Sibling_Engine : public Shared_Engine {
  protected:
@@ -2049,11 +2012,157 @@ class Sibling_Channel : public Protocol<Sibling_NIC<COMPONENT>> {
     }
 };
 
+// The gateway's own media: a local NIC on the vehicle bus and the external NIC
+// on the wire stand-in. The tag keeps each test's gateway Protocol statics apart.
+template <int TAG>
+class Gateway_Local_Engine : public Shared_Engine {
+ protected:
+    Gateway_Local_Engine() : Shared_Engine(vehicle_key, VEHICLE_MAC) {
+    }
+};
+
+template <int TAG>
+class Gateway_Local_NIC : public NIC<Gateway_Local_Engine<TAG>> {
+ public:
+    using NIC<Gateway_Local_Engine<TAG>>::start;
+    using NIC<Gateway_Local_Engine<TAG>>::stop;
+};
+
+class Gateway_External_NIC : public NIC<Test_Wire> {
+ public:
+    using NIC::start;
+    using NIC::stop;
+};
+
+template <int TAG>
+class Gateway_Channel : public Protocol<Gateway_Local_NIC<TAG>, Gateway_External_NIC> {
+ public:
+    explicit Gateway_Channel(Gateway_Local_NIC<TAG> *nic)
+            : Protocol<Gateway_Local_NIC<TAG>, Gateway_External_NIC>(nic) {
+    }
+};
+
+// A gateway built the way the library's Gateway builds it: one Channel over the
+// bus, with the external interface bound to it so the Protocol starts bridging.
+// The threads stop before the NICs they drain cease to exist.
+template <int TAG>
+class Test_Gateway {
+ public:
+    Test_Gateway() : _channel(&_local) {
+        _channel.bind_external(&_external);
+        _local.start();
+        _external.start();
+    }
+    ~Test_Gateway() {
+        _external.stop();
+        _local.stop();
+        _channel.unbind_external();
+    }
+    Test_Gateway(const Test_Gateway &) = delete;
+    Test_Gateway &operator=(const Test_Gateway &) = delete;
+
+ private:
+    Gateway_Local_NIC<TAG> _local;
+    Gateway_External_NIC _external;
+    Gateway_Channel<TAG> _channel;
+};
+
+void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
+    alarm(20);
+    vehicle_key = bus_key(8);
+    Test_Wire::reset();
+    {
+        Test_Gateway<8> gateway;
+
+        Sibling_NIC<8> comp_nic;
+        Sibling_Channel<8> comp_channel(&comp_nic);
+        comp_nic.start();
+        Communicator<Sibling_Channel<8>> component(
+                &comp_channel, Sibling_Channel<8>::Address(VEHICLE_MAC, PORT_A));
+
+        const Sibling_Channel<8>::Address from(VEHICLE_MAC, PORT_A);
+
+        // A frame for this vehicle, then a broadcast. The bus is first in first
+        // out, so by the time the broadcast is on the wire the local one has
+        // already been handled, and its absence from the wire is final.
+        const char inside = 'L';
+        Sibling_Channel<8>::send(from, Sibling_Channel<8>::Address(VEHICLE_MAC, PORT_B), &inside, 1);
+        const char everyone = 'B';
+        Sibling_Channel<8>::send(from, Sibling_Channel<8>::Address::BROADCAST, &everyone, 1);
+
+        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        const unsigned int letter_at =
+                sizeof(Ethernet::Header) + sizeof(Sibling_Channel<8>::Header);
+        check(wire.size() == 1 && wire[0][letter_at] == 'B',
+              "and it alone: the frame for this vehicle never leaves it");
+
+        // A frame from another vehicle has to reach the component through the bus.
+        const Ethernet::Address other(0x02, 0, 0, 0, 0, 0x42);
+        Ethernet::Frame incoming = {};
+        Exchange payload = {ANSWER, 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<8>::PROTO, PORT_B, PORT_A, payload);
+        incoming.header.src = other;
+        Test_Wire::inject(&incoming, size);
+
+        Message from_outside;
+        check(component.receive(&from_outside) && from_outside.origin().port == PORT_B &&
+                      from_outside.origin().paddr == other,
+              "a frame from another vehicle reaches the component through the bus");
+        comp_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "and the bus goes when the gateway and the component leave");
+    alarm(0);
+}
+
+// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
+// to empty the socket: reading one frame per wake-up would strand the rest of
+// the burst until more traffic happened to come.
+void the_gateway_drains_a_burst_behind_one_notification() {
+    alarm(20);
+    vehicle_key = bus_key(9);
+    Test_Wire::reset();
+    const unsigned int BURST = 16;
+    {
+        Test_Gateway<9> gateway;
+
+        Sibling_NIC<9> comp_nic;
+        Sibling_Channel<9> comp_channel(&comp_nic);
+        comp_nic.start();
+        Communicator<Sibling_Channel<9>> component(
+                &comp_channel, Sibling_Channel<9>::Address(VEHICLE_MAC, PORT_A));
+
+        // A whole burst from the wire, behind a single arrival.
+        Ethernet::Frame incoming = {};
+        Exchange payload = {ANSWER, 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<9>::PROTO, PORT_B, PORT_A, payload);
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        Test_Wire::inject(&incoming, size, BURST);
+
+        bool all = true;
+        for (unsigned int i = 0; i < BURST; ++i) {
+            Message message;
+            all &= component.receive(&message);
+        }
+        check(all, "every frame of the burst reaches the component, woken once");
+        comp_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "the bus goes when they leave");
+    alarm(0);
+}
+
+// One vehicle, whole: two components with the real stack over Shared_Engine and
+// the gateway, over the wire stand-in. Everything the address table promises,
+// end to end. A frame for this vehicle reaches the sibling and stays off the
+// wire; a frame for another vehicle goes out and is not delivered here; a
+// broadcast does both; and a frame from another vehicle comes in carrying its
+// sender as the origin.
 void a_vehicle_talks_inside_and_out_through_its_gateway() {
     alarm(20);
     vehicle_key = bus_key(10);
+    Test_Wire::reset();
     {
-        Gateway<Test_Wire> gateway(vehicle_key);
+        Test_Gateway<10> gateway;
         Sibling_NIC<1> sensor_nic;
         Sibling_Channel<1> sensor_channel(&sensor_nic);
         sensor_nic.start();
