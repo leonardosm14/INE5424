@@ -7,6 +7,7 @@ CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -pedantic -pthread -I.
 
 BUILD := build
 LOGS := logs
+HANDOVER_LOGS := logs-handover
 
 APP := $(BUILD)/vehicle
 IMAGE := $(BUILD)/initramfs.cpio
@@ -27,20 +28,25 @@ HEADERS := $(shell find app lib/include -name '*.h')
 # which the next make would mistake for finished work.
 .DELETE_ON_ERROR:
 
-.PHONY: all test app image fleet latency clean
+.PHONY: all test app image fleet handover latency clean
 
 all: test
 
 # The evaluation path in order, stopping at the first failure: the checks that
 # need no network, then five vehicles talking over the virtual one, then the
-# latency worked out from the captures that run produced.
+# latency worked out from the captures that run produced. The master's departure
+# comes last, since it kills one of the vehicles on purpose.
 test: $(UNIT_TESTS) $(IMAGE) $(ANALYZER)
 	./$(UNIT_TESTS)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
 	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/local.txt
+	./tests/run-handover.sh $(IMAGE) $(HANDOVER_LOGS)
 
 app: $(APP)
 image: $(IMAGE)
+
+handover: $(IMAGE)
+	./tests/run-handover.sh $(IMAGE) $(HANDOVER_LOGS)
 
 fleet: $(IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
@@ -89,4 +95,4 @@ $(ANALYZER): tests/analyze-capture.cpp $(HEADERS)
 	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
 
 clean:
-	rm -rf $(BUILD) $(LOGS)
+	rm -rf $(BUILD) $(LOGS) $(HANDOVER_LOGS)

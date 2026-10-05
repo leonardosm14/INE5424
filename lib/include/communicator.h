@@ -60,11 +60,14 @@ class Communicator
         if (buf == nullptr) {
             return false;  // released by Concurrent_Observer::stop()
         }
-        // The sender comes from the headers the frame already carries, and goes
-        // into the message so it can be answered: M = {origin, payload}.
+        // The sender and the origin timestamp come from the headers the frame
+        // already carries, and go into the message so it can be answered and
+        // placed in time: M = {origin, timestamp, payload}.
         Address from;
-        int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
+        long long timestamp = 0;
+        int size = _channel->receive(buf, &from, &timestamp, message->data(), Message::MAX_SIZE);
         message->origin(from.paddr(), from.port());
+        message->timestamp(timestamp);
         message->size(size);
         return true;
     }

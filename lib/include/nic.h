@@ -134,6 +134,17 @@ class NIC : public Ethernet,
         return _statistics;
     }
 
+    // The vehicle's PTP clock offset, carried by whichever Engine this NIC runs
+    // on. Only the shared-memory bus holds a real one; the raw socket returns
+    // zero, since the wire is never stamped here.
+    long long clock_offset() {
+        return Engine::clock_offset();
+    }
+
+    void adjust_clock(long long delta) {
+        Engine::adjust_clock(delta);
+    }
+
     using Observed::attach;
     using Observed::detach;
 

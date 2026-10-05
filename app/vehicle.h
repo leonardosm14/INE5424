@@ -26,7 +26,9 @@ class Vehicle {
     int run_component(unsigned int index);
 
     // The vehicle is an agent as well, and reaches the others through the same
-    // end-point its components use. Returns how many of them it heard.
+    // end-point its components use, from a process of its own. Returns how many
+    // of them it heard.
+    int run_announce();
     unsigned int announce();
 
     unsigned int _id;

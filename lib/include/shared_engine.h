@@ -47,6 +47,17 @@ class Shared_Engine {
         _bus.arrival().v();
     }
 
+    // The vehicle's shared clock offset, written by the gateway's PTP and read
+    // by every process on the send path. It lives in the bus segment so all the
+    // processes of the vehicle agree on the corrected time.
+    long long clock_offset() {
+        return _bus.clock_offset();
+    }
+
+    void adjust_clock(long long delta) {
+        _bus.adjust_clock(delta);
+    }
+
  private:
     Local_Bus _bus;
     Ethernet::Address _address;

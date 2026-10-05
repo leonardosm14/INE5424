@@ -60,18 +60,21 @@ bool booted_as_vehicle() {
 }  // namespace
 
 int Vehicle::run() {
-    pid_t child[COMPONENTS];
+    // One child per component, plus one for the vehicle's own announcement: the
+    // gateway process keeps no end-points, so the vehicle talks as an agent of
+    // its own like the components do.
+    pid_t child[COMPONENTS + 1];
     unsigned int started = 0;
     bool complete = true;
 
-    for (unsigned int index = 0; index < COMPONENTS; ++index) {
+    for (unsigned int index = 0; index <= COMPONENTS; ++index) {
         child[index] = fork();
         if (child[index] == 0) {
             // exit() rather than _exit(): this component's stack lives in
             // function-local statics and only exit() destroys them, which stops
             // the receive thread and leaves the bus. Nothing is buffered here,
             // so flushing an inherited buffer cannot duplicate output.
-            std::exit(run_component(index));
+            std::exit(index < COMPONENTS ? run_component(index) : run_announce());
         }
         if (child[index] < 0) {
             std::fprintf(stderr, "vm%u: failed to fork component %u\n", _id, index);
@@ -87,11 +90,9 @@ int Vehicle::run() {
     // child, and fork() copies no thread. The gateway is how the components
     // reach the other vehicles, so it lives until they have all been waited for.
     std::unique_ptr<Gateway> gateway;
-    unsigned int peers = 0;
     if (complete) {
         try {
-            gateway.reset(new Gateway);
-            peers = announce();
+            gateway.reset(new Gateway(_id));
         } catch (const std::exception &error) {
             // Same treatment the children get. Without it, a socket that fails
             // to open aborts this process, the children already forked are never
@@ -113,8 +114,18 @@ int Vehicle::run() {
         }
     }
 
-    std::printf("VEHICLE vm=%u port=%u peers=%u\n", _id, PORT_VEHICLE, peers);
     return failures == 0 ? 0 : 1;
+}
+
+int Vehicle::run_announce() {
+    try {
+        unsigned int peers = announce();
+        std::printf("VEHICLE vm=%u port=%u peers=%u\n", _id, PORT_VEHICLE, peers);
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "vm%u announce: %s\n", _id, error.what());
+        return 1;
+    }
 }
 
 // Announces this vehicle and listens for the others doing the same, over the

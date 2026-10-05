@@ -37,6 +37,16 @@ class Engine {
     void wait_event();
     void signal_event();
 
+    // The socket side carries no shared clock: the PTP offset lives on the bus,
+    // where every process of the vehicle reads it. Frames crossing the wire are
+    // already stamped by the originating component's Protocol and bridged
+    // verbatim, so nothing is ever stamped here.
+    long long clock_offset() const {
+        return 0;
+    }
+    void adjust_clock(long long) {
+    }
+
  public:
     Engine(const Engine &) = delete;
     Engine &operator=(const Engine &) = delete;

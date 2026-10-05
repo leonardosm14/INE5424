@@ -19,7 +19,10 @@
 #include "lib/include/message.h"
 #include "lib/include/nic.h"
 #include "lib/include/protocol.h"
+#include "lib/include/ptp.h"
 #include "lib/include/shared_engine.h"
+
+#include <memory>
 
 // NIC and Protocol have protected constructors, so a stack is built by
 // specialising them rather than by instantiating them directly. This is the
@@ -39,12 +42,13 @@ class External_Interface : public NIC<Engine> {
     using NIC::stop;
 };
 
-// The one Channel every agent uses: a component, or the vehicle itself when it
-// talks to the others. It spans the bus alone; reaching the other vehicles is
-// the gateway's job, over the same bus.
-class Channel : public Protocol<Network_Interface> {
+// The one Channel every process builds, over its bus NIC. It is the same type in a
+// component and in the gateway: the gateway just binds the external interface to
+// it (Protocol::bind_external), which is what makes a process the gateway.
+class Channel : public Protocol<Network_Interface, External_Interface> {
  public:
-    explicit Channel(Network_Interface *nic) : Protocol<Network_Interface>(nic) {
+    explicit Channel(Network_Interface *nic)
+            : Protocol<Network_Interface, External_Interface>(nic) {
     }
 };
 
@@ -64,31 +68,35 @@ Channel *channel();
 // interface, which is the library's business and not the application's.
 Address local(Port port);
 
-// The vehicle's gateway. It carries no end-points of its own: it is a Protocol
-// over its own membership of the bus and the external interface, and it only
-// routes between the two. That is why it is a type apart from Channel, with its
-// own statics and its own bus slot: sharing the agents' slot would hide from
-// them every frame it put back on the bus, since the bus never delivers to the
-// sender's own slot. Build it after the components are forked, as fork copies no
-// thread and no socket.
-class Bridge : public Protocol<Network_Interface, External_Interface> {
- public:
-    explicit Bridge(Network_Interface *nic)
-            : Protocol<Network_Interface, External_Interface>(nic) {
-    }
-};
+// The vehicle's gateway: the process holding the raw socket. It keeps no
+// end-points, so it never calls channel(); it owns its own Channel over its own
+// bus NIC and binds the external interface to it. Build it after the components
+// are forked, as fork copies no thread and no socket.
+// The vehicle that starts as the PTP master. If it goes away, the slave with
+// the lowest MAC takes over (see ptp.h).
+static const unsigned int PTP_MASTER_ID = 1;
 
 class Gateway {
  public:
-    Gateway() : _bridge(&_local) {
-        _bridge.bind_external(&_external);
+    explicit Gateway(unsigned int vehicle_id) : _channel(&_local) {
+        _channel.bind_external(&_external);
         _local.start();
         _external.start();
+
+        // The offset lives on the bus, so every process of the vehicle reads it.
+        Network_Interface *local = &_local;
+        _ptp.reset(new PTP(vehicle_id == PTP_MASTER_ID, _external.address(), &Channel::send_ptp,
+                           [local] { return local->clock_offset(); },
+                           [local](long long delta) { local->adjust_clock(delta); }));
+        Channel::attach_ptp(_ptp.get());
+        _ptp->start();
     }
     ~Gateway() {
+        _ptp->stop();
+        Channel::detach_ptp();
         _external.stop();
         _local.stop();
-        _bridge.unbind_external();
+        _channel.unbind_external();
     }
 
     Gateway(const Gateway &) = delete;
@@ -97,7 +105,8 @@ class Gateway {
  private:
     Network_Interface _local;
     External_Interface _external;
-    Bridge _bridge;
+    Channel _channel;
+    std::unique_ptr<PTP> _ptp;
 };
 
 #endif  // STACK_H_

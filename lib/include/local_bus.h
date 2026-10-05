@@ -156,6 +156,25 @@ class Local_Bus {
         return _shared->mailbox[_slot].arrival;
     }
 
+    // The PTP offset the vehicle's clock carries, shared by every process that
+    // maps the segment so they all read the same corrected time. The gateway's
+    // PTP writes it; the components only read it. Guarded like the ring, since
+    // it is read on the send path and written off the PTP exchange.
+    long long clock_offset() {
+        _shared->clock_lock.p();
+        long long value = _shared->clock_offset;
+        _shared->clock_lock.v();
+        return value;
+    }
+
+    // Added to, never assigned, so a correction only nudges the clock and two
+    // of them never lose one another.
+    void adjust_clock(long long delta) {
+        _shared->clock_lock.p();
+        _shared->clock_offset += delta;
+        _shared->clock_lock.v();
+    }
+
  private:
     struct Slot {
         unsigned int size;
@@ -176,6 +195,8 @@ class Local_Bus {
     struct Shared {
         unsigned int joined = 0;
         unsigned int present = 0;
+        Semaphore clock_lock{1, true};
+        long long clock_offset = 0;
         Mailbox mailbox[MEMBERS];
     };
 

@@ -149,6 +149,12 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
         return;
     }
 
+    Channel::Header protocol;
+    std::memcpy(&protocol, frame + sizeof(Ethernet::Header), sizeof(protocol));
+    if (protocol.to() == Channel::PORT_PTP) {
+        return;  // clock sync, not an application message
+    }
+
     Payload payload;
     std::memcpy(&payload, frame + sizeof(Ethernet::Header) + sizeof(Channel::Header),
                 sizeof(payload));

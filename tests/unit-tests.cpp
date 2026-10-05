@@ -104,15 +104,15 @@ void protocol_addressing() {
 
 void protocol_header_is_network_order() {
     const Ethernet::Address host(0x02, 0x00, 0x00, 0x00, 0x00, 0x07);
-    Channel::Header header(host, 0x0102, 0x0304, 0x0506);
+    Channel::Header header(host, 0x0102, 0x0304, 0x0506, 0x0708090A0B0C0D0ELL);
     check(header.host() == host && header.from() == 0x0102 && header.to() == 0x0304 &&
-                  header.size() == 0x0506,
+                  header.size() == 0x0506 && header.timestamp() == 0x0708090A0B0C0D0ELL,
           "header fields survive the round trip");
 
     unsigned char wire[sizeof(Channel::Header)];
     std::memcpy(wire, &header, sizeof(wire));
-    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07,
-                                      0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04,
+                                      0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E};
     check(std::memcmp(wire, expected, sizeof(wire)) == 0, "header goes out in network order");
     check(sizeof(Channel::Packet) == sizeof(Channel::Header) + Channel::MTU,
           "a packet is its header followed by its data");
@@ -658,6 +658,19 @@ class Bus_Engine : public Test_Bus {
     }
     ~Bus_Engine() {
     }
+
+    // Stands in for the shared-memory bus's PTP clock offset. One per instance
+    // is enough here: the unit tests run in a single process and never cross the
+    // real shared segment.
+    long long clock_offset() {
+        return _clock_offset;
+    }
+    void adjust_clock(long long delta) {
+        _clock_offset += delta;
+    }
+
+ private:
+    long long _clock_offset = 0;
 };
 
 // A stack built by hand honours the same order the facade does: the receive
@@ -2544,6 +2557,104 @@ void a_received_message_reports_its_origin() {
     two.stop();
 }
 
+// M = {origin, timestamp, payload}: the library stamps the synchronised time at
+// the origin and delivers it, so a reading can be placed in time network-wide.
+void a_received_message_carries_its_timestamp() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+
+    One_Endpoint sender(&channel_one, One_Channel::Address(one.address(), PORT_A));
+    Two_Endpoint receiver(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+
+    Message incoming;
+    Latch arrived;
+    std::thread reader([&] {
+        if (receiver.receive(&incoming)) {
+            arrived.arrive();
+        }
+    });
+
+    long long before = Clock::raw_now_ns();
+    Exchange question = {ASK, 1};
+    Message outgoing(&question, sizeof(question));
+    check(sender.send(&outgoing), "the sender puts a message on the channel");
+    check(arrived.reached(1), "which the receiver gets");
+    check(incoming.timestamp() >= before, "stamped with a time no earlier than the send");
+    check(incoming.timestamp() <= Clock::raw_now_ns(), "and no later than its arrival");
+
+    receiver.stop();
+    reader.join();
+    one.stop();
+    two.stop();
+}
+
+// A backward PTP correction must not hand out a time earlier than one already
+// produced: the offset is added to a monotonic source, and the clamp holds.
+void the_clock_never_steps_back() {
+    long long first = Clock::monotonic(Clock::raw_now_ns());
+    long long rewound = Clock::monotonic(first - 1000000000LL);
+    check(rewound >= first, "a backward correction never rewinds the clock");
+    long long ahead = Clock::monotonic(rewound + 5000);
+    check(ahead == rewound + 5000, "but forward progress is kept");
+}
+
+// The slave finds the master's clock from the four-timestamp exchange. The
+// master is a known 1 ms ahead with a symmetric delay, so the offset the slave
+// applies is exactly that millisecond.
+void ptp_finds_the_masters_offset() {
+    const Ethernet::Address slave_mac(0x02, 0x00, 0x00, 0x00, 0x00, 0x02);
+    const Ethernet::Address master_mac(0x02, 0x00, 0x00, 0x00, 0x00, 0x01);
+    const long long ahead = 1000000;  // master is 1 ms ahead of the slave
+    const long long delay = 200000;   // 200 us each way
+
+    long long measured = 0;
+    bool answered = false;
+    Latch done;
+    PTP *slave = nullptr;
+
+    auto adjust = [&measured](long long delta) { measured = delta; };
+    auto reply = [&](const void *data, unsigned int size) -> int {
+        if (answered || size < sizeof(PTP::Frame)) {
+            return static_cast<int>(size);
+        }
+        PTP::Frame request;
+        std::memcpy(&request, data, sizeof(request));
+        if (request.type != PTP::REQUEST) {
+            return static_cast<int>(size);
+        }
+        answered = true;
+
+        long long t1 = request.t1;
+        long long t2 = t1 + ahead + delay;   // master receive, master clock
+        long long t3 = t2 + 50000;           // master send, after processing
+        long long t4 = t3 - ahead + delay;   // slave receive, slave clock
+
+        PTP::Frame response = {};
+        response.type = PTP::REPLY;
+        std::memcpy(response.origin, master_mac.bytes(), 6);
+        std::memcpy(response.target, slave_mac.bytes(), 6);
+        response.sequence = request.sequence;
+        response.t1 = t1;
+        response.t2 = t2;
+        response.t3 = t3;
+        slave->on_ptp(&response, sizeof(response), t4);  // t4 is the raw arrival here
+        done.arrive();
+        return static_cast<int>(size);
+    };
+
+    PTP ptp(false, slave_mac, reply, [] { return 0LL; }, adjust);
+    slave = &ptp;
+    ptp.start();
+    check(done.reached(1), "the slave's request is answered");
+    ptp.stop();
+    check(measured == ahead, "and it applies exactly the master's offset");
+}
+
 }  // namespace
 
 int main() {
@@ -2582,6 +2693,9 @@ int main() {
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
     a_received_message_reports_its_origin();
+    a_received_message_carries_its_timestamp();
+    the_clock_never_steps_back();
+    ptp_finds_the_masters_offset();
     an_address_reaches_exactly_what_it_names();
     the_gateway_keeps_local_frames_in_and_carries_the_rest();
     the_gateway_drains_a_burst_behind_one_notification();
