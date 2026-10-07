@@ -2,13 +2,17 @@
  * clock.h
  * INE5424
  *
- * The logical clock the PTP layer adjusts. Its time source is the kernel's
- * CLOCK_MONOTONIC, read here and never set: synchronisation is a single signed
- * offset added on top, kept in the vehicle's shared memory so every process of
- * the vehicle reads the same corrected time. A monotonic source plus an offset
- * is what lets a correction nudge the clock without the host clock ever being
- * stepped, and the clamp below is what keeps a backward correction from handing
- * out a reading earlier than one this process already produced.
+ * The vehicle's synchronised time, as the library reads and corrects it. The
+ * clock itself lives in the kernel, in the so2_clock driver: the kernel's own
+ * time plus an offset the PTP adjusts, never going back nor repeating. Every
+ * process of the VM opens the same device, so they all read one time, and
+ * nothing here is per process. The first call loads the driver if no process
+ * has yet; the application never knows it exists.
+ *
+ * kernel() is the time the driver starts from, CLOCK_MONOTONIC being the
+ * kernel's ktime_get(). The PTP measures with it, plus the corrections it made
+ * itself: right after a backward correction the driver holds the clock still,
+ * and an exchange timed on a clock held still measures nothing.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -16,41 +20,70 @@
 #ifndef CLOCK_H_
 #define CLOCK_H_
 
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
-#include "lib/include/utils/semaphore.h"
+#include <cerrno>
+#include <stdexcept>
+
+#include "kernel/so2_clock.h"
+#include "lib/include/utils/traits.h"
 
 class Clock {
  public:
-    // Raw kernel time, before any PTP correction. The master stamps its PTP
-    // timestamps with this so its reference never depends on its own offset.
-    static long long raw_now_ns() {
-        timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<long long>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    // Neither call can fail on a descriptor that opened: the commands are the
+    // driver's own and the argument is always a valid address.
+    static long long now() {
+        __s64 value;
+        ioctl(device(), SO2_CLOCK_GET, &value);
+        return value;
     }
 
-    // Clamps a corrected reading so it never steps back below one already
-    // returned in this process. A backward correction only stalls the clock
-    // until raw time catches up; it never rewinds it. The guard is process
-    // local: the offset is shared, the last value seen is not.
-    static long long monotonic(long long corrected) {
-        _guard.p();
-        if (corrected < _last) {
-            corrected = _last;
-        } else {
-            _last = corrected;
-        }
-        _guard.v();
-        return corrected;
+    static long long kernel() {
+        timespec time;
+        clock_gettime(CLOCK_MONOTONIC, &time);
+        return static_cast<long long>(time.tv_sec) * 1000000000LL + time.tv_nsec;
+    }
+
+    static void adjust(long long delta) {
+        __s64 value = delta;
+        ioctl(device(), SO2_CLOCK_ADJUST, &value);
     }
 
  private:
-    static Semaphore _guard;
-    static long long _last;
-};
+    // Opened once per process, and inherited across fork like any descriptor.
+    static int device() {
+        static int fd = open_device();
+        return fd;
+    }
 
-inline Semaphore Clock::_guard{1};
-inline long long Clock::_last = 0;
+    // Every component starts at once, so several may try to load the driver
+    // together. The kernel lets one in and answers EEXIST to the others once it
+    // is loaded, and by then misc_register has already created the node.
+    static int open_device() {
+        int fd = open(SO2_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            return fd;
+        }
+        int module = open(Traits<Clock>::MODULE, O_RDONLY | O_CLOEXEC);
+        if (module < 0) {
+            throw std::runtime_error("the clock driver is neither loaded nor in the image");
+        }
+        long loaded = syscall(SYS_finit_module, module, "", 0);
+        int error = errno;
+        close(module);
+        if (loaded != 0 && error != EEXIST) {
+            throw std::runtime_error("failed to load the clock driver");
+        }
+        fd = open(SO2_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("the clock driver loaded but its device is missing");
+        }
+        return fd;
+    }
+};
 
 #endif  // CLOCK_H_

@@ -8,8 +8,8 @@
  * ones and `lock` around the ring's head and tail. A sender writes into the
  * mailbox of every other member and reads only its own.
  *
- * The components reach it through Shared_Engine, and the vehicle's gateway joins
- * it too, to carry frames between it and the wire.
+ * Every process of the vehicle reaches it through Shared_Engine, the gateway
+ * included, which carries frames between it and the wire.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -150,29 +150,22 @@ class Local_Bus {
         return static_cast<int>(size);
     }
 
-    // Posted once per frame left here. In the gateway the Engine's SIGIO
-    // handler posts it too, so one wait covers both media.
+    // Posted once per frame left here, and what the bus NIC's receive thread
+    // sleeps on.
     Semaphore &arrival() {
         return _shared->mailbox[_slot].arrival;
     }
 
-    // The PTP offset the vehicle's clock carries, shared by every process that
-    // maps the segment so they all read the same corrected time. The gateway's
-    // PTP writes it; the components only read it. Guarded like the ring, since
-    // it is read on the send path and written off the PTP exchange.
-    long long clock_offset() {
-        _shared->clock_lock.p();
-        long long value = _shared->clock_offset;
-        _shared->clock_lock.v();
-        return value;
+    // Every agent of the vehicle waits here before it may talk, until the
+    // gateway's PTP has synchronised the vehicle's clock. Each waiter passes the
+    // one post on, so a single post releases all of them, now and later.
+    void wait_synchronized() {
+        _shared->synchronized.p();
+        _shared->synchronized.v();
     }
 
-    // Added to, never assigned, so a correction only nudges the clock and two
-    // of them never lose one another.
-    void adjust_clock(long long delta) {
-        _shared->clock_lock.p();
-        _shared->clock_offset += delta;
-        _shared->clock_lock.v();
+    void synchronized() {
+        _shared->synchronized.v();
     }
 
  private:
@@ -195,16 +188,16 @@ class Local_Bus {
     struct Shared {
         unsigned int joined = 0;
         unsigned int present = 0;
-        Semaphore clock_lock{1, true};
-        long long clock_offset = 0;
+        Semaphore synchronized{0, true};
         Mailbox mailbox[MEMBERS];
     };
 
     // semop is not async-signal-safe, which is why the registry is the only
     // System V semaphore here: it is touched on joining and leaving, never on
     // the data path nor in the SIGIO handler. A caught signal does interrupt it,
-    // and semop is never restarted, SA_RESTART or not (signal(7)): the vehicle's
-    // process already has its gateway's SIGIO armed when its own stack joins.
+    // and semop is never restarted, SA_RESTART or not (signal(7)): the library
+    // does not choose which signals its process catches, and the gateway's own
+    // process catches SIGIO on every frame from the wire.
     void lock_registry() {
         sembuf down = {0, -1, 0};
         while (semop(_registry, &down, 1) == -1) {

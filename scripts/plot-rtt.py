@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Gera o gráfico de dispersão (scatter) de RTT a partir das capturas PCAP.
 
-Pareia as mesmas perguntas/respostas que tests/analyze-capture.cpp: dentro da
-captura de cada veículo, casa a leitura publicada pelo seu sensor (KIND_DATA) com
-a resposta de cada ECU remoto (KIND_REPLY) de mesma sequência, e reporta a ida-e-volta
-em milissegundos. Como os relógios de duas capturas não são comparáveis, cada
+Pareia as mesmas trocas que tests/analyze-capture.cpp: dentro da captura de cada
+veículo, casa o pedido de PTP do veículo com a resposta da RSU de mesma sequência,
+e reporta a ida-e-volta em milissegundos. Como os relógios de duas capturas não são comparáveis, cada
 ida-e-volta é medida inteiramente dentro da captura do veículo que perguntou.
 """
 
@@ -14,13 +13,12 @@ from collections import defaultdict
 
 
 ETHERNET_HEADER = 14
-CHANNEL_HEADER = 12
-PAYLOAD = 21
+CHANNEL_HEADER = 20
+PAYLOAD = 12
+PORT_PTP = 0xFFFE
 CHANNEL_PROTOCOL = 0x88B5
-ROLE_SENSOR = 1
-KIND_DATA = 1
-KIND_REPLY = 2
-WARMUP_MESSAGES = 2
+PTP_REQUEST = 1
+PTP_REPLY = 2
 
 
 def read_samples(path):
@@ -39,8 +37,8 @@ def read_samples(path):
 
         owner = None
         occurrences = defaultdict(int)
-        questions = {}
-        answers = {}
+        requests = {}
+        replies = {}
 
         while record := capture.read(16):
             if len(record) != 16:
@@ -54,27 +52,28 @@ def read_samples(path):
                 continue
 
             timestamp = seconds * 1_000_000 + fraction // divisor
-            kind, vehicle, origin, port, sequence, _, _ = struct.unpack(
-                "!BBBHIiQ", frame[ETHERNET_HEADER + CHANNEL_HEADER:][:PAYLOAD]
-            )
-            identity = kind, vehicle, origin, port, sequence
+            data = frame[ETHERNET_HEADER + CHANNEL_HEADER:]
+            # PTP: tipo, MAC do escravo a quem a resposta se destina, sequência.
+            if struct.unpack("!H", frame[22:24])[0] == PORT_PTP:
+                kind, target, sequence = struct.unpack("<B6sI", data[:11])
+                if kind == PTP_REQUEST:
+                    requests.setdefault((frame[11], sequence), timestamp)
+                elif kind == PTP_REPLY:
+                    replies.setdefault((target[5], sequence), timestamp)
+                continue
+            identity = struct.unpack("!BBHIi", data[:PAYLOAD])[:4]
             occurrences[identity] += 1
             if occurrences[identity] == 2 and owner is None:
-                owner = vehicle
-
-            if kind == KIND_DATA and port == ROLE_SENSOR:
-                questions.setdefault((vehicle, sequence), timestamp)
-            elif kind == KIND_REPLY:
-                answers.setdefault((origin, sequence, vehicle), timestamp)
+                owner = identity[1]
 
     if owner is None:
         raise ValueError(f"{path}: sem quadro repetido do veiculo dono")
 
     return [
-        (vehicle, sequence, responder, (reply - questions[vehicle, sequence]) / 1000)
-        for (vehicle, sequence, responder), reply in sorted(answers.items())
-        if vehicle == owner and responder != owner and sequence >= WARMUP_MESSAGES
-        and (vehicle, sequence) in questions and reply >= questions[vehicle, sequence]
+        (vehicle, sequence, (reply - requests[vehicle, sequence]) / 1000)
+        for (vehicle, sequence), reply in sorted(replies.items())
+        if vehicle == owner and (vehicle, sequence) in requests
+        and reply >= requests[vehicle, sequence]
     ]
 
 
@@ -90,7 +89,7 @@ def main():
     if not samples:
         raise SystemExit("nenhuma amostra RTT encontrada")
 
-    rtts = [sample[3] for sample in samples]
+    rtts = [sample[2] for sample in samples]
     plt.rcParams.update({"font.size": 16})
     plt.figure(figsize=(11, 5))
     plt.plot(range(1, len(rtts) + 1), rtts, ".", markersize=5)

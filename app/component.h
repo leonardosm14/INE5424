@@ -3,9 +3,9 @@
  * INE5424
  *
  * A component of a vehicle: sensor, powertrain, ECU, actuator or fusor, each a
- * POSIX process with its own end-point. They all publish a reading on a period.
- * The ECU also answers every sensor reading, its own vehicle's included, and
- * those question/answer pairs are what both latency measurements come from.
+ * POSIX process with its own end-point. They all publish a reading on a period,
+ * to everyone. The ECU also answers its own vehicle's sensor, addressed to it
+ * alone, so the answer never leaves the vehicle.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -21,11 +21,10 @@
 
 #include "lib/include/stack.h"
 
-// One port per role, the same number on every vehicle. Here it serves as the
-// key an end-point registers under and as the sender's identity in the header;
-// every frame still goes to the logical broadcast port. Keeping the numbering
-// uniform is what would let one vehicle form another's address directly, with
-// no lookup, once anything needs to.
+// One port per role, the same number on every vehicle. It is the key an
+// end-point registers under and the sender's identity in the header, and the
+// uniform numbering is what lets an answer be addressed to a sender straight
+// from the origin of its message.
 enum Role : Port {
     ROLE_SENSOR = 1,
     ROLE_POWERTRAIN = 2,
@@ -34,36 +33,28 @@ enum Role : Port {
     ROLE_FUSOR = 5
 };
 
-// The payload of M = {origin, payload}: opaque bytes to the library. The vehicle
-// and port in it are the application's own record of who sent a reading, which
-// the capture analysis reads straight off the wire. The stamp is taken from the
-// sender's CLOCK_MONOTONIC and an answer carries it back unchanged, so the
-// sender can time the round trip without keeping anything between its threads.
+// The payload of M = {origin, timestamp, payload}: opaque bytes to the library.
+// The vehicle and port in it are the test's own record of who sent a reading,
+// never used to decide anything: the fleet checks them against the origin the
+// library delivers, and the capture analysis against the Ethernet source.
 // Multibyte fields are in network order.
 struct Payload {
     std::uint8_t kind;
     std::uint8_t vehicle;
-    std::uint8_t origin;
     std::uint16_t port;
     std::uint32_t seq;
     std::int32_t value;
-    std::uint64_t stamp;
 } __attribute__((packed));
 
 // This one is a plain aggregate, unlike the library's frame layouts, so packed
 // really does apply. The assertion is what proves it did.
-static_assert(sizeof(Payload) == 21, "the payload goes to the wire without padding");
+static_assert(sizeof(Payload) == 12, "the payload goes to the wire without padding");
 
 enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2, KIND_HELLO = 3 };
 
 // Room for a reading from every component of every vehicle in the fleet.
 const unsigned int MAX_VEHICLES = 16;
 const unsigned int MAX_ROLES = ROLE_FUSOR + 1;
-
-// The vehicle is an agent too and needs a port like anyone else. It sits past
-// the component roles so it never indexes the readings table, which keeps an
-// announcement from being counted as a reading.
-const Port PORT_VEHICLE = ROLE_FUSOR + 1;
 
 // One reading, and one announcement, per second.
 const long PERIOD_NS = 1000L * 1000 * 1000;
@@ -91,7 +82,7 @@ class Component {
 
     // What this role does with a message it hears. Most only listen; the ones
     // that answer or time an answer override this.
-    virtual void react(const Payload &) {
+    virtual void react(const Message &, const Payload &) {
     }
 
     // Printed after the run, never during it, so it costs the measurement
@@ -99,7 +90,17 @@ class Component {
     virtual void report_latency() const {
     }
 
-    bool send(const Payload &payload);
+    // To everyone unless `to` names someone.
+    bool send(const Payload &payload, const Message::Destination *to = nullptr);
+
+    // How long ago the message was produced, on the clock it was stamped with.
+    long long age(const Message &message) const {
+        return _endpoint.now() - message.timestamp();
+    }
+
+    bool own(const Message &message) const {
+        return message.origin().paddr == _address.paddr();
+    }
 
     Role port() const {
         return _port;
@@ -130,6 +131,7 @@ class Component {
     Role _port;
     unsigned int _vehicle;
     std::mt19937 _random;
+    Address _address;
     Endpoint _endpoint;
     unsigned int _sent;
     unsigned int _received;
@@ -141,9 +143,9 @@ class Component {
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };
 
-// The sensor times the answer of its own vehicle's ECU, which travels through
-// shared memory both ways. Both ends read the same clock, so that round trip is
-// measured here; the one between vehicles comes from the captures.
+// The sensor times how old messages are when they arrive, from the timestamp the
+// library stamped them with: its own ECU's answers, on the clock they share, and
+// the other vehicles' sensor readings, on clocks the PTP synchronises.
 class Sensor : public Component {
  public:
     explicit Sensor(unsigned int vehicle) : Component("sensor", ROLE_SENSOR, vehicle) {
@@ -154,16 +156,17 @@ class Sensor : public Component {
         return random(-40, 120);  // celsius
     }
 
-    void react(const Payload &data) override;
+    void react(const Message &message, const Payload &data) override;
     void report_latency() const override;
 
  private:
     struct Sample {
+        bool inside;
         std::uint32_t seq;
-        std::int64_t nanoseconds;
+        long long nanoseconds;
     };
 
-    std::vector<Sample> _local;
+    std::vector<Sample> _samples;
 };
 
 class Powertrain : public Component {
@@ -177,9 +180,8 @@ class Powertrain : public Component {
     }
 };
 
-// The ECU answers every sensor reading. The capture analysis pairs a reading with
-// the answers of the other vehicles' ECUs, and the sensor itself times the one
-// from its own vehicle.
+// The ECU answers its own vehicle's sensor readings, addressed to the sensor that
+// sent each one, so the answer stays in shared memory.
 class ECU : public Component {
  public:
     explicit ECU(unsigned int vehicle) : Component("ecu", ROLE_ECU, vehicle) {
@@ -190,7 +192,7 @@ class ECU : public Component {
         return random(0, 100);  // load percentage
     }
 
-    void react(const Payload &data) override;
+    void react(const Message &message, const Payload &data) override;
 };
 
 class Actuator : public Component {

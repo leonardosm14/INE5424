@@ -3,9 +3,14 @@
  * INE5424
  *
  * The vehicle: one QEMU VM, and the process that forks a child per component.
- * It is also the vehicle's gateway, the only process holding the raw socket:
- * the components talk over shared memory, and the gateway carries their frames
- * to and from the other vehicles.
+ * It then speaks for the vehicle on the network as its RCU, an agent like the
+ * components on the same API. Its end-point holds the RCU's address, and that
+ * is what makes the library open the raw socket in this process and in no
+ * other: the components talk over shared memory, and the RCU's stack carries
+ * their frames to and from the other vehicles.
+ *
+ * The RSU is the same program on its own machine: no components, only an
+ * end-point on the RSU's address, whose stack keeps the reference clock.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -25,11 +30,8 @@ class Vehicle {
  private:
     int run_component(unsigned int index);
 
-    // The vehicle is an agent as well, and reaches the others through the same
-    // end-point its components use, from a process of its own. Returns how many
-    // of them it heard.
-    int run_announce();
-    unsigned int announce();
+    // Announces this vehicle to the others while its components run.
+    void announce(Endpoint *endpoint);
 
     unsigned int _id;
     unsigned int _messages;

@@ -3,19 +3,26 @@
  * INE5424
  *
  * Reads the per-vehicle captures QEMU writes and works out the numbers the
- * evaluation asks for. It runs on the host, and it is where the latency between
- * vehicles comes from: with clocks unsynchronised there is no common time base
- * inside the guests yet. It also checks the frame layout, so a run with
- * malformed frames fails the build.
+ * evaluation asks for. It runs on the host. It checks the frame layout, so a
+ * run with malformed frames fails the build, and it checks what the clock
+ * synchronisation promises against what actually went on the wire: no frame
+ * meant for its own vehicle ever left it, no agent ever stamped two frames with
+ * the same time, no vehicle's agents sent anything before its PTP had
+ * synchronised its clock, no vehicle's clock typically disagrees with the
+ * RSU's by more than a message takes to cross, and the readings between
+ * vehicles, stamped by one clock and timed by another, do not arrive before
+ * they were sent.
  *
- * The latency inside a vehicle never reaches the wire, since it travels through
- * shared memory. Each sensor times it against its own clock and prints the
- * samples once the run is over; they arrive here on standard input, as the
- * LOCAL lines the fleet script collects from the consoles.
+ * Two latencies come from inside the guests, on standard input, as the lines
+ * the fleet script collects from the consoles: each sensor times how old
+ * messages are on arrival, from the timestamp the library stamped them with, its
+ * own ECU's answers through shared memory and the other vehicles' sensor
+ * readings across the network; and each vehicle's PTP reports the one-way delay
+ * it measured while calibrating.
  *
- * A vehicle's round trip is measured inside that vehicle's own capture, its
- * question going out and the answers coming back, so nothing here assumes the
- * captures share a clock. They do not: filter-dump stamps each frame with that
+ * One more needs no synchronised clock at all: a vehicle's round trip to the
+ * RSU, its PTP request going out and the reply coming back, measured inside that
+ * vehicle's own capture, so nothing here assumes the captures share a clock. They do not: filter-dump stamps each frame with that
  * VM's QEMU_CLOCK_VIRTUAL plus a start_ts taken once from mktime() in whole
  * seconds, so every capture has its own epoch and two of them sit apart by
  * however far apart their VMs booted.
@@ -45,8 +52,8 @@ namespace {
 // pay for page faults and cold caches.
 const std::uint32_t WARMUP_MESSAGES = 2;
 
-const unsigned int MESSAGE_SIZE =
-        sizeof(Ethernet::Header) + sizeof(Channel::Header) + sizeof(Payload);
+const unsigned int HEADERS = sizeof(Ethernet::Header) + sizeof(Channel::Header);
+const unsigned int MESSAGE_SIZE = HEADERS + sizeof(Payload);
 
 // Nothing this fleet sends is bigger, so a record claiming more means a damaged
 // file rather than a frame.
@@ -60,37 +67,32 @@ struct Layout {
     unsigned int malformed = 0;
     unsigned int misaddressed = 0;
     unsigned int addressed_by_ip = 0;
+    // Frames whose header names the very vehicle that sent them: those were
+    // meant to stay inside it, so any of them on the wire is a leak.
+    unsigned int leaked = 0;
     std::map<std::string, unsigned int> sources;
+    // Each frame by its origin, the sender's address and port, and its
+    // timestamp. The same frame is sighted in every capture and twice in its
+    // sender's; a different frame under the same key is two frames of one
+    // agent stamped with one time.
+    std::map<std::pair<std::string, long long>, std::string> stamps;
+    unsigned int repeated_stamps = 0;
+    // The earliest stamp on an application frame of each vehicle, by the last
+    // byte of its address, which is its id.
+    std::map<unsigned int, long long> first_stamp;
 };
 
-// A reading published by the sensor of `vehicle`, plus, on an answer, which
-// vehicle sent that answer.
-struct Exchange {
-    std::uint8_t vehicle;
-    std::uint32_t seq;
-    std::uint8_t responder;
-
-    bool operator<(const Exchange &other) const {
-        if (vehicle != other.vehicle) {
-            return vehicle < other.vehicle;
-        }
-        if (seq != other.seq) {
-            return seq < other.seq;
-        }
-        return responder < other.responder;
-    }
-};
+// A PTP exchange: the vehicle that asked, and the sequence number of its request.
+typedef std::pair<unsigned int, unsigned int> Exchange;
+typedef ::PTP<Channel>::Frame Clock_Frame;
 
 // What makes a message unique on the bus, so a second sighting can be told
-// apart as the echo of a frame this capture's vehicle sent. Every field matters:
-// an ECU answers four vehicles with the same sequence number, and dropping
-// `origin` would collapse those four into one message seen four times.
+// apart as the echo of a frame this capture's vehicle sent.
 typedef std::pair<std::uint64_t, std::uint32_t> Identity;
 
 Identity identity(const Payload &payload) {
-    return Identity(static_cast<std::uint64_t>(payload.kind) << 32 |
-                            static_cast<std::uint64_t>(payload.vehicle) << 24 |
-                            static_cast<std::uint64_t>(payload.origin) << 16 |
+    return Identity(static_cast<std::uint64_t>(payload.kind) << 24 |
+                            static_cast<std::uint64_t>(payload.vehicle) << 16 |
                             ntohs(payload.port),
                     ntohl(payload.seq));
 }
@@ -101,8 +103,8 @@ Identity identity(const Payload &payload) {
 struct Capture {
     int owner = -1;
     std::map<Identity, unsigned int> occurrences;
-    std::map<Exchange, std::int64_t> questions;
-    std::map<Exchange, std::int64_t> answers;
+    std::map<Exchange, std::int64_t> requests;
+    std::map<Exchange, std::int64_t> replies;
 };
 
 std::string format_address(const Ethernet::Address &address) {
@@ -144,20 +146,51 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     }
     layout->sources[format_address(ethernet.src)]++;
 
+    if (size < HEADERS) {
+        ++layout->malformed;
+        return;
+    }
+    Channel::Header header;
+    std::memcpy(&header, frame + sizeof(Ethernet::Header), sizeof(header));
+    std::string source = format_address(ethernet.src);
+    unsigned int sender = ethernet.src.bytes()[Ethernet::ADDRESS_SIZE - 1];
+
+    std::string bytes(reinterpret_cast<const char *>(frame), size);
+    std::string origin = source + "/" + std::to_string(header.from());
+    auto stamp = layout->stamps.emplace(std::make_pair(origin, header.timestamp()), bytes);
+    if (!stamp.second && stamp.first->second != bytes) {
+        ++layout->repeated_stamps;
+    }
+
+    // The clock exchange carries no application payload, only the round trip.
+    if (header.to() == Channel::PORT_PTP) {
+        if (size >= HEADERS + sizeof(Clock_Frame)) {
+            Clock_Frame clock;
+            std::memcpy(&clock, frame + HEADERS, sizeof(clock));
+            unsigned int sequence = clock.sequence;
+            if (clock.type == ::PTP<Channel>::REQUEST) {
+                record_first(&capture->requests, Exchange(sender, sequence), at);
+            } else if (clock.type == ::PTP<Channel>::REPLY) {
+                record_first(&capture->replies,
+                             Exchange(clock.target[Ethernet::ADDRESS_SIZE - 1], sequence), at);
+            }
+        }
+        return;
+    }
     if (size < MESSAGE_SIZE) {
         ++layout->malformed;
         return;
     }
-
-    Channel::Header protocol;
-    std::memcpy(&protocol, frame + sizeof(Ethernet::Header), sizeof(protocol));
-    if (protocol.to() == Channel::PORT_PTP) {
-        return;  // clock sync, not an application message
+    if (header.host() == ethernet.src) {
+        ++layout->leaked;
+    }
+    auto first = layout->first_stamp.find(sender);
+    if (first == layout->first_stamp.end() || header.timestamp() < first->second) {
+        layout->first_stamp[sender] = header.timestamp();
     }
 
     Payload payload;
-    std::memcpy(&payload, frame + sizeof(Ethernet::Header) + sizeof(Channel::Header),
-                sizeof(payload));
+    std::memcpy(&payload, frame + HEADERS, sizeof(payload));
 
     // The launcher hands vehicle N the address 02:00:00:00:00:N and the guest
     // reads its own off the interface, so the last byte of the source has to
@@ -171,13 +204,6 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     // the owner of this capture, and nothing later changes that.
     if (++capture->occurrences[identity(payload)] == 2 && capture->owner < 0) {
         capture->owner = payload.vehicle;
-    }
-
-    if (payload.kind == KIND_DATA && ntohs(payload.port) == ROLE_SENSOR) {
-        record_first(&capture->questions, Exchange{payload.vehicle, ntohl(payload.seq), 0}, at);
-    } else if (payload.kind == KIND_REPLY) {
-        record_first(&capture->answers,
-                     Exchange{payload.origin, ntohl(payload.seq), payload.vehicle}, at);
     }
 }
 
@@ -245,21 +271,16 @@ bool read_capture(const char *path, Layout *layout, Capture *capture) {
     return true;
 }
 
-// Question out and answer back, both stamped by the same capture, so any offset
-// between captures cancels out.
-// The vehicle's own ECU is left out: its answer comes through shared memory
-// and goes on the wire only on its way to the other vehicles, so here it would
-// time the two writes of one send rather than a crossing of the network.
+// The owner's request out and the RSU's reply back, both stamped by the same
+// capture, so any offset between captures cancels out.
 void pair_exchanges(const Capture &capture, std::vector<double> *samples) {
-    for (const auto &answer : capture.answers) {
-        if (answer.first.seq < WARMUP_MESSAGES ||
-            static_cast<int>(answer.first.vehicle) != capture.owner ||
-            answer.first.responder == answer.first.vehicle) {
+    for (const auto &reply : capture.replies) {
+        if (static_cast<int>(reply.first.first) != capture.owner) {
             continue;
         }
-        auto question = capture.questions.find(Exchange{answer.first.vehicle, answer.first.seq, 0});
-        if (question != capture.questions.end() && answer.second >= question->second) {
-            samples->push_back((answer.second - question->second) / 1000.0);
+        auto request = capture.requests.find(reply.first);
+        if (request != capture.requests.end() && reply.second >= request->second) {
+            samples->push_back((reply.second - request->second) / 1000.0);
         }
     }
 }
@@ -358,15 +379,29 @@ int main(int argc, char *argv[]) {
                      layout.misaddressed);
         return 1;
     }
+    if (layout.leaked != 0) {
+        std::fprintf(stderr,
+                     "analyze-capture: %u frames addressed to their own vehicle went out on the "
+                     "wire\n",
+                     layout.leaked);
+        return 1;
+    }
+    if (layout.repeated_stamps != 0) {
+        std::fprintf(stderr,
+                     "analyze-capture: %u frames carry a timestamp another frame of the same "
+                     "agent already carried\n",
+                     layout.repeated_stamps);
+        return 1;
+    }
     // Every capture records the whole bus, so this is the set of addresses that
-    // transmitted, not one per file. With one capture per vehicle, as many
-    // distinct sources as files means everybody transmitted and no two vehicles
-    // share a MAC.
+    // transmitted, not one per file. With one capture per vehicle, the vehicles
+    // and the RSU make one source more than there are files, which means
+    // everybody transmitted and no two machines share a MAC.
     std::size_t fleet = static_cast<std::size_t>(argc - 1);
-    if (layout.sources.size() != fleet) {
+    if (layout.sources.size() != fleet + 1) {
         std::fprintf(stderr,
                      "analyze-capture: the bus carried frames from %zu distinct source "
-                     "addresses; one capture was given per vehicle, so %zu were expected\n",
+                     "addresses; %zu vehicles and the RSU were expected\n",
                      layout.sources.size(), fleet);
         return 1;
     }
@@ -378,35 +413,152 @@ int main(int argc, char *argv[]) {
         std::printf(" %s", source.first.c_str());
     }
     std::printf("\n");
+    std::printf("captures: no frame for its own vehicle left it, and no agent stamped two "
+                "frames with one time\n");
 
     Summary latency = summarise(&samples);
     if (latency.count == 0) {
-        std::fprintf(stderr, "analyze-capture: no question could be paired with its answer\n");
+        std::fprintf(stderr, "analyze-capture: no PTP request could be paired with its reply\n");
         return 1;
     }
 
-    std::vector<double> local;
+    std::vector<double> inside;
+    std::vector<double> between;
+    std::map<unsigned int, long long> disagreement_of;
+    std::map<unsigned int, long long> crossing_of;
+    std::vector<double> delays;
+    std::map<unsigned int, long long> synchronized_at;
     char line[256];
     while (std::fgets(line, sizeof(line), stdin) != nullptr) {
         unsigned int vehicle = 0;
         unsigned int seq = 0;
+        int own = 0;
+        unsigned int count = 0;
         long long nanoseconds = 0;
-        if (std::sscanf(line, "LOCAL vm=%u seq=%u rtt_ns=%lld", &vehicle, &seq, &nanoseconds) == 3 &&
-            seq >= WARMUP_MESSAGES) {
-            local.push_back(nanoseconds / 1e6);
+        long long period = 0;
+        long long at = 0;
+        long long largest = 0;
+        long long crossing = 0;
+        if (std::sscanf(line, "LATENCY vm=%u inside=%d seq=%u ns=%lld", &vehicle, &own, &seq,
+                        &nanoseconds) == 4) {
+            if (seq >= WARMUP_MESSAGES) {
+                (own ? inside : between).push_back(nanoseconds / 1e6);
+            }
+        } else if (std::sscanf(line,
+                               "PTP vm=%u synchronized samples=%u delay_ns=%lld period_ms=%lld "
+                               "at_ns=%lld",
+                               &vehicle, &count, &nanoseconds, &period, &at) == 5) {
+            delays.push_back(nanoseconds / 1e6);
+            synchronized_at[vehicle] = at;
+            std::printf("ptp: vm%u synchronised after %u exchanges, one-way delay %.3f ms, period "
+                        "%lld ms\n",
+                        vehicle, count, nanoseconds / 1e6, period);
+        } else if (std::sscanf(line,
+                               "PTP vm=%u corrections=%u median_offset_ns=%lld largest_offset_ns=%lld "
+                               "median_delay_ns=%lld",
+                               &vehicle, &count, &nanoseconds, &largest, &crossing) == 5) {
+            disagreement_of[vehicle] = count > 0 ? nanoseconds : -1;
+            crossing_of[vehicle] = crossing;
+            std::printf("ptp: vm%u corrected %u times after that, typically by %.3f ms, at most by "
+                        "%.3f ms, while those exchanges took %.3f ms one way\n",
+                        vehicle, count, nanoseconds / 1e6, largest / 1e6, crossing / 1e6);
         }
     }
-    Summary inside = summarise(&local);
-    if (inside.count == 0) {
-        std::fprintf(stderr, "analyze-capture: no sensor reported a round trip inside its vehicle\n");
+
+    // A vehicle's agents only get their end-points once its clock is
+    // synchronised, so nothing they stamped can come before that instant.
+    if (synchronized_at.size() != fleet) {
+        std::fprintf(stderr, "analyze-capture: %zu of %zu vehicles reported their PTP synchronised\n",
+                     synchronized_at.size(), fleet);
+        return 1;
+    }
+    for (const auto &vehicle : synchronized_at) {
+        auto first = layout.first_stamp.find(vehicle.first);
+        if (first == layout.first_stamp.end() || first->second < vehicle.second) {
+            std::fprintf(stderr,
+                         "analyze-capture: vm%u sent an application frame before its clock was "
+                         "synchronised\n",
+                         vehicle.first);
+            return 1;
+        }
+    }
+    std::printf("ptp: every vehicle's first application frame came after its clock was "
+                "synchronised\n");
+
+    Summary local = summarise(&inside);
+    Summary remote = summarise(&between);
+    Summary measured = summarise(&delays);
+
+    // Each correction the PTP makes once synchronised is how far the vehicle's
+    // clock had moved from the RSU's since the one before. Its median is how far
+    // the two typically disagree, and that has to stay under the time one
+    // message takes to cross, or two frames sent close together could be put in
+    // the wrong order. The median, so the exchanges the emulator held up do not
+    // count as the clocks disagreeing.
+    // The crossing time is the one those same exchanges measured, under the
+    // same traffic, and not the one measured while calibrating, before any agent
+    // talked: with the fleet running, the two directions of an exchange wait
+    // unevenly, and that alone shifts the offset it finds by up to its delay,
+    // with the clocks in perfect agreement. Against the quieter calibration
+    // delay that noise failed runs on a host fast enough for the delay to be a
+    // few hundred microseconds.
+    for (const auto &vehicle : synchronized_at) {
+        auto disagreement = disagreement_of.find(vehicle.first);
+        if (disagreement == disagreement_of.end() || disagreement->second < 0) {
+            std::fprintf(stderr, "analyze-capture: vm%u never corrected its clock once synchronised\n",
+                         vehicle.first);
+            return 1;
+        }
+        long long crossing = crossing_of[vehicle.first];
+        if (disagreement->second > crossing) {
+            std::fprintf(stderr,
+                         "analyze-capture: vm%u's clock typically disagrees with the RSU's by %.3f "
+                         "ms, more than the %.3f ms a message takes\n",
+                         vehicle.first, disagreement->second / 1e6, crossing / 1e6);
+            return 1;
+        }
+    }
+    std::printf("ptp: every vehicle's clock typically agrees with the RSU's within the time a "
+                "message takes to cross\n");
+    if (local.count == 0 || remote.count == 0) {
+        std::fprintf(stderr, "analyze-capture: the sensors timed no %s\n",
+                     local.count == 0 ? "answer from their own ECU"
+                                      : "reading from another vehicle");
         return 1;
     }
 
-    std::printf("latency between vehicles: a sensor reading and the answer of a remote ECU, both\n");
-    std::printf("         stamped by the capture of the vehicle that asked, warm-up discarded\n");
+    // The PTP times its exchanges on the kernel's time plus its own corrections,
+    // so its corrections say nothing about the clock the driver hands out, the
+    // one every frame is stamped with: a driver that dropped the corrections
+    // would leave them looking just as small. The stamps themselves show it. A
+    // reading that arrives before it was sent means the receiver's clock was
+    // behind the sender's by more than the trip took; with the clocks apart by
+    // seconds, about half of them do. The rare one is a burst of exchanges the
+    // host held, which the next period undoes.
+    std::size_t early = 0;
+    for (double age : between) {
+        early += age < 0 ? 1 : 0;
+    }
+    if (early * 20 > between.size()) {
+        std::fprintf(stderr,
+                     "analyze-capture: %zu of %zu readings between vehicles arrived before they "
+                     "were sent: the clocks the library stamps with are not synchronised\n",
+                     early, between.size());
+        return 1;
+    }
+    std::printf("stamps: %zu of %zu readings between vehicles arrived before they were sent\n",
+                early, between.size());
+
+    std::printf("round trip between a vehicle and the RSU: a PTP request and its reply, both\n");
+    std::printf("         stamped by the capture of the vehicle that asked, no clock involved\n");
     print(latency);
-    std::printf("latency inside a vehicle: a sensor reading and the answer of its own ECU, both\n");
-    std::printf("         through shared memory, timed by the sensor, warm-up discarded\n");
-    print(inside);
+    std::printf("latency between vehicles, one way: another vehicle's sensor reading, from the\n");
+    std::printf("         library's timestamp to its arrival at a sensor, on synchronised clocks\n");
+    print(remote);
+    std::printf("latency inside a vehicle, one way: the answer of its own ECU, through shared\n");
+    std::printf("         memory, from the library's timestamp to its arrival at the sensor\n");
+    print(local);
+    std::printf("one-way delay each vehicle's PTP measured while calibrating, against the RSU\n");
+    print(measured);
     return 0;
 }

@@ -6,8 +6,9 @@
  * on, exactly like Shared_Engine is for the local bus. It is an AF_PACKET
  * socket carrying whole Ethernet frames plus its own arrival event: the kernel
  * raises SIGIO when a frame of our ethertype shows up and the handler posts the
- * semaphore the NIC's receive thread sleeps on. Only the vehicle's gateway puts
- * a NIC on this engine; its components run their NIC on Shared_Engine instead.
+ * semaphore the NIC's receive thread sleeps on. Only a process holding the
+ * gateway's or the RSU's address puts a second NIC on this engine; every
+ * process runs its first NIC on Shared_Engine.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -36,16 +37,6 @@ class Engine {
     // Shared_Engine.
     void wait_event();
     void signal_event();
-
-    // The socket side carries no shared clock: the PTP offset lives on the bus,
-    // where every process of the vehicle reads it. Frames crossing the wire are
-    // already stamped by the originating component's Protocol and bridged
-    // verbatim, so nothing is ever stamped here.
-    long long clock_offset() const {
-        return 0;
-    }
-    void adjust_clock(long long) {
-    }
 
  public:
     Engine(const Engine &) = delete;

@@ -8,7 +8,6 @@
 #include "app/component.h"
 
 #include <arpa/inet.h>
-#include <endian.h>
 #include <time.h>
 
 #include <cerrno>
@@ -37,12 +36,6 @@ std::int32_t to_network(std::int32_t value) {
     return static_cast<std::int32_t>(htonl(static_cast<std::uint32_t>(value)));
 }
 
-std::int64_t monotonic_ns() {
-    timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return static_cast<std::int64_t>(now.tv_sec) * 1000 * 1000 * 1000 + now.tv_nsec;
-}
-
 }  // namespace
 
 Component::Component(const char *role, Role port, unsigned int vehicle)
@@ -50,7 +43,8 @@ Component::Component(const char *role, Role port, unsigned int vehicle)
           _port(port),
           _vehicle(vehicle),
           _random(vehicle * 16 + port),
-          _endpoint(channel(), local(port)),
+          _address(local(port)),
+          _endpoint(channel(), _address),
           _sent(0),
           _received(0),
           _wrong_origin(0),
@@ -132,7 +126,6 @@ void Component::publish(unsigned int messages) {
         data.port = htons(_port);
         data.seq = htonl(seq);
         data.value = to_network(produce());
-        data.stamp = htobe64(static_cast<std::uint64_t>(monotonic_ns()));
 
         if (send(data)) {
             ++_sent;
@@ -173,41 +166,48 @@ void Component::serve() {
             }
             ++source.count;
         }
-        react(data);
+        react(message, data);
     }
 }
 
-bool Component::send(const Payload &payload) {
+bool Component::send(const Payload &payload, const Message::Destination *to) {
     Message message(&payload, sizeof(payload));
+    if (to != nullptr) {
+        message.destination(to->paddr, to->port);
+    }
     return _endpoint.send(&message);
 }
 
-void ECU::react(const Payload &data) {
-    if (data.kind != KIND_DATA || ntohs(data.port) != ROLE_SENSOR) {
+// Only its own vehicle's sensor: a component of another vehicle cannot be
+// addressed, since everything between vehicles goes to everyone.
+void ECU::react(const Message &message, const Payload &data) {
+    if (data.kind != KIND_DATA || message.origin().port != ROLE_SENSOR || !own(message)) {
         return;
     }
     Payload reply = {};
     reply.kind = KIND_REPLY;
     reply.vehicle = static_cast<std::uint8_t>(vehicle());
-    reply.origin = data.vehicle;
     reply.port = htons(port());
     reply.seq = data.seq;
-    reply.stamp = data.stamp;
 
-    send(reply);
+    send(reply, &message.origin());
 }
 
-void Sensor::react(const Payload &data) {
-    if (data.kind != KIND_REPLY || data.origin != vehicle() || data.vehicle != vehicle()) {
-        return;
+// Two ages, on the clock the library stamps with: its own ECU's answer, which
+// crossed shared memory, and the other vehicles' sensor readings, which crossed
+// the network and arrive on clocks the PTP keeps together.
+void Sensor::react(const Message &message, const Payload &data) {
+    bool answer = data.kind == KIND_REPLY;
+    bool remote_reading = data.kind == KIND_DATA && message.origin().port == ROLE_SENSOR &&
+                          !own(message);
+    if (answer || remote_reading) {
+        _samples.push_back(Sample{answer, ntohl(data.seq), age(message)});
     }
-    std::int64_t sent = static_cast<std::int64_t>(be64toh(data.stamp));
-    _local.push_back(Sample{ntohl(data.seq), monotonic_ns() - sent});
 }
 
 void Sensor::report_latency() const {
-    for (const Sample &sample : _local) {
-        std::printf("LOCAL vm=%u seq=%u rtt_ns=%lld\n", vehicle(), sample.seq,
-                    static_cast<long long>(sample.nanoseconds));
+    for (const Sample &sample : _samples) {
+        std::printf("LATENCY vm=%u inside=%d seq=%u ns=%lld\n", vehicle(), sample.inside,
+                    sample.seq, sample.nanoseconds);
     }
 }
