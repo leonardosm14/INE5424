@@ -2700,6 +2700,13 @@ struct Synthetic_Time {
     static long long step;           // real time between two requests
     static unsigned int posts;
     static Semaphore synchronised;
+    // Counted from the first request after the slave synchronised.
+    static unsigned int after_sync;
+    static unsigned int held_exchange;  // its reply is held on the way back
+    static long long held_ns;
+    static unsigned int watch_until;  // posts watched once this request is sent
+    static Semaphore watched;
+    static long long worst_after_sync;  // master minus slave after a correction
 
     static void reset(long long ahead, double rate, std::vector<long long> d, long long between) {
         truth = 1000000000LL;
@@ -2710,6 +2717,11 @@ struct Synthetic_Time {
         exchanges = 0;
         step = between;
         posts = 0;
+        after_sync = 0;
+        held_exchange = 0;
+        held_ns = 0;
+        watch_until = 0;
+        worst_after_sync = 0;
     }
     static long long master() {
         return static_cast<long long>(truth * master_rate) + master_ahead;
@@ -2725,6 +2737,12 @@ unsigned int Synthetic_Time::exchanges;
 long long Synthetic_Time::step;
 unsigned int Synthetic_Time::posts;
 Semaphore Synthetic_Time::synchronised{0};
+unsigned int Synthetic_Time::after_sync;
+unsigned int Synthetic_Time::held_exchange;
+long long Synthetic_Time::held_ns;
+unsigned int Synthetic_Time::watch_until;
+Semaphore Synthetic_Time::watched{0};
+long long Synthetic_Time::worst_after_sync;
 
 const Ethernet::Address SLAVE_MAC(0x02, 0, 0, 0, 0, 0x02);
 const Ethernet::Address MASTER_MAC(0x02, 0, 0, 0, 0, 0xFE);
@@ -2740,7 +2758,13 @@ struct Synthetic_Slave {
         return Synthetic_Time::truth;
     }
     static void adjust_clock(long long delta) {
+        Synthetic_Time::lock.p();
         Synthetic_Time::slave_offset += delta;
+        if (Synthetic_Time::posts > 0) {
+            long long error = std::llabs(Synthetic_Time::master() - now());
+            Synthetic_Time::worst_after_sync = std::max(Synthetic_Time::worst_after_sync, error);
+        }
+        Synthetic_Time::lock.v();
     }
     static void synchronized() {
         ++Synthetic_Time::posts;
@@ -2771,6 +2795,15 @@ int Synthetic_Slave::send_ptp(const void *data, unsigned int size) {
     reply.t2 = Synthetic_Time::master();
     reply.t3 = reply.t2;
     Synthetic_Time::truth += delay;
+    if (Synthetic_Time::posts > 0) {
+        ++Synthetic_Time::after_sync;
+        if (Synthetic_Time::after_sync == Synthetic_Time::held_exchange) {
+            Synthetic_Time::truth += Synthetic_Time::held_ns;
+        }
+        if (Synthetic_Time::after_sync == Synthetic_Time::watch_until) {
+            Synthetic_Time::watched.v();
+        }
+    }
     long long t4 = kernel_time();
     Synthetic_Time::truth += Synthetic_Time::step;
     Synthetic_Time::lock.v();
@@ -2834,6 +2867,28 @@ void ptp_resynchronises_at_least_every_five_seconds() {
         check(synchronise(&slave), "the slave synchronises against a perfect master");
         check(slave.period() == PTP<Synthetic_Slave>::MAX_PERIOD_NS,
               "and comes back to it every five seconds all the same");
+    }
+}
+
+// Once synchronised, the machine hosting the VM holds the reply of one exchange
+// 5 ms on its way back. That exchange's offset is 2.5 ms wrong, and correcting
+// by it would leave the slave that far from the master until the next period:
+// a message stamped meanwhile would arrive before it left. It is the slowest of
+// its burst, so it is never the one corrected by.
+void ptp_never_corrects_by_an_exchange_the_host_held() {
+    Synthetic_Time::reset(3000000, 1.001, {200000}, 10000000);
+    Synthetic_Time::held_exchange = 2;
+    Synthetic_Time::held_ns = 5000000;
+    Synthetic_Time::watch_until = 3 * PTP<Synthetic_Slave>::BURST;
+    {
+        PTP<Synthetic_Slave> slave(false);
+        check(synchronise(&slave), "the slave synchronises");
+        check(Synthetic_Time::watched.timed_p(20000), "and keeps resynchronising after it");
+        Synthetic_Time::lock.p();
+        long long worst = Synthetic_Time::worst_after_sync;
+        Synthetic_Time::lock.v();
+        check(worst < 1000000,
+              "its clock never strays a millisecond from the master's, held exchange and all");
     }
 }
 
@@ -3001,6 +3056,7 @@ int main() {
     ptp_calibrates_until_the_delay_settles();
     ptp_takes_its_period_from_the_drift();
     ptp_resynchronises_at_least_every_five_seconds();
+    ptp_never_corrects_by_an_exchange_the_host_held();
     the_master_answers_and_never_waits();
     a_ptp_frame_never_reaches_an_end_point();
     an_address_reaches_exactly_what_it_names();

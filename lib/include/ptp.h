@@ -25,8 +25,9 @@
  *   MEASURING_DRIFT  exchanges without correcting, until the clock has drifted
  *                    half the mean delay from the master, or MAX_PERIOD passed;
  *                    that time is the period
- *   SYNCHRONIZED     one exchange per period, correcting; the vehicle's agents
- *                    are let through to talk only from here on
+ *   SYNCHRONIZED     BURST exchanges every period, correcting by the fastest;
+ *                    the vehicle's agents are let through to talk only from
+ *                    here on
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -67,6 +68,11 @@ class PTP {
     // Agreed in class as the longest a vehicle may go without synchronising,
     // whatever the drift says.
     static const long long MAX_PERIOD_NS = 5000000000LL;
+    // The machine hosting a VM sometimes holds one direction of an exchange for
+    // milliseconds, and the offset that exchange finds is wrong by up to half of
+    // what was held. The held one is the slowest, so of a few exchanges in a
+    // row the fastest is the one to correct by.
+    static const unsigned int BURST = 3;
 
     // The master has nothing to calibrate: its clock is the reference, so the
     // agents of its machine may talk at once.
@@ -80,7 +86,11 @@ class PTP {
               _mean_delay(0),
               _since(0),
               _period_ns(STARTUP_MS * 1000000LL),
-              _applied(0) {
+              _applied(0),
+              _burst_last(0),
+              _burst_replies(0),
+              _fastest_offset(0),
+              _fastest_delay(0) {
         if (_master) {
             Channel::synchronized();
         } else {
@@ -203,9 +213,17 @@ class PTP {
                 break;
             }
             case SYNCHRONIZED:
-                correct(offset);
-                _residuals.push_back(std::llabs(offset));
-                _resync_delays.push_back(delay);
+                if (_burst_replies == 0 || delay < _fastest_delay) {
+                    _fastest_offset = offset;
+                    _fastest_delay = delay;
+                }
+                ++_burst_replies;
+                if (reply.sequence == _burst_last) {
+                    correct(_fastest_offset);
+                    _residuals.push_back(std::llabs(_fastest_offset));
+                    _resync_delays.push_back(_fastest_delay);
+                    _burst_replies = 0;
+                }
                 break;
         }
         _lock.v();
@@ -223,6 +241,7 @@ class PTP {
     }
 
     void ask_loop() {
+        unsigned int in_burst = 0;
         for (;;) {
             Frame request = {};
             request.type = REQUEST;
@@ -235,6 +254,14 @@ class PTP {
             request.sequence = ++_sequence;
             _pending = request.sequence;
             unsigned int wait = static_cast<unsigned int>(_period_ns / 1000000);
+            if (_state == SYNCHRONIZED) {
+                if (++in_burst < BURST) {
+                    wait = STARTUP_MS;
+                } else {
+                    in_burst = 0;
+                    _burst_last = request.sequence;
+                }
+            }
             request.t1 = Channel::kernel_time() + _applied;
             _lock.v();
 
@@ -269,6 +296,13 @@ class PTP {
     long long _since;
     long long _period_ns;
     long long _applied;
+    // The request that closes the current burst, and the fastest of its
+    // exchanges so far. A burst whose closing reply is lost carries its fastest
+    // into the next one.
+    unsigned int _burst_last;
+    unsigned int _burst_replies;
+    long long _fastest_offset;
+    long long _fastest_delay;
     // How far the clock had moved from the master's at each correction once
     // synchronised, and the one-way delay those same exchanges measured,
     // reported when the PTP stops.
