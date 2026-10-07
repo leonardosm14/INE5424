@@ -97,13 +97,17 @@ class PTP {
             _thread.join();
             long long median = 0;
             long long largest = 0;
+            long long median_delay = 0;
             if (!_residuals.empty()) {
                 std::sort(_residuals.begin(), _residuals.end());
+                std::sort(_resync_delays.begin(), _resync_delays.end());
                 median = _residuals[_residuals.size() / 2];
                 largest = _residuals.back();
+                median_delay = _resync_delays[_resync_delays.size() / 2];
             }
-            std::printf("PTP vm=%u corrections=%zu median_offset_ns=%lld largest_offset_ns=%lld\n",
-                        self(), _residuals.size(), median, largest);
+            std::printf("PTP vm=%u corrections=%zu median_offset_ns=%lld largest_offset_ns=%lld "
+                        "median_delay_ns=%lld\n",
+                        self(), _residuals.size(), median, largest, median_delay);
         }
     }
 
@@ -201,6 +205,7 @@ class PTP {
             case SYNCHRONIZED:
                 correct(offset);
                 _residuals.push_back(std::llabs(offset));
+                _resync_delays.push_back(delay);
                 break;
         }
         _lock.v();
@@ -265,8 +270,10 @@ class PTP {
     long long _period_ns;
     long long _applied;
     // How far the clock had moved from the master's at each correction once
-    // synchronised, reported when the PTP stops.
+    // synchronised, and the one-way delay those same exchanges measured,
+    // reported when the PTP stops.
     std::vector<long long> _residuals;
+    std::vector<long long> _resync_delays;
 };
 
 #endif  // PTP_H_

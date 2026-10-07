@@ -422,8 +422,8 @@ int main(int argc, char *argv[]) {
 
     std::vector<double> inside;
     std::vector<double> between;
-    std::map<unsigned int, long long> delay_of;
     std::map<unsigned int, long long> disagreement_of;
+    std::map<unsigned int, long long> crossing_of;
     std::vector<double> delays;
     std::map<unsigned int, long long> synchronized_at;
     char line[256];
@@ -436,6 +436,7 @@ int main(int argc, char *argv[]) {
         long long period = 0;
         long long at = 0;
         long long largest = 0;
+        long long crossing = 0;
         if (std::sscanf(line, "LATENCY vm=%u inside=%d seq=%u ns=%lld", &vehicle, &own, &seq,
                         &nanoseconds) == 4) {
             if (seq >= WARMUP_MESSAGES) {
@@ -446,18 +447,19 @@ int main(int argc, char *argv[]) {
                                "at_ns=%lld",
                                &vehicle, &count, &nanoseconds, &period, &at) == 5) {
             delays.push_back(nanoseconds / 1e6);
-            delay_of[vehicle] = nanoseconds;
             synchronized_at[vehicle] = at;
             std::printf("ptp: vm%u synchronised after %u exchanges, one-way delay %.3f ms, period "
                         "%lld ms\n",
                         vehicle, count, nanoseconds / 1e6, period);
         } else if (std::sscanf(line,
-                               "PTP vm=%u corrections=%u median_offset_ns=%lld largest_offset_ns=%lld",
-                               &vehicle, &count, &nanoseconds, &largest) == 4) {
+                               "PTP vm=%u corrections=%u median_offset_ns=%lld largest_offset_ns=%lld "
+                               "median_delay_ns=%lld",
+                               &vehicle, &count, &nanoseconds, &largest, &crossing) == 5) {
             disagreement_of[vehicle] = count > 0 ? nanoseconds : -1;
+            crossing_of[vehicle] = crossing;
             std::printf("ptp: vm%u corrected %u times after that, typically by %.3f ms, at most by "
-                        "%.3f ms\n",
-                        vehicle, count, nanoseconds / 1e6, largest / 1e6);
+                        "%.3f ms, while those exchanges took %.3f ms one way\n",
+                        vehicle, count, nanoseconds / 1e6, largest / 1e6, crossing / 1e6);
         }
     }
 
@@ -491,18 +493,26 @@ int main(int argc, char *argv[]) {
     // message takes to cross, or two frames sent close together could be put in
     // the wrong order. The median, so the exchanges the emulator held up do not
     // count as the clocks disagreeing.
-    for (const auto &vehicle : delay_of) {
+    // The crossing time is the one those same exchanges measured, under the
+    // same traffic, and not the one measured while calibrating, before any agent
+    // talked: with the fleet running, the two directions of an exchange wait
+    // unevenly, and that alone shifts the offset it finds by up to its delay,
+    // with the clocks in perfect agreement. Against the quieter calibration
+    // delay that noise failed runs on a host fast enough for the delay to be a
+    // few hundred microseconds.
+    for (const auto &vehicle : synchronized_at) {
         auto disagreement = disagreement_of.find(vehicle.first);
         if (disagreement == disagreement_of.end() || disagreement->second < 0) {
             std::fprintf(stderr, "analyze-capture: vm%u never corrected its clock once synchronised\n",
                          vehicle.first);
             return 1;
         }
-        if (disagreement->second > vehicle.second) {
+        long long crossing = crossing_of[vehicle.first];
+        if (disagreement->second > crossing) {
             std::fprintf(stderr,
                          "analyze-capture: vm%u's clock typically disagrees with the RSU's by %.3f "
                          "ms, more than the %.3f ms a message takes\n",
-                         vehicle.first, disagreement->second / 1e6, vehicle.second / 1e6);
+                         vehicle.first, disagreement->second / 1e6, crossing / 1e6);
             return 1;
         }
     }
