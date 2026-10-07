@@ -5,12 +5,12 @@ CXX := g++
 CXX_FOR_BUILD := $(CXX)
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -pedantic -pthread -I.
 
+BUILD := build
+
 # The clock driver is a module for the VMs' kernel, built against its source.
 # The kernel's build takes the target toolchain's prefix, which is CXX's.
-KDIR ?= $(HOME)/linux-6.15.5
+KDIR ?= $(CURDIR)/$(BUILD)/linux-6.15.5
 KERNEL_CROSS := $(patsubst %g++,%,$(CXX))
-
-BUILD := build
 LOGS := logs
 
 APP := $(BUILD)/vehicle
@@ -40,7 +40,7 @@ HEADERS := $(shell find app lib/include kernel -name '*.h')
 all: test
 
 # The evaluation path in order, stopping at the first failure: the checks that
-# need no network, which need no kernel source either and so run first, then
+# need no network and no kernel source run first, then
 # the clock driver inside one VM, then five vehicles and the RSU talking over
 # the virtual network, then the numbers worked out from what that run left.
 test: $(UNIT_TESTS) $(ANALYZER)
@@ -60,20 +60,20 @@ fleet: $(IMAGE)
 latency: $(ANALYZER)
 	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/report.txt
 
+# The kernel source, fetched and configured on first use. The script stops
+# naming the packages it needs when the machine lacks one.
+$(KDIR)/include/config/kernel.release:
+	CROSS_COMPILE=$(KERNEL_CROSS) ./scripts/prepare-kernel.sh $(KDIR)
+
 # Kbuild writes everything under MO, so kernel/ keeps only the sources.
 # KBUILD_MODPOST_WARN: Module.symvers only exists once the whole kernel has been
 # built, and modules_prepare does not build it. Without it modpost cannot see
 # the kernel's exports and refuses every symbol the driver uses; with this it
 # only warns, and the kernel resolves them when the driver is loaded, which the
 # clock test does inside a VM.
-$(MODULE): kernel/so2_clock.c kernel/so2_clock.h kernel/Makefile
-	@grep -qx 6.15.5 $(KDIR)/include/config/kernel.release 2>/dev/null || { \
-	    echo "The clock driver, kernel/so2_clock.c, is a module for the VMs' kernel, Linux"; \
-	    echo "6.15.5, and building it needs that kernel's source configured with"; \
-	    echo "vm/x86_64-starter/kernel.config. KDIR=$(KDIR) holds none."; \
-	    echo "  Prepare one (downloads 140 MB from kernel.org): ./scripts/prepare-kernel.sh"; \
-	    echo "  or name one already prepared:                   make KDIR=<path>"; \
-	    exit 1; }
+# The kernel source is order-only: preparing it again must not rebuild a driver
+# whose sources did not change.
+$(MODULE): kernel/so2_clock.c kernel/so2_clock.h kernel/Makefile | $(KDIR)/include/config/kernel.release
 	mkdir -p $(BUILD)/kernel
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel MO=$(CURDIR)/$(BUILD)/kernel ARCH=x86_64 \
 	    CROSS_COMPILE=$(KERNEL_CROSS) KBUILD_MODPOST_WARN=1 modules
@@ -125,5 +125,6 @@ $(ANALYZER): tests/analyze-capture.cpp $(HEADERS)
 	mkdir -p $(BUILD)
 	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
 
+# The kernel source survives, since getting it again means another download.
 clean:
-	rm -rf $(BUILD) $(LOGS)
+	rm -rf $(filter-out $(KDIR),$(wildcard $(CURDIR)/$(BUILD)/*)) $(LOGS)

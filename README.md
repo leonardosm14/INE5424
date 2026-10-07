@@ -54,24 +54,20 @@ missing package.
 
 The clock driver is a kernel module for the VMs' kernel, so it is built against
 that kernel's source, Linux 6.15.5 configured with the starter's
-`kernel.config`. `make` looks for it in `~/linux-6.15.5`, or wherever `KDIR`
-points, and stops saying so when it is not there. To prepare it once (a 140 MB
-download from kernel.org, checked against its published SHA-256, then
+`kernel.config`. The first `make` fetches it into `build/linux-6.15.5` (a 140 MB
+download from kernel.org, checked against its published SHA-256) and runs
 `modules_prepare`, which builds the headers and tools a module needs and not the
-kernel):
+kernel. That takes a few minutes, once: `make clean` keeps it. A tree prepared
+elsewhere is used with `make KDIR=<dir>`.
 
-```sh
-./scripts/prepare-kernel.sh             # or: ./scripts/prepare-kernel.sh <dir>, then make KDIR=<dir>
-```
-
-It needs `curl`, `flex`, `bison`, `bc` and the libelf headers, and names what is
-missing. Building the driver then prints eight `WARNING: modpost: ... undefined!`
-lines, and that is expected: the kernel's list of exported symbols,
-`Module.symvers`, only exists once the whole kernel is built, so modpost cannot
-see them. The starter's kernel has module versioning and signing off, so the
-kernel resolves those symbols when the driver loads, and the clock test loads it
-inside a VM. Apart from that one download: no network access, no root, no capture
-permissions.
+Preparing it needs `curl`, `flex`, `bison`, `bc` and the libelf headers, and
+`make` stops naming what is missing. Building the driver then prints eight
+`WARNING: modpost: ... undefined!` lines, and that is expected: the kernel's
+list of exported symbols, `Module.symvers`, only exists once the whole kernel is
+built, so modpost cannot see them. The starter's kernel has module versioning
+and signing off, so the kernel resolves those symbols when the driver loads, and
+the clock test loads it inside a VM. Apart from that one download: no network
+access, no root, no capture permissions.
 
 ## Layout
 
@@ -131,7 +127,7 @@ initramfs to be extended: later entries replace earlier ones.
 | `SO2_MCAST` | `239.5.4.24:15424` | the multicast group that stands in for the cable |
 | `SO2_VM_COUNT` | `5` | vehicles in the fleet, from 2 to 16 |
 | `SO2_TIMEOUT` | `180` | seconds a vehicle may take before the test fails |
-| `KDIR` | `~/linux-6.15.5` | the kernel source the clock driver is built against |
+| `KDIR` | `build/linux-6.15.5` | the kernel source the clock driver is built against |
 | `SO2_ACCEL` | `kvm` when the machine has it, else `tcg` | QEMU accelerator |
 | `SO2_CPU` | `host` under `kvm`, else `qemu64` | CPU model shown to the guest |
 | `CXX` | `g++` | compiler for the guest application |
@@ -150,6 +146,5 @@ their buses merge.
 Cross-compiling the guest from an ARM host:
 
 ```sh
-CROSS_COMPILE=x86_64-linux-gnu- ./scripts/prepare-kernel.sh
 make CXX=x86_64-linux-gnu-g++ CXX_FOR_BUILD=g++
 ```
