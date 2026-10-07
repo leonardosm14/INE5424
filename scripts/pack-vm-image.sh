@@ -1,12 +1,15 @@
 #!/bin/bash
 # Builds the initramfs the fleet boots: the course image byte for byte, plus a
-# second cpio archive holding our application. The kernel unpacks concatenated
-# archives in order and later entries win, so /student/app gets replaced without
-# the supplied image ever being repacked or touched.
+# second cpio archive holding our application and the clock driver it loads. The
+# kernel unpacks concatenated archives in order and later entries win, so
+# /student/app gets replaced without the supplied image ever being repacked or
+# touched.
 set -euo pipefail
 
-APP_INPUT="${1:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image>}"
-IMAGE="${2:?usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image>}"
+USAGE="usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <module.ko> <output-image>"
+APP_INPUT="${1:?$USAGE}"
+MODULE="${2:?$USAGE}"
+IMAGE="${3:?$USAGE}"
 
 cd "$(dirname "$0")/.."
 
@@ -46,12 +49,13 @@ case "$STAGE_DIR" in
         ;;
 esac
 
-STAGE="$(dirname "$IMAGE")/rootfs"
+STAGE="$IMAGE.rootfs"
 rm -rf "$STAGE"
 install -D -m 0755 "$APP" "$STAGE/student/app"
+install -m 0644 "$MODULE" "$STAGE/student/so2_clock.ko"
 
-(cd "$STAGE" && printf 'student\nstudent/app\n' | cpio -o -H newc --owner=0:0 --quiet) \
-    > "$IMAGE.app"
+(cd "$STAGE" && printf 'student\nstudent/app\nstudent/so2_clock.ko\n' |
+    cpio -o -H newc --owner=0:0 --quiet) > "$IMAGE.app"
 cat vm/x86_64-starter/initramfs.cpio "$IMAGE.app" > "$IMAGE"
 
-echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app"
+echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app + $MODULE"

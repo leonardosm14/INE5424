@@ -3,8 +3,10 @@
  * INE5424
  *
  * What the application hands to a Communicator and gets back from it. A message
- * is M = {origin, payload}: the opaque payload the application fills, plus the
- * origin the library stamps on reception so the message can be answered.
+ * is M = {origin, timestamp, payload}: the opaque payload the application fills,
+ * plus the origin and the timestamp the library fills on reception, so the
+ * message can be answered and placed in time. Where it goes is the message's
+ * too: the Communicator takes the destination from here.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -20,19 +22,33 @@
 class Message {
  public:
     // Physical address plus port: unique network-wide, so a receiver can reply
-    // to the exact sender without the payload having to carry it.
+    // to the exact sender without the payload having to carry it. The same pair
+    // names where a message goes.
     struct Origin {
         Ethernet::Address paddr;
         unsigned short port;
     };
+    typedef Origin Destination;
 
     static const unsigned int MAX_SIZE = Traits<Message>::MAX_SIZE;
 
-    Message() : _origin{}, _timestamp(0), _size(0), _data{} {
+    Message() : _origin{}, _destination{}, _timestamp(0), _size(0), _data{} {
     }
 
-    Message(const void *data, unsigned int size) : _origin{}, _timestamp(0), _size(0), _data{} {
+    Message(const void *data, unsigned int size)
+            : _origin{}, _destination{}, _timestamp(0), _size(0), _data{} {
         this->data(data, size);
+    }
+
+    // Left unset, it is the null address, and the Communicator sends to
+    // everyone. Set to the origin of a message, it answers that sender.
+    const Destination &destination() const {
+        return _destination;
+    }
+
+    void destination(Ethernet::Address paddr, unsigned short port) {
+        _destination.paddr = paddr;
+        _destination.port = port;
     }
 
     const Origin &origin() const {
@@ -73,23 +89,9 @@ class Message {
         _size = size > MAX_SIZE ? MAX_SIZE : size;
     }
 
-    // A total order every receiver agrees on, so no two agents disagree about
-    // which of two messages came first. Timestamp decides it; the origin breaks
-    // a tie, which the synchronisation makes rare but never impossible across
-    // the imprecision of virtual machines.
-    bool operator<(const Message &other) const {
-        if (_timestamp != other._timestamp) {
-            return _timestamp < other._timestamp;
-        }
-        int paddr = std::memcmp(&_origin.paddr, &other._origin.paddr, sizeof(_origin.paddr));
-        if (paddr != 0) {
-            return paddr < 0;
-        }
-        return _origin.port < other._origin.port;
-    }
-
  private:
     Origin _origin;
+    Destination _destination;
     long long _timestamp;
     unsigned int _size;
     unsigned char _data[MAX_SIZE];

@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -134,15 +135,34 @@ class NIC : public Ethernet,
         return _statistics;
     }
 
-    // The vehicle's PTP clock offset, carried by whichever Engine this NIC runs
-    // on. Only the shared-memory bus holds a real one; the raw socket returns
-    // zero, since the wire is never stamped here.
-    long long clock_offset() {
-        return Engine::clock_offset();
+    // The machine's clock and the gate that keeps its agents quiet until the
+    // clock is synchronised. They belong to the medium the machine's processes
+    // share, so only the Protocol's bus NIC is ever asked.
+    long long clock_now() {
+        return Engine::clock_now();
+    }
+
+    long long kernel_time() {
+        return Engine::kernel_time();
     }
 
     void adjust_clock(long long delta) {
         Engine::adjust_clock(delta);
+    }
+
+    void wait_synchronized() {
+        Engine::wait_synchronized();
+    }
+
+    void synchronized() {
+        Engine::synchronized();
+    }
+
+    // Whether the buffer came from this NIC's pool, so a Protocol spanning two
+    // NICs gives it back to the right one.
+    bool owns(const Buffer *buf) const {
+        return !std::less<const Buffer *>()(buf, _buffer) &&
+               std::less<const Buffer *>()(buf, _buffer + BUFFER_SIZE);
     }
 
     using Observed::attach;

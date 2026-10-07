@@ -5,12 +5,19 @@ CXX := g++
 CXX_FOR_BUILD := $(CXX)
 CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -pedantic -pthread -I.
 
+# The clock driver is a module for the VMs' kernel, built against its source.
+# The kernel's build takes the target toolchain's prefix, which is CXX's.
+KDIR ?= $(HOME)/linux-6.15.5
+KERNEL_CROSS := $(patsubst %g++,%,$(CXX))
+
 BUILD := build
 LOGS := logs
-HANDOVER_LOGS := logs-handover
 
 APP := $(BUILD)/vehicle
+MODULE := $(BUILD)/kernel/so2_clock.ko
 IMAGE := $(BUILD)/initramfs.cpio
+CLOCK_TEST := $(BUILD)/clock-test
+CLOCK_IMAGE := $(BUILD)/clock.cpio
 UNIT_TESTS := $(BUILD)/unit-tests
 ANALYZER := $(BUILD)/analyze-capture
 
@@ -19,40 +26,57 @@ LIB := $(BUILD)/lib/libvehicle.a
 LIB_SOURCES := $(wildcard lib/source/*.cpp)
 LIB_OBJECTS := $(patsubst lib/source/%.cpp,$(BUILD)/lib/%.o,$(LIB_SOURCES))
 
-LIB_HEADERS := $(shell find lib/include -name '*.h')
+LIB_HEADERS := $(shell find lib/include -name '*.h') kernel/so2_clock.h
 
 SOURCES := app/vehicle.cpp app/component.cpp
-HEADERS := $(shell find app lib/include -name '*.h')
+HEADERS := $(shell find app lib/include kernel -name '*.h')
 
 # A rule that dies half way leaves a truncated target with a fresh timestamp,
 # which the next make would mistake for finished work.
 .DELETE_ON_ERROR:
 
-.PHONY: all test app image fleet handover latency clean
+.PHONY: all test app module image fleet latency clean
 
 all: test
 
 # The evaluation path in order, stopping at the first failure: the checks that
-# need no network, then five vehicles talking over the virtual one, then the
-# latency worked out from the captures that run produced. The master's departure
-# comes last, since it kills one of the vehicles on purpose.
-test: $(UNIT_TESTS) $(IMAGE) $(ANALYZER)
+# need no network, which need no kernel source either and so run first, then
+# the clock driver inside one VM, then five vehicles and the RSU talking over
+# the virtual network, then the numbers worked out from what that run left.
+test: $(UNIT_TESTS) $(ANALYZER)
 	./$(UNIT_TESTS)
+	$(MAKE) $(CLOCK_IMAGE) $(IMAGE)
+	./tests/run-clock.sh $(CLOCK_IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
-	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/local.txt
-	./tests/run-handover.sh $(IMAGE) $(HANDOVER_LOGS)
+	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/report.txt
 
 app: $(APP)
+module: $(MODULE)
 image: $(IMAGE)
-
-handover: $(IMAGE)
-	./tests/run-handover.sh $(IMAGE) $(HANDOVER_LOGS)
 
 fleet: $(IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
 
 latency: $(ANALYZER)
-	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/local.txt
+	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/report.txt
+
+# Kbuild writes everything under MO, so kernel/ keeps only the sources.
+# KBUILD_MODPOST_WARN: Module.symvers only exists once the whole kernel has been
+# built, and modules_prepare does not build it. Without it modpost cannot see
+# the kernel's exports and refuses every symbol the driver uses; with this it
+# only warns, and the kernel resolves them when the driver is loaded, which the
+# clock test does inside a VM.
+$(MODULE): kernel/so2_clock.c kernel/so2_clock.h kernel/Makefile
+	@grep -qx 6.15.5 $(KDIR)/include/config/kernel.release 2>/dev/null || { \
+	    echo "The clock driver, kernel/so2_clock.c, is a module for the VMs' kernel, Linux"; \
+	    echo "6.15.5, and building it needs that kernel's source configured with"; \
+	    echo "vm/x86_64-starter/kernel.config. KDIR=$(KDIR) holds none."; \
+	    echo "  Prepare one (downloads 140 MB from kernel.org): ./scripts/prepare-kernel.sh"; \
+	    echo "  or name one already prepared:                   make KDIR=<path>"; \
+	    exit 1; }
+	mkdir -p $(BUILD)/kernel
+	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel MO=$(CURDIR)/$(BUILD)/kernel ARCH=x86_64 \
+	    CROSS_COMPILE=$(KERNEL_CROSS) KBUILD_MODPOST_WARN=1 modules
 
 # Lib
 $(BUILD)/lib/%.o: lib/source/%.cpp $(LIB_HEADERS)
@@ -83,8 +107,15 @@ $(APP): $(SOURCES) $(HEADERS) $(LIB)
 	    exit 1; }
 	$(CXX) $(CXXFLAGS) -static $(SOURCES) -L$(BUILD)/lib -lvehicle -Wl,-u,pthread_join -o $@
 
-$(IMAGE): $(APP) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
-	./scripts/pack-vm-image.sh $(APP) $@
+$(IMAGE): $(APP) $(MODULE) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
+	./scripts/pack-vm-image.sh $(APP) $(MODULE) $@
+
+$(CLOCK_TEST): tests/clock-test.cpp lib/include/clock.h kernel/so2_clock.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -static $< -o $@
+
+$(CLOCK_IMAGE): $(CLOCK_TEST) $(MODULE) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
+	./scripts/pack-vm-image.sh $(CLOCK_TEST) $(MODULE) $@
 
 $(UNIT_TESTS): tests/unit-tests.cpp $(HEADERS)
 	mkdir -p $(BUILD)
@@ -95,4 +126,4 @@ $(ANALYZER): tests/analyze-capture.cpp $(HEADERS)
 	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
 
 clean:
-	rm -rf $(BUILD) $(LOGS) $(HANDOVER_LOGS)
+	rm -rf $(BUILD) $(LOGS)
