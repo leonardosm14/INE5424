@@ -13,6 +13,7 @@
 #define UTILS_SEMAPHORE_H_
 
 #include <semaphore.h>
+#include <time.h>
 
 #include <cerrno>
 
@@ -48,6 +49,24 @@ class Semaphore {
     // Takes a unit only if one is there, for a caller that must not block.
     bool try_p() {
         return sem_trywait(&_semaphore) == 0;
+    }
+
+    // Waits for a unit for at most `milliseconds`; false means it timed out.
+    bool timed_p(unsigned int milliseconds) {
+        timespec limit;
+        clock_gettime(CLOCK_REALTIME, &limit);
+        limit.tv_sec += milliseconds / 1000;
+        limit.tv_nsec += static_cast<long>(milliseconds % 1000) * 1000000L;
+        if (limit.tv_nsec >= 1000000000L) {
+            limit.tv_nsec -= 1000000000L;
+            ++limit.tv_sec;
+        }
+        while (sem_timedwait(&_semaphore, &limit) == -1) {
+            if (errno != EINTR) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void v() {

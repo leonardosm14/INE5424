@@ -1,8 +1,10 @@
 #!/bin/bash
-# Boots the fleet on a private multicast bus and waits for the vehicles to
-# finish. Each VM powers itself off once its components are done, so the test
-# ends on an event and never on a timer. Only the QEMU processes started here are
-# ever stopped, and every assertion is checked against the serial logs.
+# Boots the fleet on a private multicast bus, plus the RSU every vehicle takes
+# its time from, and waits for the vehicles to finish. Each vehicle powers itself
+# off once its components are done, so the test ends on an event and never on a
+# timer; the RSU has nothing to finish and is stopped once they are all done.
+# Only the QEMU processes started here are ever stopped, and every assertion is
+# checked against the serial logs.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -16,8 +18,12 @@ MCAST="${SO2_MCAST:-239.5.4.24:15424}"
 COMPONENTS=5
 TIMEOUT="${SO2_TIMEOUT:-180}"
 
+# The RSU's id, the same constant the application holds.
+RSU_ID=254
+
 EXPECTED=$((VM_COUNT * COMPONENTS))
 PIDS=()
+RSU_PID=
 
 if ! command -v qemu-system-x86_64 >/dev/null; then
     echo "qemu-system-x86_64 is required to run the fleet (apt-get install qemu-system-x86)" >&2
@@ -82,7 +88,7 @@ if [ -z "$CPU" ]; then
 fi
 
 stop_fleet() {
-    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+    for pid in ${PIDS[@]+"${PIDS[@]}"} $RSU_PID; do
         kill "$pid" 2>/dev/null || true
     done
 }
@@ -96,20 +102,30 @@ mkdir -p "$LOGS"
 # straight to the serial port while the application's line is still going through
 # the tty, so an INFO message can land in the middle of a marker this script
 # parses. It is rare and it did happen. The parser below also recovers from it.
-for id in $(seq 1 "$VM_COUNT"); do
-    timeout --signal=KILL "$TIMEOUT" \
+# One machine of the fleet: its id, and the name its capture and log take.
+# exec, so the background job is timeout itself: stopping that PID stops the
+# machine, where stopping the subshell would leave it running on the bus.
+boot() {
+    exec timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic \
         -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
-        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$id" \
+        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1" \
         -netdev socket,id=net0,mcast="$MCAST" \
-        -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$id")" \
-        -object filter-dump,id=dump0,netdev=net0,file="$LOGS/vm$id.pcap" \
-        -serial "file:$LOGS/vm$id.log" -monitor none &
+        -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$1")" \
+        -object filter-dump,id=dump0,netdev=net0,file="$LOGS/$2.pcap" \
+        -serial "file:$LOGS/$2.log" -monitor none
+}
+
+# The RSU is stopped on purpose at the end, and QEMU says so on stderr.
+boot "$RSU_ID" rsu 2>/dev/null &
+RSU_PID=$!
+for id in $(seq 1 "$VM_COUNT"); do
+    boot "$id" "vm$id" &
     PIDS+=($!)
 done
-echo "fleet: $VM_COUNT vehicles running on $MCAST, accelerator $ACCEL, cpu $CPU"
+echo "fleet: $VM_COUNT vehicles and the RSU running on $MCAST, accelerator $ACCEL, cpu $CPU"
 
 unfinished=0
 for index in "${!PIDS[@]}"; do
@@ -121,9 +137,17 @@ for index in "${!PIDS[@]}"; do
     fi
 done
 PIDS=()
+kill "$RSU_PID" 2>/dev/null || true
+wait "$RSU_PID" 2>/dev/null || true
+RSU_PID=
 trap - EXIT
 
 if [ "$unfinished" -ne 0 ]; then
+    exit 1
+fi
+
+if ! grep -q 'RSU ready' "$LOGS/rsu.log"; then
+    echo "fleet: the RSU never came up; see $LOGS/rsu.log" >&2
     exit 1
 fi
 
@@ -249,10 +273,11 @@ if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAI
     exit 1
 fi
 
-# The round trips inside each vehicle go through shared memory, never the wire,
-# so the captures do not have them. The sensors print them once they are done,
-# and the analyser reads them from here.
-grep -ho 'LOCAL vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" >"$LOGS/local.txt"
+# What only the guests know: each sensor's latencies, timed from the stamps the
+# library put on the answers, and what each vehicle's PTP measured. The analyser
+# reads them from here.
+grep -ho 'LATENCY vm=.*\|PTP vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" \
+    >"$LOGS/report.txt"
 
 echo "fleet: $EXPECTED components each took the readings of all $((VM_COUNT * COMPONENTS - 1)) other components, with no sequence gaps and every origin right"
 echo "fleet: and each of the $VM_COUNT vehicles reached the other $((VM_COUNT - 1)) on the same API"

@@ -41,6 +41,10 @@ const Assembly ASSEMBLY[] = {&assemble<Sensor>, &assemble<Powertrain>, &assemble
 
 constexpr unsigned int COMPONENTS = sizeof(ASSEMBLY) / sizeof(*ASSEMBLY);
 
+// The machine the fleet test boots as the RSU: the last id the starter's
+// launcher accepts, so it never collides with a vehicle.
+constexpr unsigned int RSU_ID = 254;
+
 // The vehicle is the machine, so when it finishes the machine goes down. That
 // is what lets the fleet test wait on the QEMU processes instead of scraping
 // their console. Guarded by the boot parameter our launcher passes, so running
@@ -81,28 +85,46 @@ int Vehicle::run() {
         ++started;
     }
 
-    // Only now, never before the fork. The gateway's socket and the SIGIO owner
-    // the kernel records for it, the gateway's thread, this process's stack and
-    // the flag saying its receive thread is up would all be copied into every
-    // child, and fork() copies no thread. The gateway is how the components
-    // reach the other vehicles, so it lives until they have all been waited for.
-    std::unique_ptr<Vehicle_Gateway> gateway;
-    unsigned int peers = 0;
+    // Only now, never before the fork. The RCU's stack opens the raw socket,
+    // and the kernel records this process as the owner of its SIGIO, and it
+    // starts threads; fork() would copy the socket into every child but none of
+    // the threads. The components meanwhile wait in their own end-points for
+    // this one to synchronise the vehicle's clock.
+    std::unique_ptr<Endpoint> rcu;
     if (complete) {
         try {
-            gateway.reset(new Vehicle_Gateway);
-            peers = announce();
+            rcu.reset(new Endpoint(channel(), local(PORT_RCU)));
         } catch (const std::exception &error) {
-            // Same treatment the children get. Without it, a socket that fails
-            // to open aborts this process, the children already forked are never
-            // waited for, and the machine never powers off. The fleet would then
-            // hang until the timeout kills it, blaming the wrong thing.
+            // The components then wait for a clock that never comes, and the
+            // fleet's timeout ends the run; this line says why.
             std::fprintf(stderr, "vm%u: %s\n", _id, error.what());
             complete = false;
         }
     }
 
-    // Wait for the components already started even if a later fork failed,
+    // The RCU hears everything broadcast, so it reads until the very end:
+    // a queue nobody drains would keep the buffers the bridging needs.
+    std::uint32_t heard = 0;
+    std::thread listener;
+    if (rcu) {
+        Endpoint *endpoint = rcu.get();
+        listener = std::thread([endpoint, &heard] {
+            Message message;
+            while (endpoint->receive(&message)) {
+                if (message.size() < sizeof(Payload)) {
+                    continue;
+                }
+                Payload data;
+                std::memcpy(&data, message.data(), sizeof(data));
+                if (data.kind == KIND_HELLO && data.vehicle < 32) {
+                    heard |= 1u << data.vehicle;
+                }
+            }
+        });
+        announce(endpoint);
+    }
+
+    // Wait for the components already started even if a later step failed,
     // otherwise they outlive the vehicle.
     int failures = complete ? 0 : 1;
     for (unsigned int index = 0; index < started; ++index) {
@@ -113,56 +135,38 @@ int Vehicle::run() {
         }
     }
 
-    std::printf("VEHICLE vm=%u port=%u peers=%u\n", _id, PORT_VEHICLE, peers);
+    if (rcu) {
+        rcu->stop();
+        listener.join();  // nothing else touches `heard`, so it is final after this
+        rcu.reset();
+        unsigned int peers = 0;
+        for (unsigned int bit = 0; bit < 32; ++bit) {
+            peers += (heard >> bit) & 1u;
+        }
+        std::printf("VEHICLE vm=%u peers=%u\n", _id, peers);
+    }
+
     return failures == 0 ? 0 : 1;
 }
 
-// Announces this vehicle and listens for the others doing the same, over the
-// same API the components use: same Endpoint, same Message, same broadcast.
-// Like any other agent, it names no layer below its own end-point.
-unsigned int Vehicle::announce() {
-    Endpoint endpoint(channel(), local(PORT_VEHICLE));
-
-    std::uint32_t heard = 0;
-    std::thread listener([&endpoint, &heard] {
-        Message message;
-        while (endpoint.receive(&message)) {
-            if (message.size() < sizeof(Payload)) {
-                continue;
-            }
-            Payload data;
-            std::memcpy(&data, message.data(), sizeof(data));
-            if (data.kind == KIND_HELLO && data.vehicle < 32) {
-                heard |= 1u << data.vehicle;
-            }
-        }
-    });
-
+// Over the same API the components use: same Endpoint, same Message, to
+// everyone. Like any other agent, it names no layer below its own end-point.
+void Vehicle::announce(Endpoint *endpoint) {
     timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     for (unsigned int seq = 0; seq < _messages; ++seq) {
         Payload hello = {};
         hello.kind = KIND_HELLO;
         hello.vehicle = static_cast<std::uint8_t>(_id);
-        hello.origin = static_cast<std::uint8_t>(_id);
-        hello.port = htons(PORT_VEHICLE);
+        hello.port = htons(PORT_RCU);
         hello.seq = htonl(seq);
 
         Message message(&hello, sizeof(hello));
-        endpoint.send(&message);
+        endpoint->send(&message);
 
         advance(&deadline, PERIOD_NS);
         wait_until(deadline);
     }
-
-    endpoint.stop();
-    listener.join();  // nothing else touches `heard`, so it is final after this
-
-    unsigned int count = 0;
-    for (unsigned int bit = 0; bit < 32; ++bit) {
-        count += (heard >> bit) & 1u;
-    }
-    return count;
 }
 
 int Vehicle::run_component(unsigned int index) {
@@ -176,6 +180,26 @@ int Vehicle::run_component(unsigned int index) {
     }
 }
 
+namespace {
+
+// The roadside unit: a fixed point by the road, and the machine every vehicle
+// takes its time from. It runs until the fleet test stops its machine.
+int run_rsu() {
+    try {
+        Endpoint rsu(channel(), local(PORT_RSU));
+        std::printf("RSU ready\n");
+        Message message;
+        while (rsu.receive(&message)) {
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "rsu: %s\n", error.what());
+        return 1;
+    }
+}
+
+}  // namespace
+
 int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
@@ -183,6 +207,9 @@ int main() {
     if (id == nullptr || std::atoi(id) <= 0) {
         std::fprintf(stderr, "SO2_VM_ID is not set; /init exports it from so2.vm_id\n");
         return 1;
+    }
+    if (static_cast<unsigned int>(std::atoi(id)) == RSU_ID) {
+        return run_rsu();
     }
 
     Vehicle vehicle(static_cast<unsigned int>(std::atoi(id)), MESSAGES);

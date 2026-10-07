@@ -6,6 +6,7 @@
  * goes to the mailbox of every other process of the vehicle, and the vehicle's
  * gateway, which is one of them, takes it to the wire when it is meant to leave.
  * The NIC above is the same NIC that ran over the socket in the first stage.
+ * Every process of a vehicle has one, its gateway included.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -13,6 +14,7 @@
 #ifndef SHARED_ENGINE_H_
 #define SHARED_ENGINE_H_
 
+#include "lib/include/clock.h"
 #include "lib/include/ethernet.h"
 #include "lib/include/local_bus.h"
 #include "lib/include/utils/traits.h"
@@ -45,6 +47,29 @@ class Shared_Engine {
 
     void signal_event() {
         _bus.arrival().v();
+    }
+
+    // The clock is the VM's, in the kernel driver, and every process reads the
+    // same one. The gate is the bus's, since it is the vehicle's processes that
+    // wait on it together.
+    long long clock_now() {
+        return Clock::now();
+    }
+
+    long long kernel_time() {
+        return Clock::kernel();
+    }
+
+    void adjust_clock(long long delta) {
+        Clock::adjust(delta);
+    }
+
+    void wait_synchronized() {
+        _bus.wait_synchronized();
+    }
+
+    void synchronized() {
+        _bus.synchronized();
     }
 
  private:

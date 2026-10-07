@@ -15,6 +15,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -50,6 +51,37 @@ void check(bool condition, const char *what) {
         ++failures;
     }
 }
+
+// The clock driver only exists inside the VMs. An engine on the host reads
+// CLOCK_MONOTONIC instead, the kernel time the driver adds its offset to, plus
+// an offset of its own that a test can move.
+class Host_Clock {
+ protected:
+    long long kernel_time() {
+        timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return static_cast<long long>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+    }
+    long long clock_now() {
+        return kernel_time() + _offset;
+    }
+    void adjust_clock(long long delta) {
+        _offset += delta;
+    }
+
+ private:
+    long long _offset = 0;
+};
+
+// No PTP runs over these engines, so nothing would ever let their end-points
+// through: the gate stays open.
+class Open_Gate {
+ protected:
+    void wait_synchronized() {
+    }
+    void synchronized() {
+    }
+};
 
 class Counter {
  public:
@@ -104,15 +136,15 @@ void protocol_addressing() {
 
 void protocol_header_is_network_order() {
     const Ethernet::Address host(0x02, 0x00, 0x00, 0x00, 0x00, 0x07);
-    Channel::Header header(host, 0x0102, 0x0304, 0x0506);
+    Channel::Header header(host, 0x0102, 0x0304, 0x0506, 0x0708090A0B0C0D0ELL);
     check(header.host() == host && header.from() == 0x0102 && header.to() == 0x0304 &&
-                  header.size() == 0x0506,
+                  header.size() == 0x0506 && header.timestamp() == 0x0708090A0B0C0D0ELL,
           "header fields survive the round trip");
 
     unsigned char wire[sizeof(Channel::Header)];
     std::memcpy(wire, &header, sizeof(wire));
-    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07,
-                                      0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04,
+                                      0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E};
     check(std::memcmp(wire, expected, sizeof(wire)) == 0, "header goes out in network order");
     check(sizeof(Channel::Packet) == sizeof(Channel::Header) + Channel::MTU,
           "a packet is its header followed by its data");
@@ -545,7 +577,7 @@ void the_nic_counts_what_it_sends_and_what_it_refuses() {
 // receives what it sent, the same rule the real Engine applies to QEMU's echo.
 // Membership only changes while this file's thread is building or tearing down a
 // stack, never while one is transmitting.
-class Test_Bus {
+class Test_Bus : protected Host_Clock, protected Open_Gate {
  public:
     // Puts a frame on the wire that no stack built, which is the only way to
     // produce the ones a well-formed sender never would.
@@ -997,7 +1029,7 @@ void a_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
 // This wire raises a wake-up only when none is already pending, and is an
 // ordinary test wire otherwise. Frames are planted through the class because the
 // NIC owns its engine privately.
-class Coalescing_Wire {
+class Coalescing_Wire : protected Host_Clock, protected Open_Gate {
  public:
     static void reset() {
         state().inbox.clear();
@@ -1483,13 +1515,16 @@ void producers_in_parallel_do_not_corrupt_a_mailbox() {
 void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
     alarm(30);
     const key_t key = bus_key(12);
-    const unsigned int PRODUCERS = 3;
-    const std::uint32_t EACH = 500;
+    // Every other member of a full bus, each sending four times what the
+    // reader's mailbox holds, so the mailbox fills however fast the reader is.
+    const unsigned int PRODUCERS = Local_Bus::MEMBERS - 1;
+    const std::uint32_t EACH = Local_Bus::CAPACITY * 4;
     const std::uint32_t LAST = EACH;
     int joined[2];
     int go[2];
+    int filled[2];
     int refusals[2];
-    check(pipe(joined) == 0 && pipe(go) == 0 && pipe(refusals) == 0,
+    check(pipe(joined) == 0 && pipe(go) == 0 && pipe(filled) == 0 && pipe(refusals) == 0,
           "pipes to start the senders and collect their refusals");
 
     Local_Bus reader(key);
@@ -1507,7 +1542,9 @@ void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
                 for (std::uint32_t seq = 0; seq <= LAST; ++seq) {
                     Numbered frame = numbered(static_cast<std::uint8_t>(id), seq);
                     while (!mine.produce(&frame, sizeof(frame))) {
-                        ++refused;
+                        if (refused++ == 0) {
+                            ok &= say(filled[1]);
+                        }
                         if (seq != LAST) {
                             break;
                         }
@@ -1523,9 +1560,13 @@ void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
         }
     }
     close(joined[1]);
+    close(filled[1]);
     close(refusals[1]);
     check(wait_for(joined[0], PRODUCERS), "every sender joined");
     check(say(go[1], PRODUCERS), "the senders are let go together");
+    // The reader holds off until the mailbox has refused every sender, so the
+    // mailbox surely fills, however fast this machine would have emptied it.
+    check(wait_for(filled[0], PRODUCERS), "every sender found the mailbox full and was told");
 
     std::uint32_t next[PRODUCERS] = {};
     bool finished[PRODUCERS] = {};
@@ -1564,7 +1605,7 @@ void a_mailbox_under_load_refuses_without_blocking_or_corrupting() {
     check(refused_total > 0, "the mailbox did fill, and the senders were told");
     check(received > Local_Bus::CAPACITY, "while the reader kept taking frames out");
     check(in_order, "every frame it got whole, in its sender's order, and none twice");
-    for (int end : {joined[0], go[0], go[1], refusals[0]}) {
+    for (int end : {joined[0], go[0], go[1], filled[0], refusals[0]}) {
         close(end);
     }
     alarm(0);
@@ -1683,8 +1724,8 @@ void a_burst_on_a_real_socket_raises_one_sigio() {
 }
 
 // A signal the process catches interrupts semop, which the kernel never
-// restarts. The vehicle's process hits that for real: its gateway has SIGIO
-// armed by the time its own stack joins the bus. Here the registry is held so
+// restarts, and the gateway's process catches SIGIO on every frame from the
+// wire. Here the registry is held so
 // the joiner blocks, and the kernel's own count of waiters says when it has.
 // Then it takes a signal. A signal is handled on the way out of the interrupted
 // call, so once the handler has written to the pipe, semop has already failed
@@ -1790,10 +1831,16 @@ void a_bus_takes_at_most_its_members() {
 
 key_t shared_stack_key;
 
-class Test_Shared_Engine : public Shared_Engine {
+// The real bus, with the host's clock in place of the driver. No PTP runs here,
+// so the bus starts open.
+class Test_Shared_Engine : public Shared_Engine, protected Host_Clock {
  protected:
     Test_Shared_Engine() : Shared_Engine(shared_stack_key, Ethernet::Address(0x02, 0, 0, 0, 0, 0x31)) {
+        synchronized();
     }
+    using Host_Clock::adjust_clock;
+    using Host_Clock::clock_now;
+    using Host_Clock::kernel_time;
 };
 
 // Named outside the class: inside it, Test_Shared_Engine would find the NIC's
@@ -1813,6 +1860,32 @@ class Shared_Channel : public Protocol<Shared_NIC> {
 };
 
 typedef Communicator<Shared_Channel> Shared_Endpoint;
+
+// The real bus with its gate, which nothing here opens on its own.
+class Gated_Engine : public Shared_Engine, protected Host_Clock {
+ protected:
+    Gated_Engine() : Shared_Engine(shared_stack_key, Ethernet::Address(0x02, 0, 0, 0, 0, 0x32)) {
+    }
+    using Host_Clock::adjust_clock;
+    using Host_Clock::clock_now;
+    using Host_Clock::kernel_time;
+};
+
+typedef NIC<Gated_Engine> Gated_NIC_Base;
+
+class Gated_NIC : public Gated_NIC_Base {
+ public:
+    using Gated_NIC_Base::start;
+    using Gated_NIC_Base::stop;
+};
+
+class Gated_Channel : public Protocol<Gated_NIC> {
+ public:
+    explicit Gated_Channel(Gated_NIC *nic) : Protocol<Gated_NIC>(nic) {
+    }
+};
+
+typedef Communicator<Gated_Channel> Gated_Endpoint;
 
 void the_whole_stack_runs_over_shared_memory_between_processes() {
     alarm(20);
@@ -1870,26 +1943,45 @@ void the_whole_stack_runs_over_shared_memory_between_processes() {
 }
 
 // ---------------------------------------------------------------------------
-// The gateway, over a stand-in for the socket. A component on the bus sends a
-// frame for its own vehicle and then a broadcast: only the broadcast may reach
-// the wire. The bus keeps a mailbox first in first out, so by the time the
-// broadcast is on the wire the local frame has already been dealt with, and its
-// absence there is final. Then a frame comes in from the wire and has to reach
-// the component.
+// The gateway. In the library it is the process whose end-point holds the RCU's
+// address, which makes its Protocol bring up an external interface; here it is
+// the same, over test media: a local NIC on the vehicle bus and an external NIC
+// on a stand-in for the socket. The routing between the two lives in the
+// Protocol, so these tests build a gateway exactly as the library does and
+// drive the Protocol through it.
+//
+// Test_Wire is that stand-in: a NIC engine like the real NIC<Engine>. It records
+// what the gateway sends out and lets a test inject frames as if they came from
+// another vehicle, posting the arrival its receive thread sleeps on the way
+// SIGIO does for the socket.
 class Test_Wire {
- public:
-    explicit Test_Wire(Semaphore *arrival) {
+ protected:
+    Test_Wire() {
         std::lock_guard<std::mutex> lock(guard());
-        state().arrival = arrival;
+        state().arrival = &_arrival;
+    }
+    ~Test_Wire() {
+        std::lock_guard<std::mutex> lock(guard());
+        if (state().arrival == &_arrival) {
+            state().arrival = nullptr;
+        }
     }
 
+    // The gateway's PTP asks for the time on its own, and with no master here
+    // it keeps asking. These tests watch the routing, so the wire records only
+    // what is not clock exchange.
     int send(const void *frame, unsigned int size) {
         const unsigned char *bytes = static_cast<const unsigned char *>(frame);
+        Channel::Header header;
+        std::memcpy(&header, bytes + sizeof(Ethernet::Header), sizeof(header));
+        if (header.to() == Channel::PORT_PTP) {
+            return static_cast<int>(size);
+        }
         {
             std::lock_guard<std::mutex> lock(guard());
             state().sent.emplace_back(bytes, bytes + size);
         }
-        state().went_out.arrive();
+        state().progressed.notify_all();
         return static_cast<int>(size);
     }
 
@@ -1909,11 +2001,19 @@ class Test_Wire {
         return own;
     }
 
+    void wait_event() {
+        _arrival.p();
+    }
+    void signal_event() {
+        _arrival.v();
+    }
+
+ public:
     // What SIGIO does for the real socket: the frames are there, post arrival.
     // Once for the whole burst, because a signal does not queue.
     static void inject(const void *frame, unsigned int size, unsigned int copies = 1) {
         const unsigned char *bytes = static_cast<const unsigned char *>(frame);
-        Semaphore *arrival;
+        Semaphore *arrival = nullptr;
         {
             std::lock_guard<std::mutex> lock(guard());
             for (unsigned int i = 0; i < copies; ++i) {
@@ -1921,7 +2021,9 @@ class Test_Wire {
             }
             arrival = state().arrival;
         }
-        arrival->v();
+        if (arrival != nullptr) {
+            arrival->v();
+        }
     }
 
     static std::vector<std::vector<unsigned char>> sent() {
@@ -1929,8 +2031,19 @@ class Test_Wire {
         return state().sent;
     }
 
+    // Blocks until at least this many frames have left, so a test never races
+    // the gateway's receive thread.
     static bool went_out(unsigned int frames) {
-        return state().went_out.reached(frames);
+        std::unique_lock<std::mutex> lock(guard());
+        return state().progressed.wait_for(lock, std::chrono::seconds(10),
+                                           [frames] { return state().sent.size() >= frames; });
+    }
+
+    // The recorded state is shared and static, so each test starts it clean.
+    static void reset() {
+        std::lock_guard<std::mutex> lock(guard());
+        state().inbox.clear();
+        state().sent.clear();
     }
 
  private:
@@ -1938,7 +2051,7 @@ class Test_Wire {
         Semaphore *arrival = nullptr;
         std::deque<std::vector<unsigned char>> inbox;
         std::vector<std::vector<unsigned char>> sent;
-        Latch went_out;
+        std::condition_variable progressed;
     };
 
     static State &state() {
@@ -1949,90 +2062,25 @@ class Test_Wire {
         static std::mutex lock;
         return lock;
     }
+
+    Semaphore _arrival{0};
 };
 
-void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
-    alarm(20);
-    const key_t key = bus_key(8);
-    {
-        Gateway<Test_Wire> gateway(key);
-        Local_Bus component(key);
-        const Ethernet::Address own(0x02, 0, 0, 0, 0, 0x41);
-
-        Ethernet::Frame local = {};
-        local.header.dst = own;
-        local.header.src = own;
-        local.payload[0] = 'L';
-        check(component.produce(&local, sizeof(Ethernet::Header) + 1), "a frame for this vehicle");
-
-        Ethernet::Frame outgoing = {};
-        outgoing.header.dst = Ethernet::Address::BROADCAST;
-        outgoing.header.src = own;
-        outgoing.payload[0] = 'B';
-        check(component.produce(&outgoing, sizeof(Ethernet::Header) + 1), "and a broadcast");
-
-        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
-        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
-        check(wire.size() == 1 && wire[0][sizeof(Ethernet::Header)] == 'B',
-              "and it alone: the frame for this vehicle never leaves it");
-
-        Ethernet::Frame incoming = {};
-        incoming.header.dst = Ethernet::Address::BROADCAST;
-        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
-        incoming.payload[0] = 'W';
-        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1);
-
-        component.arrival().p();
-        Ethernet::Frame delivered = {};
-        check(component.consume(&delivered) == sizeof(Ethernet::Header) + 1 &&
-                      delivered.payload[0] == 'W',
-              "a frame from another vehicle reaches the component through the bus");
-    }
-    check(bus_is_gone(key), "and the bus goes when the gateway and the component leave");
-    alarm(0);
-}
-
-// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
-// to empty the socket: reading one frame per wake-up would strand the rest of
-// the burst until more traffic happened to come.
-void the_gateway_drains_a_burst_behind_one_notification() {
-    alarm(20);
-    const key_t key = bus_key(9);
-    const unsigned int BURST = 16;
-    {
-        Gateway<Test_Wire> gateway(key);
-        Local_Bus component(key);
-
-        Ethernet::Frame incoming = {};
-        incoming.header.dst = Ethernet::Address::BROADCAST;
-        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
-        Test_Wire::inject(&incoming, sizeof(Ethernet::Header) + 1, BURST);
-
-        bool all = true;
-        for (unsigned int i = 0; i < BURST; ++i) {
-            component.arrival().p();
-            Ethernet::Frame delivered;
-            all &= component.consume(&delivered) == sizeof(Ethernet::Header) + 1;
-        }
-        check(all, "every frame of the burst reaches the component, woken once");
-    }
-    alarm(0);
-}
-
-// One vehicle, whole: two components with the real stack over Shared_Engine and
-// the gateway, over the wire stand-in. Everything the address table promises,
-// end to end. A frame for this vehicle reaches the sibling and stays off the
-// wire; a frame for another vehicle goes out and is not delivered here; a
-// broadcast does both; and a frame from another vehicle comes in carrying its
-// sender as the origin.
+// The vehicle every gateway test shares: one bus, one MAC the whole vehicle
+// answers to. The key is set per test so each runs on a bus of its own.
 key_t vehicle_key;
 const Ethernet::Address VEHICLE_MAC(0x02, 0, 0, 0, 0, 0x41);
 
+// A component of the vehicle, with the real stack over the shared bus. The tag
+// gives each its own Protocol statics, as the bus engine does for its NIC.
 template <int COMPONENT>
-class Sibling_Engine : public Shared_Engine {
+class Sibling_Engine : public Shared_Engine, protected Host_Clock {
  protected:
     Sibling_Engine() : Shared_Engine(vehicle_key, VEHICLE_MAC) {
     }
+    using Host_Clock::adjust_clock;
+    using Host_Clock::clock_now;
+    using Host_Clock::kernel_time;
 };
 
 template <int COMPONENT>
@@ -2049,17 +2097,173 @@ class Sibling_Channel : public Protocol<Sibling_NIC<COMPONENT>> {
     }
 };
 
+// The gateway's own media: a local NIC on the vehicle bus and the external NIC
+// on the wire stand-in. The tag keeps each test's gateway Protocol statics apart.
+// The gateway's PTP has no master to answer it here, so the vehicle's gate is
+// opened by hand, as the PTP would once synchronised.
+template <int TAG>
+class Gateway_Local_Engine : public Shared_Engine, protected Host_Clock {
+ protected:
+    Gateway_Local_Engine() : Shared_Engine(vehicle_key, VEHICLE_MAC) {
+        synchronized();
+    }
+    using Host_Clock::adjust_clock;
+    using Host_Clock::clock_now;
+    using Host_Clock::kernel_time;
+};
+
+template <int TAG>
+class Gateway_Local_NIC : public NIC<Gateway_Local_Engine<TAG>> {
+ public:
+    using NIC<Gateway_Local_Engine<TAG>>::start;
+    using NIC<Gateway_Local_Engine<TAG>>::stop;
+};
+
+class Gateway_External_NIC : public NIC<Test_Wire> {
+ public:
+    using NIC::start;
+    using NIC::stop;
+};
+
+template <int TAG>
+class Gateway_Channel : public Protocol<Gateway_Local_NIC<TAG>, Gateway_External_NIC> {
+ public:
+    explicit Gateway_Channel(Gateway_Local_NIC<TAG> *nic)
+            : Protocol<Gateway_Local_NIC<TAG>, Gateway_External_NIC>(nic) {
+    }
+};
+
+// A gateway built the way the library builds one: the same stack as any
+// component, whose end-point takes the RCU's address. That address is what makes
+// the Protocol bring up the external interface and start bridging; the end-point
+// going away takes the interface down again, before the receive thread stops.
+template <int TAG>
+class Test_Gateway {
+ public:
+    typedef Gateway_Channel<TAG> Channel;
+
+    Test_Gateway() : _channel(&_local) {
+        _local.start();
+        _rcu.reset(new Communicator<Channel>(
+                &_channel, typename Channel::Address(VEHICLE_MAC, Channel::PORT_RCU)));
+    }
+    ~Test_Gateway() {
+        _rcu.reset();
+        _local.stop();
+    }
+    Test_Gateway(const Test_Gateway &) = delete;
+    Test_Gateway &operator=(const Test_Gateway &) = delete;
+
+ private:
+    Gateway_Local_NIC<TAG> _local;
+    Channel _channel;
+    std::unique_ptr<Communicator<Channel>> _rcu;
+};
+
+void the_gateway_keeps_local_frames_in_and_carries_the_rest() {
+    alarm(20);
+    vehicle_key = bus_key(8);
+    Test_Wire::reset();
+    {
+        Test_Gateway<8> gateway;
+
+        Sibling_NIC<8> comp_nic;
+        Sibling_Channel<8> comp_channel(&comp_nic);
+        comp_nic.start();
+        Communicator<Sibling_Channel<8>> component(
+                &comp_channel, Sibling_Channel<8>::Address(VEHICLE_MAC, PORT_A));
+
+        const Sibling_Channel<8>::Address from(VEHICLE_MAC, PORT_A);
+
+        // A frame for this vehicle, then a broadcast. The bus is first in first
+        // out, so by the time the broadcast is on the wire the local one has
+        // already been handled, and its absence from the wire is final.
+        const char inside = 'L';
+        Sibling_Channel<8>::send(from, Sibling_Channel<8>::Address(VEHICLE_MAC, PORT_B), &inside, 1);
+        const char everyone = 'B';
+        Sibling_Channel<8>::send(from, Sibling_Channel<8>::Address::BROADCAST, &everyone, 1);
+
+        check(Test_Wire::went_out(1), "the broadcast reaches the wire");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        const unsigned int letter_at =
+                sizeof(Ethernet::Header) + sizeof(Sibling_Channel<8>::Header);
+        check(wire.size() == 1 && wire[0][letter_at] == 'B',
+              "and it alone: the frame for this vehicle never leaves it");
+
+        // A frame from another vehicle has to reach the component through the bus.
+        const Ethernet::Address other(0x02, 0, 0, 0, 0, 0x42);
+        Ethernet::Frame incoming = {};
+        Exchange payload = {ANSWER, 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<8>::PROTO, PORT_B, PORT_A, payload);
+        incoming.header.src = other;
+        Test_Wire::inject(&incoming, size);
+
+        Message from_outside;
+        check(component.receive(&from_outside) && from_outside.origin().port == PORT_B &&
+                      from_outside.origin().paddr == other,
+              "a frame from another vehicle reaches the component through the bus");
+        comp_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "and the bus goes when the gateway and the component leave");
+    alarm(0);
+}
+
+// A burst on the wire can reach the gateway as a single SIGIO. Each wake-up has
+// to empty the socket: reading one frame per wake-up would strand the rest of
+// the burst until more traffic happened to come.
+void the_gateway_drains_a_burst_behind_one_notification() {
+    alarm(20);
+    vehicle_key = bus_key(9);
+    Test_Wire::reset();
+    const unsigned int BURST = 16;
+    {
+        Test_Gateway<9> gateway;
+
+        Sibling_NIC<9> comp_nic;
+        Sibling_Channel<9> comp_channel(&comp_nic);
+        comp_nic.start();
+        Communicator<Sibling_Channel<9>> component(
+                &comp_channel, Sibling_Channel<9>::Address(VEHICLE_MAC, PORT_A));
+
+        // A whole burst from the wire, behind a single arrival.
+        Ethernet::Frame incoming = {};
+        Exchange payload = {ANSWER, 0};
+        unsigned int size = lay_out(&incoming, Sibling_Channel<9>::PROTO, PORT_B, PORT_A, payload);
+        incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+        Test_Wire::inject(&incoming, size, BURST);
+
+        bool all = true;
+        for (unsigned int i = 0; i < BURST; ++i) {
+            Message message;
+            all &= component.receive(&message);
+        }
+        check(all, "every frame of the burst reaches the component, woken once");
+        comp_nic.stop();
+    }
+    check(bus_is_gone(vehicle_key), "the bus goes when they leave");
+    alarm(0);
+}
+
+// One vehicle, whole: two components with the real stack over Shared_Engine and
+// the gateway, over the wire stand-in. Everything the address table promises,
+// end to end. A frame for this vehicle reaches the sibling and stays off the
+// wire; a frame for another vehicle goes out and is not delivered here; a
+// broadcast does both; and a frame from another vehicle comes in carrying its
+// sender as the origin.
 void a_vehicle_talks_inside_and_out_through_its_gateway() {
     alarm(20);
     vehicle_key = bus_key(10);
+    Test_Wire::reset();
     {
-        Gateway<Test_Wire> gateway(vehicle_key);
+        Test_Gateway<10> gateway;
         Sibling_NIC<1> sensor_nic;
         Sibling_Channel<1> sensor_channel(&sensor_nic);
         sensor_nic.start();
         Sibling_NIC<2> ecu_nic;
         Sibling_Channel<2> ecu_channel(&ecu_nic);
         ecu_nic.start();
+        Communicator<Sibling_Channel<1>> sensor(&sensor_channel,
+                                                Sibling_Channel<1>::Address(VEHICLE_MAC, PORT_A));
         Communicator<Sibling_Channel<2>> ecu(&ecu_channel,
                                              Sibling_Channel<2>::Address(VEHICLE_MAC, PORT_B));
 
@@ -2079,15 +2283,20 @@ void a_vehicle_talks_inside_and_out_through_its_gateway() {
             }
         });
 
+        // Only the end-point and the message, as an application has them. The
+        // first names this vehicle, the second another one, the third nobody.
         const unsigned int before = static_cast<unsigned int>(Test_Wire::sent().size());
-        const Sibling_Channel<1>::Address from(VEHICLE_MAC, PORT_A);
         const Ethernet::Address other(0x02, 0, 0, 0, 0, 0x42);
-        const char inside = 'I';
-        const char out = 'O';
-        const char everyone = 'E';
-        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(VEHICLE_MAC, PORT_B), &inside, 1);
-        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address(other, PORT_B), &out, 1);
-        Sibling_Channel<1>::send(from, Sibling_Channel<1>::Address::BROADCAST, &everyone, 1);
+        auto send = [&sensor](const Ethernet::Address *paddr, unsigned short port, char letter) {
+            Message message(&letter, 1);
+            if (paddr != nullptr) {
+                message.destination(*paddr, port);
+            }
+            check(sensor.send(&message), "the sensor sends");
+        };
+        send(&VEHICLE_MAC, PORT_B, 'I');
+        send(&other, PORT_B, 'O');
+        send(nullptr, 0, 'E');
 
         check(Test_Wire::went_out(before + 2), "two frames leave the vehicle");
         std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
@@ -2109,6 +2318,7 @@ void a_vehicle_talks_inside_and_out_through_its_gateway() {
               "which hears its sibling's local frame, the broadcast and the one from outside, and "
               "not the one meant for the other vehicle");
         check(last_origin == other, "the one from outside naming the vehicle that sent it");
+        sensor.stop();
         sensor_nic.stop();
         ecu_nic.stop();
     }
@@ -2275,9 +2485,13 @@ void an_address_reaches_exactly_what_it_names() {
     std::thread reader_other_port(listen, &other_port, &heard_on_other_port);
     std::thread reader_lone(listen, &on_lone, &heard_on_lone);
 
-    const One_Channel::Address from(one.address(), PORT_A);
+    // Through the API, as an application would: the destination rides in the
+    // message, and the end-point hands it to the protocol.
+    One_Endpoint sender(&channel_one, One_Channel::Address(one.address(), PORT_A));
     auto send = [&](const One_Channel::Address &to, char letter) {
-        check(One_Channel::send(from, to, &letter, 1) == 1, "the protocol sends");
+        Message message(&letter, 1);
+        message.destination(to.paddr(), to.port());
+        check(sender.send(&message), "the end-point sends");
         return Test_Bus::last();
     };
     auto link_destination = [](const std::vector<unsigned char> &wire) {
@@ -2435,6 +2649,370 @@ void a_received_message_reports_its_origin() {
     two.stop();
 }
 
+// M = {origin, timestamp, payload}: the library stamps the synchronised time at
+// the origin and delivers it, so a reading can be placed in time network-wide.
+void a_received_message_carries_its_timestamp() {
+    One_NIC one;
+    One_Channel channel_one(&one);
+    one.start();
+
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+
+    One_Endpoint sender(&channel_one, One_Channel::Address(one.address(), PORT_A));
+    Two_Endpoint receiver(&channel_two, Two_Channel::Address(two.address(), PORT_B));
+
+    Message incoming;
+    Latch arrived;
+    std::thread reader([&] {
+        if (receiver.receive(&incoming)) {
+            arrived.arrive();
+        }
+    });
+
+    long long before = sender.now();
+    Exchange question = {ASK, 1};
+    Message outgoing(&question, sizeof(question));
+    check(sender.send(&outgoing), "the sender puts a message on the channel");
+    check(arrived.reached(1), "which the receiver gets");
+    check(incoming.timestamp() >= before, "stamped with a time no earlier than the send");
+    check(incoming.timestamp() <= receiver.now(), "and no later than its arrival");
+
+    receiver.stop();
+    reader.join();
+    one.stop();
+    two.stop();
+}
+
+// The PTP, alone, against a master this test plays. The slave's clock and the
+// master's are synthetic, so every delay, offset and drift is known exactly and
+// no exchange waits on the network. Each request is answered on the spot, with
+// the time between two requests standing in for the period the slave waits.
+struct Synthetic_Time {
+    static Semaphore lock;
+    static long long truth;        // the real time, which neither clock shows
+    static long long slave_offset;  // what the PTP has corrected so far
+    static long long master_ahead;
+    static double master_rate;      // master ticks per real tick, 1 means no drift
+    static std::vector<long long> delays;  // one-way, per exchange; the last repeats
+    static unsigned int exchanges;
+    static long long step;           // real time between two requests
+    static unsigned int posts;
+    static Semaphore synchronised;
+    // Counted from the first request after the slave synchronised.
+    static unsigned int after_sync;
+    static unsigned int held_exchange;  // its reply is held on the way back
+    static long long held_ns;
+    static unsigned int watch_until;  // posts watched once this request is sent
+    static Semaphore watched;
+    static long long worst_after_sync;  // master minus slave after a correction
+
+    static void reset(long long ahead, double rate, std::vector<long long> d, long long between) {
+        truth = 1000000000LL;
+        slave_offset = 0;
+        master_ahead = ahead;
+        master_rate = rate;
+        delays = std::move(d);
+        exchanges = 0;
+        step = between;
+        posts = 0;
+        after_sync = 0;
+        held_exchange = 0;
+        held_ns = 0;
+        watch_until = 0;
+        worst_after_sync = 0;
+    }
+    static long long master() {
+        return static_cast<long long>(truth * master_rate) + master_ahead;
+    }
+};
+Semaphore Synthetic_Time::lock{1};
+long long Synthetic_Time::truth;
+long long Synthetic_Time::slave_offset;
+long long Synthetic_Time::master_ahead;
+double Synthetic_Time::master_rate;
+std::vector<long long> Synthetic_Time::delays;
+unsigned int Synthetic_Time::exchanges;
+long long Synthetic_Time::step;
+unsigned int Synthetic_Time::posts;
+Semaphore Synthetic_Time::synchronised{0};
+unsigned int Synthetic_Time::after_sync;
+unsigned int Synthetic_Time::held_exchange;
+long long Synthetic_Time::held_ns;
+unsigned int Synthetic_Time::watch_until;
+Semaphore Synthetic_Time::watched{0};
+long long Synthetic_Time::worst_after_sync;
+
+const Ethernet::Address SLAVE_MAC(0x02, 0, 0, 0, 0, 0x02);
+const Ethernet::Address MASTER_MAC(0x02, 0, 0, 0, 0, 0xFE);
+
+// What the PTP needs from the Protocol, over synthetic time.
+struct Synthetic_Slave {
+    static PTP<Synthetic_Slave> *ptp;
+
+    static long long now() {
+        return Synthetic_Time::truth + Synthetic_Time::slave_offset;
+    }
+    static long long kernel_time() {
+        return Synthetic_Time::truth;
+    }
+    static void adjust_clock(long long delta) {
+        Synthetic_Time::lock.p();
+        Synthetic_Time::slave_offset += delta;
+        if (Synthetic_Time::posts > 0) {
+            long long error = std::llabs(Synthetic_Time::master() - now());
+            Synthetic_Time::worst_after_sync = std::max(Synthetic_Time::worst_after_sync, error);
+        }
+        Synthetic_Time::lock.v();
+    }
+    static void synchronized() {
+        ++Synthetic_Time::posts;
+        Synthetic_Time::synchronised.v();
+    }
+    static const Ethernet::Address &address() {
+        return SLAVE_MAC;
+    }
+    static int send_ptp(const void *data, unsigned int size);
+};
+PTP<Synthetic_Slave> *Synthetic_Slave::ptp = nullptr;
+
+int Synthetic_Slave::send_ptp(const void *data, unsigned int size) {
+    typedef PTP<Synthetic_Slave>::Frame Frame;
+    Frame request;
+    std::memcpy(&request, data, sizeof(request));
+    Synthetic_Time::lock.p();
+    unsigned int index = Synthetic_Time::exchanges++;
+    long long delay = Synthetic_Time::delays[index < Synthetic_Time::delays.size()
+                                                     ? index
+                                                     : Synthetic_Time::delays.size() - 1];
+    Synthetic_Time::truth += delay;
+    Frame reply = {};
+    reply.type = PTP<Synthetic_Slave>::REPLY;
+    std::memcpy(reply.target, SLAVE_MAC.bytes(), Ethernet::ADDRESS_SIZE);
+    reply.sequence = request.sequence;
+    reply.t1 = request.t1;
+    reply.t2 = Synthetic_Time::master();
+    reply.t3 = reply.t2;
+    Synthetic_Time::truth += delay;
+    if (Synthetic_Time::posts > 0) {
+        ++Synthetic_Time::after_sync;
+        if (Synthetic_Time::after_sync == Synthetic_Time::held_exchange) {
+            Synthetic_Time::truth += Synthetic_Time::held_ns;
+        }
+        if (Synthetic_Time::after_sync == Synthetic_Time::watch_until) {
+            Synthetic_Time::watched.v();
+        }
+    }
+    long long t4 = kernel_time();
+    Synthetic_Time::truth += Synthetic_Time::step;
+    Synthetic_Time::lock.v();
+    ptp->on_ptp(MASTER_MAC, reply, t4);
+    return static_cast<int>(size);
+}
+
+// Runs a slave until it reports synchronised, or gives up after a bound that
+// only a broken PTP reaches.
+bool synchronise(PTP<Synthetic_Slave> *ptp) {
+    Synthetic_Slave::ptp = ptp;
+    return Synthetic_Time::synchronised.timed_p(20000);
+}
+
+// The delay of the first exchanges is all over the place, the way it is while
+// a machine boots, and then settles. Calibration has to run until it settles,
+// then stop, and the offset it applied has to be the master's.
+void ptp_calibrates_until_the_delay_settles() {
+    const long long ahead = 3000000;  // the master is 3 ms ahead of the slave
+    Synthetic_Time::reset(ahead, 1.0, {4000000, 500000, 3000000, 900000, 200000, 200000},
+                          50000000);
+    Synthetic_Slave::ptp = nullptr;
+    {
+        PTP<Synthetic_Slave> slave(false);
+        check(synchronise(&slave), "the slave synchronises");
+        check(slave.state() == PTP<Synthetic_Slave>::SYNCHRONIZED, "and says so");
+        Synthetic_Time::lock.p();
+        unsigned int exchanges = Synthetic_Time::exchanges;
+        long long error = Synthetic_Time::slave_offset - ahead;
+        Synthetic_Time::lock.v();
+        check(exchanges > 5, "not before the delay settled");
+        check(error < 1000 && error > -1000, "and its clock follows the master's");
+        // Stopping on the first two samples would have learnt 2.25 ms.
+        long long mean = slave.mean_delay();
+        check(mean > 200000 && mean < 1000000,
+              "the delay it learnt is the settled one, the boot noise averaged away");
+    }
+    check(Synthetic_Time::posts == 1, "its agents are let through once, at the end");
+}
+
+// The period is how long the slave's clock takes to drift half the delay away
+// from the master's. Here the master runs 100 ppm fast and the delay is 200 us,
+// so 100 us of drift takes one second.
+void ptp_takes_its_period_from_the_drift() {
+    Synthetic_Time::reset(0, 1.0001, {200000}, 100000000);
+    {
+        PTP<Synthetic_Slave> slave(false);
+        check(synchronise(&slave), "the slave synchronises against a drifting master");
+        long long period = slave.period();
+        check(period >= 900000000 && period <= 1200000000,
+              "its period is the second the drift takes to reach half the delay");
+    }
+}
+
+// A master that does not drift at all would leave a slave never resynchronising.
+// The period stops at the five seconds agreed in class.
+void ptp_resynchronises_at_least_every_five_seconds() {
+    Synthetic_Time::reset(0, 1.0, {200000}, 500000000);
+    {
+        PTP<Synthetic_Slave> slave(false);
+        check(synchronise(&slave), "the slave synchronises against a perfect master");
+        check(slave.period() == PTP<Synthetic_Slave>::MAX_PERIOD_NS,
+              "and comes back to it every five seconds all the same");
+    }
+}
+
+// Once synchronised, the machine hosting the VM holds the reply of one exchange
+// 5 ms on its way back. That exchange's offset is 2.5 ms wrong, and correcting
+// by it would leave the slave that far from the master until the next period:
+// a message stamped meanwhile would arrive before it left. It is the slowest of
+// its burst, so it is never the one corrected by.
+void ptp_never_corrects_by_an_exchange_the_host_held() {
+    Synthetic_Time::reset(3000000, 1.001, {200000}, 10000000);
+    Synthetic_Time::held_exchange = 2;
+    Synthetic_Time::held_ns = 5000000;
+    Synthetic_Time::watch_until = 3 * PTP<Synthetic_Slave>::BURST;
+    {
+        PTP<Synthetic_Slave> slave(false);
+        check(synchronise(&slave), "the slave synchronises");
+        check(Synthetic_Time::watched.timed_p(20000), "and keeps resynchronising after it");
+        Synthetic_Time::lock.p();
+        long long worst = Synthetic_Time::worst_after_sync;
+        Synthetic_Time::lock.v();
+        check(worst < 1000000,
+              "its clock never strays a millisecond from the master's, held exchange and all");
+    }
+}
+
+// What the master's side of the PTP sees, and what it sends.
+struct Synthetic_Master {
+    static std::vector<PTP<Synthetic_Master>::Frame> sent;
+    static unsigned int posts;
+
+    static long long now() {
+        return 7000000;
+    }
+    static long long kernel_time() {
+        return 7000000;
+    }
+    static void adjust_clock(long long) {
+        check(false, "the master never corrects its own clock");
+    }
+    static void synchronized() {
+        ++posts;
+    }
+    static const Ethernet::Address &address() {
+        return MASTER_MAC;
+    }
+    static int send_ptp(const void *data, unsigned int size) {
+        PTP<Synthetic_Master>::Frame frame;
+        std::memcpy(&frame, data, sizeof(frame));
+        sent.push_back(frame);
+        return static_cast<int>(size);
+    }
+};
+std::vector<PTP<Synthetic_Master>::Frame> Synthetic_Master::sent;
+unsigned int Synthetic_Master::posts = 0;
+
+// The RSU: its clock is the reference, so its machine's agents may talk at once,
+// and it answers each request with the times the slave needs.
+void the_master_answers_and_never_waits() {
+    PTP<Synthetic_Master> master(true);
+    check(Synthetic_Master::posts == 1, "the master lets its agents through at once");
+
+    PTP<Synthetic_Master>::Frame request = {};
+    request.type = PTP<Synthetic_Master>::REQUEST;
+    request.sequence = 9;
+    request.t1 = 1000;
+    master.on_ptp(SLAVE_MAC, request, 5000000);
+
+    check(Synthetic_Master::sent.size() == 1, "it answers the request");
+    const PTP<Synthetic_Master>::Frame &reply = Synthetic_Master::sent.front();
+    check(reply.type == PTP<Synthetic_Master>::REPLY && reply.sequence == 9 &&
+                  std::memcmp(reply.target, SLAVE_MAC.bytes(), Ethernet::ADDRESS_SIZE) == 0,
+          "naming the slave and the request it answers");
+    check(reply.t1 == 1000 && reply.t2 == 5000000 && reply.t3 == 7000000,
+          "with the slave's departure, its own arrival and its own departure");
+}
+
+// The reserved port belongs to the PTP. A frame on it is never delivered, not
+// even to an end-point that took that very port.
+void a_ptp_frame_never_reaches_an_end_point() {
+    Two_NIC two;
+    Two_Channel channel_two(&two);
+    two.start();
+    Two_Endpoint squatter(&channel_two,
+                          Two_Channel::Address(two.address(), Two_Channel::PORT_PTP));
+
+    Ethernet::Frame frame = {};
+    Exchange payload = {ASK, 1};
+    unsigned int size = lay_out(&frame, Two_Channel::PROTO, PORT_A, Two_Channel::PORT_PTP, payload);
+    Test_Bus::plant(&frame, size);
+    Exchange after = {'Z', 2};
+    size = lay_out(&frame, Two_Channel::PROTO, PORT_A, Two_Channel::PORT_ANY, after);
+    Test_Bus::plant(&frame, size);
+
+    Message message;
+    check(squatter.receive(&message) && static_cast<const Exchange *>(message.data())->kind == 'Z',
+          "the end-point on the PTP's port gets the next frame, never the PTP's");
+
+    Exchange forged = {ASK, 3};
+    Message toward_ptp(&forged, sizeof(forged));
+    toward_ptp.destination(Ethernet::Address::BROADCAST, Two_Channel::PORT_PTP);
+    check(!squatter.send(&toward_ptp), "and no end-point can send on it either");
+    squatter.stop();
+    two.stop();
+}
+
+// Nobody talks before the vehicle's clock is synchronised: an end-point is only
+// handed back once the gateway's PTP opens the gate on the bus. Two processes
+// over the real bus, as a component and its gateway are; this one plays the
+// gateway's part by hand.
+void an_end_point_waits_for_the_clock() {
+    alarm(20);
+    shared_stack_key = bus_key(13);
+    int ready[2];
+    check(pipe(ready) == 0, "a pipe for the component to report on");
+
+    pid_t component = fork();
+    if (component == 0) {
+        alarm(10);
+        close(ready[0]);
+        bool ok;
+        {
+            Gated_NIC nic;
+            Gated_Channel channel(&nic);
+            nic.start();
+            Gated_Endpoint endpoint(&channel, Gated_Channel::Address(nic.address(), PORT_A));
+            ok = say(ready[1]);
+            nic.stop();
+        }
+        _exit(ok ? 0 : 1);
+    }
+    close(ready[1]);
+
+    {
+        Local_Bus vehicle(shared_stack_key);
+        pollfd fd = {ready[0], POLLIN, 0};
+        check(poll(&fd, 1, 500) == 0,
+              "the end-point is not handed back while the clock is not synchronised");
+        vehicle.synchronized();
+        check(wait_for(ready[0]), "and is, once the gateway says it is");
+        check(exited_cleanly(component), "the component leaves cleanly");
+    }
+    check(bus_is_gone(shared_stack_key), "and the bus goes with them");
+    close(ready[0]);
+    alarm(0);
+}
+
 }  // namespace
 
 int main() {
@@ -2451,6 +3029,7 @@ int main() {
     a_mailbox_nobody_holds_is_skipped();
     a_bus_takes_at_most_its_members();
     the_whole_stack_runs_over_shared_memory_between_processes();
+    an_end_point_waits_for_the_clock();
     ethernet_layout();
     protocol_addressing();
     protocol_header_is_network_order();
@@ -2473,6 +3052,13 @@ int main() {
     several_application_threads_share_one_end_point();
     the_whole_stack_carries_messages_between_two_hosts();
     a_received_message_reports_its_origin();
+    a_received_message_carries_its_timestamp();
+    ptp_calibrates_until_the_delay_settles();
+    ptp_takes_its_period_from_the_drift();
+    ptp_resynchronises_at_least_every_five_seconds();
+    ptp_never_corrects_by_an_exchange_the_host_held();
+    the_master_answers_and_never_waits();
+    a_ptp_frame_never_reaches_an_end_point();
     an_address_reaches_exactly_what_it_names();
     the_gateway_keeps_local_frames_in_and_carries_the_rest();
     the_gateway_drains_a_burst_behind_one_notification();

@@ -18,7 +18,7 @@
 #include "lib/include/observer.h"
 
 template <typename Channel>
-class Communicator
+class Communicator final
         : public Concurrent_Observer<typename Channel::Observer::Observed_Data,
                                      typename Channel::Observer::Observing_Condition> {
     typedef Concurrent_Observer<typename Channel::Observer::Observed_Data,
@@ -37,11 +37,23 @@ class Communicator
         Channel::detach(this, _address);
     }
 
-    // Everything goes to the link-layer broadcast address. Who acts on a message
-    // is decided above this layer, never by the network.
+    // The destination travels in the message, as the logical address the
+    // Protocol decides the medium from. A message that names none goes to
+    // everyone; the link layer is broadcast either way.
     bool send(const Message *message) {
-        return (_channel->send(_address, Channel::Address::BROADCAST, message->data(),
-                               message->size()) > 0);
+        Address to(message->destination().paddr, message->destination().port);
+        if (!to) {
+            to = Channel::Address::BROADCAST;
+        }
+        return (_channel->send(_address, to, message->data(), message->size()) > 0);
+    }
+
+    // The machine's synchronised time, the clock every message is stamped with,
+    // so a receiver can tell how long ago a message was produced: now() minus
+    // Message::timestamp(), the same for a message from a sibling and from
+    // another vehicle.
+    long long now() const {
+        return Channel::now();
     }
 
     // Detaches first so nothing more is delivered here, then posts the semaphore
@@ -60,11 +72,14 @@ class Communicator
         if (buf == nullptr) {
             return false;  // released by Concurrent_Observer::stop()
         }
-        // The sender comes from the headers the frame already carries, and goes
-        // into the message so it can be answered: M = {origin, payload}.
+        // The sender and the origin timestamp come from the headers the frame
+        // already carries, and go into the message so it can be answered and
+        // placed in time: M = {origin, timestamp, payload}.
         Address from;
-        int size = _channel->receive(buf, &from, message->data(), Message::MAX_SIZE);
+        long long timestamp = 0;
+        int size = _channel->receive(buf, &from, &timestamp, message->data(), Message::MAX_SIZE);
         message->origin(from.paddr(), from.port());
+        message->timestamp(timestamp);
         message->size(size);
         return true;
     }

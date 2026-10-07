@@ -16,6 +16,7 @@
 template <typename T>
 struct Traits;
 
+class Clock;
 class Engine;
 class Local_Bus;
 class Message;
@@ -23,7 +24,7 @@ class Message;
 template <typename Engine>
 class NIC;
 
-template <typename NIC>
+template <typename NIC, typename External = NIC>
 class Protocol;
 
 // Two halves rather than one pool, so a burst of arrivals cannot leave the
@@ -35,8 +36,10 @@ struct Traits<NIC<Engine>> {
     static constexpr unsigned int RECEIVE_BUFFERS = 16;
 };
 
-template <typename NIC>
-struct Traits<Protocol<NIC>> {
+// The ethertype is the project's, the same whichever media the protocol spans,
+// so the specialisation covers every pairing of local and external NIC.
+template <typename NIC, typename External>
+struct Traits<Protocol<NIC, External>> {
     // IANA's IEEE 802 registry reserves 88B5 and 88B6 as local experimental
     // ethertypes, for in-house protocols like this one. The unit tests use the
     // other one as the number nobody registered for.
@@ -53,19 +56,27 @@ struct Traits<Engine> {
 };
 
 // The shared-memory bus between the processes of one VM. The key is how they
-// all find the same one. Members is how many may join it: the five components,
-// the vehicle's own end-point and its gateway, with room for one more. The
-// capacity is how many frames a mailbox holds, four times the receive half of
-// the NIC pool, so a reader that is keeping up never fills it.
+// all find the same one. Members is how many may join it: the five components
+// and the vehicle's gateway, with room for two more. The capacity is how many
+// frames a mailbox holds: a thousand frames of 1.5 kB per member, 12 MB in all,
+// which a reader keeping up never fills and a burst from the whole fleet cannot
+// either.
 template <>
 struct Traits<Local_Bus> {
     static constexpr key_t KEY = 0x494E4535;
     static constexpr unsigned int MEMBERS = 8;
-    static constexpr unsigned int CAPACITY = 64;
+    static constexpr unsigned int CAPACITY = 1024;
 };
 
-// The payload the application sends today is 21 bytes. 64 leaves room for the
-// timestamp and coordinates the next stages add, and stays far below the MTU,
+// Where the image carries the clock driver, so the first process that needs
+// the time can load it.
+template <>
+struct Traits<Clock> {
+    static constexpr const char *MODULE = "/student/so2_clock.ko";
+};
+
+// The payload the application sends today is 12 bytes. 64 leaves room for the
+// coordinates and codes the next stages add, and stays far below the MTU,
 // which is what keeps messages from ever being fragmented.
 template <>
 struct Traits<Message> {

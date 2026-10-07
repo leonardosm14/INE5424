@@ -2,13 +2,13 @@
  * engine.h
  * INE5424
  *
- * The raw socket between vehicles: an AF_PACKET socket carrying whole Ethernet
- * frames, plus the arrival notification. The kernel raises SIGIO when a frame
- * of our ethertype shows up, and the handler posts the semaphore it was given
- * and does nothing else. Only the vehicle's gateway holds one, and uses it
- * directly: in the first stage it was the Engine under the NIC, and now the NIC
- * runs on Shared_Engine, so it takes the semaphore to post instead of keeping
- * one of its own.
+ * The raw socket to the other vehicles, dressed as an Engine the NIC can run
+ * on, exactly like Shared_Engine is for the local bus. It is an AF_PACKET
+ * socket carrying whole Ethernet frames plus its own arrival event: the kernel
+ * raises SIGIO when a frame of our ethertype shows up and the handler posts the
+ * semaphore the NIC's receive thread sleeps on. Only a process holding the
+ * gateway's or the RSU's address puts a second NIC on this engine; every
+ * process runs its first NIC on Shared_Engine.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -20,13 +20,9 @@
 #include "lib/include/utils/semaphore.h"
 
 class Engine {
- public:
-    // SIGIO posts `arrival`, so whoever waits on it wakes for the wire too.
-    explicit Engine(Semaphore *arrival);
+ protected:
+    Engine();
     ~Engine();
-
-    Engine(const Engine &) = delete;
-    Engine &operator=(const Engine &) = delete;
 
     int send(const void *frame, unsigned int size);
 
@@ -36,12 +32,23 @@ class Engine {
 
     const Ethernet::Address &address() const;
 
+    // The NIC's receive thread sleeps in wait_event() until SIGIO, or until the
+    // NIC wakes it itself through signal_event(): the same two calls it makes on
+    // Shared_Engine.
+    void wait_event();
+    void signal_event();
+
+ public:
+    Engine(const Engine &) = delete;
+    Engine &operator=(const Engine &) = delete;
+
  private:
     static void handle_sigio(int sig);
 
     int _socket;
     int _ifindex;
     Ethernet::Address _address;
+    Semaphore _arrival{0};
 };
 
 #endif  // ENGINE_H_

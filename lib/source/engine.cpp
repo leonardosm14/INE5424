@@ -27,12 +27,13 @@ namespace {
 // The SIGIO handler reaches the arrival semaphore through this, since a handler
 // takes no argument. It is set before the handler is installed, and the handler
 // is uninstalled before its owner goes away. v() is sem_post, the only
-// synchronisation primitive signal-safety(7) lets the handler call.
+// synchronisation primitive signal-safety(7) lets the handler call. One engine
+// per process (one gateway, one socket), so a single pointer is enough.
 Semaphore *arrival;
 
 }  // namespace
 
-Engine::Engine(Semaphore *notify) : _socket(-1), _ifindex(0) {
+Engine::Engine() : _socket(-1), _ifindex(0) {
     // Bound to our own ethertype, so the kernel drops everything else, the
     // guest's own IPv6 included, before waking this process.
     _socket = socket(AF_PACKET, SOCK_RAW, htons(Traits<Engine>::PROTOCOL));
@@ -61,7 +62,7 @@ Engine::Engine(Semaphore *notify) : _socket(-1), _ifindex(0) {
     _address = Ethernet::Address(
             reinterpret_cast<const unsigned char *>(request.ifr_hwaddr.sa_data));
 
-    arrival = notify;
+    arrival = &_arrival;
 
     struct sigaction action = {};
     action.sa_handler = &Engine::handle_sigio;
@@ -94,6 +95,14 @@ Engine::~Engine() {
 
 const Ethernet::Address &Engine::address() const {
     return _address;
+}
+
+void Engine::wait_event() {
+    _arrival.p();
+}
+
+void Engine::signal_event() {
+    _arrival.v();
 }
 
 int Engine::send(const void *frame, unsigned int size) {

@@ -174,7 +174,7 @@ class Concurrent_Observer {
     // Must be larger than the pool these items come from, and stack.h asserts
     // it: a failed insert would drop the item but still post the semaphore, and
     // the reader would wake to an empty queue and take it for a stop.
-    static const unsigned int QUEUE_SIZE = 64;
+    static const unsigned int QUEUE_SIZE = 128;
 
     Concurrent_Observer() : _semaphore(0) {
     }
