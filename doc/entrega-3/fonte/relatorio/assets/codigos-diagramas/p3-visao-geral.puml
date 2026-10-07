@@ -1,0 +1,25 @@
+@startuml
+!include _cls.iuml
+skinparam nodesep 40
+skinparam ranksep 50
+
+package "VM do veículo" {
+  class "sensor · powertrain · ECU\natuador · fusor\nCommunicator → Protocol → NIC<Shared_Engine>" as COMP <<app>>
+  class "veículo (RCU)\nCommunicator em PORT_RCU\n+ NIC<Engine> + PTP escravo" as RCU <<proto>>
+  class "barramento\nmemória compartilhada System V" as BUS <<comm>>
+  class "/dev/so2_clock\nmódulo de kernel" as CLK <<plain>>
+}
+
+package "VM da RSU" {
+  class "RSU\nCommunicator em PORT_RSU\n+ NIC<Engine> + PTP mestre" as RSU <<proto>>
+}
+
+class "rede virtual\nEthernet, sempre broadcast" as NET <<nic>>
+
+COMP --> BUS
+RCU --> BUS
+RCU --> NET
+RSU --> NET
+COMP ..> CLK : lê a hora
+RCU ..> CLK : lê e ajusta
+@enduml

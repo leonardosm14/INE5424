@@ -1,0 +1,101 @@
+' Estilo comum dos diagramas de classe. Mesma paleta por camada dos
+' diagramas de sequência. Uma propriedade por linha dentro de <style>.
+skinparam dpi 200
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+' Ângulo reto, não curva — mas "ortho", não "polyline"... ERRADO. É bug
+' aberto e sem fix do próprio PlantUML (issue #2326, plantuml/plantuml):
+' "linetype ortho shows label overlapping elements". A doc oficial confirma
+' em plantuml.com/layout-engines: "ortho ... label positioning might be
+' affected". "polyline" dá o mesmo ângulo reto sem esse defeito — é o que
+' a doc recomenda no lugar. Não trocar de volta para ortho.
+skinparam linetype polyline
+skinparam nodesep 18
+skinparam ranksep 30
+skinparam classAttributeIconSize 0
+skinparam genericDisplay old
+set separator none
+hide circle
+hide stereotype
+hide empty members
+skinparam noteBackgroundColor #E0F2FE
+skinparam noteBorderColor #7DD3FC
+skinparam noteFontColor #0C4A6E
+skinparam noteFontSize 20
+skinparam noteFontName "Avenir Next"
+' O bloco <style> abaixo não aplica fundo em rótulo de seta (testado,
+' ignorado silenciosamente) — só o skinparam legado funciona aqui, e
+' é isso que impede o texto de ficar por cima de outra linha/caixa.
+skinparam ArrowFontBackgroundColor #FFFFFF
+
+<style>
+root {
+  FontName "Avenir Next"
+  FontSize 22
+  FontColor #0F172A
+}
+classDiagram {
+  class {
+    BackgroundColor #FFFFFF
+    LineThickness 3
+    FontSize 22
+    FontColor #1E293B
+    Padding 10
+    RoundCorner 12
+    header {
+      FontSize 26
+      FontStyle bold
+      FontColor #FFFFFF
+      Padding 14
+    }
+  }
+  arrow {
+    LineThickness 3
+    LineColor #475569
+    FontSize 20
+    FontColor #475569
+  }
+  .app {
+    LineColor #4338CA
+    header {
+      BackgroundColor #4338CA
+    }
+  }
+  .comm {
+    LineColor #4F46E5
+    header {
+      BackgroundColor #4F46E5
+    }
+  }
+  .obs {
+    LineColor #6366F1
+    header {
+      BackgroundColor #6366F1
+    }
+  }
+  .proto {
+    LineColor #0E7490
+    header {
+      BackgroundColor #0E7490
+    }
+  }
+  .nic {
+    LineColor #0D9488
+    header {
+      BackgroundColor #0D9488
+    }
+  }
+  .engine {
+    LineColor #059669
+    header {
+      BackgroundColor #059669
+    }
+  }
+  .plain {
+    LineColor #64748B
+    header {
+      BackgroundColor #64748B
+    }
+  }
+}
+</style>

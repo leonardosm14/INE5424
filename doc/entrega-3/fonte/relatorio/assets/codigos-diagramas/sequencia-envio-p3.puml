@@ -1,0 +1,25 @@
+@startuml
+!include _seq.iuml
+
+participant "Componente"   as APP #4338CA
+participant "Communicator" as CO  #4F46E5
+participant "Protocol"     as P   #0E7490
+participant "so2_clock"    as CK  #64748B
+participant "barramento"   as B   #0D9488
+participant "RCU"          as R   #0E7490
+participant "fio"          as F   #059669
+
+APP -> CO : send(msg)
+CO -> CO : to = destino\nou BROADCAST
+CO -> P : send(to, ...)
+P -> CK : GET
+CK --> P : agora
+P -> P : inside =\nMAC próprio?
+P -> B : quadro\ncarimbado
+B -> R : update()
+alt destino ≠ MAC próprio
+  R -> F : send()
+else destino = MAC próprio
+  R -> R : fica no\nveículo
+end
+@enduml

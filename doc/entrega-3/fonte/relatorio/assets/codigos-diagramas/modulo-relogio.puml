@@ -1,0 +1,23 @@
+@startuml
+!include _seq.iuml
+
+participant "Processo da VM\n(Clock)" as U #4F46E5
+participant "so2_clock.ko\n/dev/so2_clock" as K #64748B
+participant "kernel\nktime_get_ns()" as T #64748B
+
+U -> K : ioctl(SO2_CLOCK_GET)
+K -> T : ktime_get_ns()
+T --> K : tempo do kernel
+K -> K : valor = tempo + offset\nse valor ≤ último: valor = último + 1\núltimo = valor
+K --> U : valor
+note over U, K
+  vale para a VM inteira: nunca volta
+  nem repete, nem depois de uma
+  correção para trás do PTP
+end note
+U -> K : ioctl(SO2_CLOCK_ADJUST, delta)
+K -> K : offset += delta
+note over K, T
+  o relógio do Linux nunca é alterado
+end note
+@enduml

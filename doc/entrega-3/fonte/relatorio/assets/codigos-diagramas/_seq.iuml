@@ -1,0 +1,76 @@
+' Estilo comum dos diagramas de sequência.
+' Cor por camada, a mesma em todos os diagramas:
+'   #4338CA aplicação · #4F46E5 Communicator · #0E7490 Protocol
+'   #0D9488 NIC · #059669 Engine · #64748B kernel e infraestrutura
+' ATENÇÃO: no bloco <style> vale UMA propriedade por linha. Duas na mesma
+' linha e o PlantUML lê o resto como valor da primeira; o PNG estoura.
+skinparam dpi 200
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+hide footbox
+skinparam sequenceMessageAlignment center
+
+<style>
+root {
+  FontName "Avenir Next"
+  FontSize 24
+  FontColor #0C4A6E
+}
+sequenceDiagram {
+  participant {
+    FontSize 28
+    FontStyle bold
+    FontColor #FFFFFF
+    LineThickness 0
+    Padding 16
+    RoundCorner 10
+  }
+  lifeLine {
+    LineColor #94A3B8
+    LineThickness 2
+    LineStyle 4
+  }
+  arrow {
+    LineColor #0369A1
+    LineThickness 3
+    FontSize 24
+    FontColor #075985
+  }
+  note {
+    BackgroundColor #E0F2FE
+    LineColor #7DD3FC
+    LineThickness 2
+    FontSize 23
+    FontColor #0C4A6E
+    Padding 14
+    RoundCorner 10
+  }
+  group {
+    LineColor #0E7490
+    LineThickness 3
+    FontSize 25
+    FontStyle bold
+    FontColor #0C4A6E
+    BackgroundColor #FFFFFF
+    header {
+      BackgroundColor #CFFAFE
+      FontColor #0C4A6E
+    }
+  }
+  divider {
+    LineColor #0E7490
+    LineThickness 3
+    BackgroundColor #CFFAFE
+    FontSize 25
+    FontStyle bold
+    FontColor #0C4A6E
+  }
+  reference {
+    LineColor #0E7490
+    LineThickness 3
+    BackgroundColor #F0FDFA
+    FontSize 23
+    FontColor #0C4A6E
+  }
+}
+</style>
