@@ -8,8 +8,10 @@
  * synchronisation promises against what actually went on the wire: no frame
  * meant for its own vehicle ever left it, no agent ever stamped two frames with
  * the same time, no vehicle's agents sent anything before its PTP had
- * synchronised its clock, and no vehicle's clock typically disagrees with the
- * RSU's by more than a message takes to cross.
+ * synchronised its clock, no vehicle's clock typically disagrees with the
+ * RSU's by more than a message takes to cross, and the readings between
+ * vehicles, stamped by one clock and timed by another, do not arrive before
+ * they were sent.
  *
  * Two latencies come from inside the guests, on standard input, as the lines
  * the fleet script collects from the consoles: each sensor times how old
@@ -524,6 +526,28 @@ int main(int argc, char *argv[]) {
                                       : "reading from another vehicle");
         return 1;
     }
+
+    // The PTP times its exchanges on the kernel's time plus its own corrections,
+    // so its corrections say nothing about the clock the driver hands out, the
+    // one every frame is stamped with: a driver that dropped the corrections
+    // would leave them looking just as small. The stamps themselves show it. A
+    // reading that arrives before it was sent means the receiver's clock was
+    // behind the sender's by more than the trip took; with the clocks apart by
+    // seconds, about half of them do. The rare one is a burst of exchanges the
+    // host held, which the next period undoes.
+    std::size_t early = 0;
+    for (double age : between) {
+        early += age < 0 ? 1 : 0;
+    }
+    if (early * 20 > between.size()) {
+        std::fprintf(stderr,
+                     "analyze-capture: %zu of %zu readings between vehicles arrived before they "
+                     "were sent: the clocks the library stamps with are not synchronised\n",
+                     early, between.size());
+        return 1;
+    }
+    std::printf("stamps: %zu of %zu readings between vehicles arrived before they were sent\n",
+                early, between.size());
 
     std::printf("round trip between a vehicle and the RSU: a PTP request and its reply, both\n");
     std::printf("         stamped by the capture of the vehicle that asked, no clock involved\n");

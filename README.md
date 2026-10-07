@@ -37,8 +37,11 @@ component, its siblings through shared memory and the remote ones through the
 gateways of both vehicles, with no gap in the sequence it heard from any of them, and that each
 vehicle reached the other four through its own end-point. The capture analysis
 then checks that no frame addressed to its own vehicle ever went out on the
-wire, that no agent stamped two frames with the same time, and that no vehicle
-sent anything before its clock was synchronised.
+wire, that no agent stamped two frames with the same time, that no vehicle
+sent anything before its clock was synchronised, that each vehicle's clock
+typically agrees with the RSU's within the time a message takes to cross, and
+that no more than one in twenty readings between vehicles arrives before the
+time it was stamped with.
 
 Other targets: `make app`, `make module`, `make image`, `make fleet`,
 `make latency`, `make clean`.
