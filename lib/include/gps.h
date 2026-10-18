@@ -18,7 +18,7 @@ class GPS {
     // Neither call can fail on a descriptor that opened: the commands are the
     // driver's own and the argument is always a valid address.
     static int quadrant() {
-        __s64 value;
+        short value;
         ioctl(device(), KERNELL_GPS_GET, &value);
         return value;
     }
