@@ -45,15 +45,6 @@ static void first_quadrant() {
     kernell_gps_speed = get_random_u32() % 6;
 }
 
-// calcula o deslocamento
-static void first_quadrant() {
-    kernell_gps_start_x = get_random_u32() % 50;
-    kernell_gps_start_y = get_random_u32() % 50;
-    kernell_gps_end_x = get_random_u32() % 50;
-    kernell_gps_end_y = get_random_u32() % 50;
-    kernell_gps_speed = get_random_u32() % 6;
-}
-
 static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
 	if (cmd != GPS_GET_LOCATION)
         return -ENOTTY;
