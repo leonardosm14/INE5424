@@ -75,6 +75,11 @@ struct Traits<Clock> {
     static constexpr const char *MODULE = "/student/kernell_clock.ko";
 };
 
+template <>
+struct Traits<GPS> {
+    static constexpr const char *MODULE = "/student/kernell_gps.ko";
+};
+
 // The payload the application sends today is 12 bytes. 72 leaves room for the
 // coordinates and codes the next stages add, and stays far below the MTU,
 // which is what keeps messages from ever being fragmented.
