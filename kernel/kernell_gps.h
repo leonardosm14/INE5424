@@ -18,6 +18,6 @@
 
 #define KERNELL_GPS_DEVICE "/dev/kernell_gps"
 
-#define KERNELL_GPS_GET _IOR('k', 1, __s64)
+#define KERNELL_GPS_GET _IOR('k', 1, short)
 
 #endif /* KERNELL_GPS_H_ */
