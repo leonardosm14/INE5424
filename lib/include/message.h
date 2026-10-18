@@ -27,6 +27,7 @@ class Message {
     struct Origin {
         Ethernet::Address paddr;
         unsigned short port;
+        short quad;
     };
     typedef Origin Destination;
 
@@ -55,9 +56,10 @@ class Message {
         return _origin;
     }
 
-    void origin(Ethernet::Address paddr, unsigned short port) {
+    void origin(short quad, Ethernet::Address paddr, unsigned short port) {
         _origin.paddr = paddr;
         _origin.port = port;
+        _origin.quad = quad;
     }
 
     // The synchronised time the message was stamped with at its origin, in
