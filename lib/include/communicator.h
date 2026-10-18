@@ -78,7 +78,7 @@ class Communicator final
         Address from;
         long long timestamp = 0;
         int size = _channel->receive(buf, &from, &timestamp, message->data(), Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port());
+        message->origin(from.paddr(), from.port(), from.quad());
         message->timestamp(timestamp);
         message->size(size);
         return true;
