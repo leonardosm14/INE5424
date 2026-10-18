@@ -1,100 +1,59 @@
-/**
- * communicator.h
- * INE5424
- *
- * The end-point the application sees. It observes the protocol on its own port
- * and sleeps on a semaphore until something arrives for it, so receiving never
- * has to be arranged with the sender beforehand. With Message, Port and the
- * channel() and local() of stack.h, it is the whole surface an application
- * touches.
- *
- * Copyright (c) 2026. All rights reserved.
- */
+#ifndef GPS_H_
+#define GPS_H_
 
-#ifndef COMMUNICATOR_H_
-#define COMMUNICATOR_H_
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 
-#include "lib/include/message.h"
-#include "lib/include/observer.h"
+#include <cerrno>
+#include <stdexcept>
 
-template <typename Channel>
-class Communicator final
-        : public Concurrent_Observer<typename Channel::Observer::Observed_Data,
-                                     typename Channel::Observer::Observing_Condition> {
-    typedef Concurrent_Observer<typename Channel::Observer::Observed_Data,
-                                typename Channel::Observer::Observing_Condition>
-            Observer;
+#include "kernel/kernell_gps.h"
+#include "lib/include/utils/traits.h"
 
+class GPS {
  public:
-    typedef typename Channel::Buffer Buffer;
-    typedef typename Channel::Address Address;
-
-    Communicator(Channel *channel, Address address) : _channel(channel), _address(address) {
-        _channel->attach(this, address);
-    }
-
-    ~Communicator() {
-        Channel::detach(this, _address);
-    }
-
-    // The destination travels in the message, as the logical address the
-    // Protocol decides the medium from. A message that names none goes to
-    // everyone; the link layer is broadcast either way.
-    bool send(const Message *message) {
-        Address to(message->destination().paddr, message->destination().port);
-        if (!to) {
-            to = Channel::Address::BROADCAST;
-        }
-        return (_channel->send(_address, to, message->data(), message->size()) > 0);
-    }
-
-    // The machine's synchronised time, the clock every message is stamped with,
-    // so a receiver can tell how long ago a message was produced: now() minus
-    // Message::timestamp(), the same for a message from a sibling and from
-    // another vehicle.
-    long long now() const {
-        return Channel::now();
-    }
-
-    // Detaches first so nothing more is delivered here, then posts the semaphore
-    // once. What was already queued still comes out of receive() normally, and
-    // the extra post is what makes the call after the last of them return false
-    // instead of blocking. No buffer stays stuck in an end-point that stopped
-    // reading. There is no way back: an end-point that reads past that false
-    // would block for good.
-    void stop() {
-        _channel->detach(this, _address);
-        Observer::stop();
-    }
-
-    bool receive(Message *message) {
-        Buffer *buf = Observer::updated();  // block until a notification is triggered
-        if (buf == nullptr) {
-            return false;  // released by Concurrent_Observer::stop()
-        }
-        // The sender and the origin timestamp come from the headers the frame
-        // already carries, and go into the message so it can be answered and
-        // placed in time: M = {origin, timestamp, payload}.
-        Address from;
-        long long timestamp = 0;
-        int size = _channel->receive(buf, &from, &timestamp, message->data(), Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port(), from.quad());
-        message->timestamp(timestamp);
-        message->size(size);
-        return true;
+    // Neither call can fail on a descriptor that opened: the commands are the
+    // driver's own and the argument is always a valid address.
+    static int quadrant() {
+        short value;
+        ioctl(device(), KERNELL_GPS_GET, &value);
+        return value;
     }
 
  private:
-    // The specification writes this, and it is where a notification lands: the
-    // protocol's observed calls it and it forwards to the queueing update in
-    // Concurrent_Observer. `override` makes the compiler check the two match.
-    void update(typename Channel::Observed *, typename Channel::Observer::Observing_Condition c,
-                Buffer *buf) override {
-        Observer::update(c, buf);  // releases the thread waiting for data
+    // Opened once per process, and inherited across fork like any descriptor.
+    static int device() {
+        static int fd = open_device();
+        return fd;
     }
 
-    Channel *_channel;
-    Address _address;
+    // Every component starts at once, so several may try to load the driver
+    // together. The kernel lets one in and answers EEXIST to the others once it
+    // is loaded, and by then misc_register has already created the node.
+    static int open_device() {
+        int fd = open(KERNELL_GPS_DEVICE, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            return fd;
+        }
+        int module = open(Traits<GPS>::MODULE, O_RDONLY | O_CLOEXEC);
+        if (module < 0) {
+            throw std::runtime_error("the gps driver is neither loaded nor in the image");
+        }
+        long loaded = syscall(SYS_finit_module, module, "", 0);
+        int error = errno;
+        close(module);
+        if (loaded != 0 && error != EEXIST) {
+            throw std::runtime_error("failed to load the gps driver");
+        }
+        fd = open(KERNELL_GPS_DEVICE, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error("the gps driver loaded but its device is missing");
+        }
+        return fd;
+    }
 };
 
-#endif  // COMMUNICATOR_H_
+#endif  // GPS_H_
