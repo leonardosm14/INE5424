@@ -15,7 +15,7 @@ decides from that address.
 Every message is stamped with the time it was sent, by the library and never
 by the application, on a clock every machine keeps synchronised to the RSU with
 a simplified PTP. The clock lives in the guest's kernel, in a driver of ours,
-`kernel/so2_clock.c`: the kernel's own time plus an offset the PTP adjusts.
+`kernel/kernell_clock.c`: the kernel's own time plus an offset the PTP adjusts.
 
 ## Running everything
 
@@ -120,7 +120,7 @@ cd vm/x86_64-starter && sha256sum -c SHA256SUMS      # 13 files, all OK
 ```
 
 The build never repacks that image. It writes a second cpio archive holding only
-`/student/app` and the driver, `/student/so2_clock.ko`, and concatenates the two, which is how the kernel expects an
+`/student/app` and the drivers, `/student/kernell_clock.ko` and `/student/kernell_gps.ko`, and concatenates the two, which is how the kernel expects an
 initramfs to be extended: later entries replace earlier ones.
 
 ## Knobs

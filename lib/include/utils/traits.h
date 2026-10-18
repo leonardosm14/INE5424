@@ -18,6 +18,7 @@ struct Traits;
 
 class Clock;
 class Engine;
+class GPS;
 class Local_Bus;
 class Message;
 

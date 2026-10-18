@@ -15,8 +15,6 @@
 
 class GPS {
  public:
-    // Neither call can fail on a descriptor that opened: the commands are the
-    // driver's own and the argument is always a valid address.
     static int quadrant() {
         short value;
         ioctl(device(), KERNELL_GPS_GET, &value);
@@ -38,7 +36,7 @@ class GPS {
         if (fd >= 0) {
             return fd;
         }
-        int module = open(Traits<Gps>::MODULE, O_RDONLY | O_CLOEXEC);
+        int module = open(Traits<GPS>::MODULE, O_RDONLY | O_CLOEXEC);
         if (module < 0) {
             throw std::runtime_error("the gps driver is neither loaded nor in the image");
         }

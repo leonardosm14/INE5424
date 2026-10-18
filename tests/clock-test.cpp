@@ -32,8 +32,8 @@ bool never_steps_back_nor_repeats() {
     Clock::adjust(-SECOND);
     long long first = Clock::now();
     __s64 second = 0;
-    int own = open(SO2_CLOCK_DEVICE, O_RDONLY);
-    bool read = own >= 0 && ioctl(own, SO2_CLOCK_GET, &second) == 0;
+    int own = open(KERNELL_CLOCK_DEVICE, O_RDONLY);
+    bool read = own >= 0 && ioctl(own, KERNELL_CLOCK_GET, &second) == 0;
     Clock::adjust(SECOND);
     return read && first > before && second > first;
 }
@@ -54,9 +54,9 @@ bool one_process_corrects_and_another_sees_it() {
     if (child == 0) {
         // A descriptor of its own, not the one inherited: an offset kept per
         // open file would pass the test otherwise.
-        int own = open(SO2_CLOCK_DEVICE, O_RDONLY);
+        int own = open(KERNELL_CLOCK_DEVICE, O_RDONLY);
         __s64 delta = 5 * SECOND;
-        _exit(own >= 0 && ioctl(own, SO2_CLOCK_ADJUST, &delta) == 0 ? 0 : 1);
+        _exit(own >= 0 && ioctl(own, KERNELL_CLOCK_ADJUST, &delta) == 0 ? 0 : 1);
     }
     int status = 0;
     waitpid(child, &status, 0);
