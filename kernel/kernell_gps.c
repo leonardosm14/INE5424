@@ -45,24 +45,54 @@ static void first_quadrant() {
     kernell_gps_speed = get_random_u32() % 6;
 }
 
+// calcula o deslocamento
+static void first_quadrant() {
+    kernell_gps_start_x = get_random_u32() % 50;
+    kernell_gps_start_y = get_random_u32() % 50;
+    kernell_gps_end_x = get_random_u32() % 50;
+    kernell_gps_end_y = get_random_u32() % 50;
+    kernell_gps_speed = get_random_u32() % 6;
+}
+
 static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
-	s64 quad;
 	if (cmd != GPS_GET_LOCATION)
         return -ENOTTY;
 
     mutex_lock(&gps_lock);
-    if (current_quadrant < 0) { // adicionar OU CHEGOU? PASSOU DO DESTINO
+    s64 quad, x, y;
+    s64 time = (s64)ktime_get_ns() * 1e9;
+    if (kernell_gps_start_x < kernell_gps_end_x) {
+        x = kernell_gps_start_x + kernell_gps_speed * time;
+    } else {
+        x = kernell_gps_start_x - kernell_gps_speed * time;
+    }
+    if (kernell_gps_start_y < kernell_gps_end_y) {
+        x = kernell_gps_start_y + kernell_gps_speed * time;
+    } else {
+        x = kernell_gps_start_y - kernell_gps_speed * time;
+    }
+    if (current_quadrant < 0 || ( // não iniciou OU alcançou/ultrapassou o destino
+    ((kernell_gps_start_x < kernell_gps_end_x && x >= kernell_gps_end_x) ||
+    (kernell_gps_start_x >= kernell_gps_end_x && x <= kernell_gps_end_x)) 
+    && 
+    ((kernell_gps_start_y < kernell_gps_end_y && y >= kernell_gps_end_y) ||
+    (kernell_gps_start_y >= kernell_gps_end_y && y <= kernell_gps_end_y))
+    )) { 
         first_quadrant();
-        if (kernell_gps_start_x > 24 && kernell_gps_start_y > 24) {
-            current_quadrant = 3;
-        } else if (kernell_gps_start_x > 24 && kernell_gps_start_y < 25) {
-            current_quadrant = 2;
-        } else if (kernell_gps_start_x < 25 && kernell_gps_start_y > 24) {
-            current_quadrant = 4;
-        } else if (kernell_gps_start_x < 25 && kernell_gps_start_y < 25) {
-            current_quadrant = 1;
-        }
-    } // else if () {  adiciona o deslocamento 
+        x = kernell_gps_start_x;
+        y = kernell_gps_start_y;
+    } 
+    
+    if (x > 24 && y > 24) {
+        current_quadrant = 3;
+    } else if (x > 24 && y < 25) {
+        current_quadrant = 2;
+    } else if (x < 25 && y > 24) {
+        current_quadrant = 4;
+    } else if (x < 25 && y < 25) {
+        current_quadrant = 1;
+    }
+    
     quad = current_quadrant;
     mutex_unlock(&gps_lock);
     return put_user(value, (s64 __user *)arg);
