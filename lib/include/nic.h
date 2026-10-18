@@ -26,6 +26,7 @@
 #include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/statistics.h"
 #include "lib/include/utils/traits.h"
+#include "lib/include/gps.h"
 
 template <typename Engine>
 class NIC : public Ethernet,
