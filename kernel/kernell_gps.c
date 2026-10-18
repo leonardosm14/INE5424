@@ -29,20 +29,20 @@
 #include "kernell_gps.h"
 
 static DEFINE_MUTEX(kernell_gps_lock);
-static current_quadrant = -1;
-static s64 kernell_gps_start_x;
-static s64 kernell_gps_start_y;
-static s64 kernell_gps_end_x;
-static s64 kernell_gps_end_y;
-static s64 kernell_gps_speed;
+static short current_quadrant = -1;
+static short kernell_gps_start_x;
+static short kernell_gps_start_y;
+static short kernell_gps_end_x;
+static short kernell_gps_end_y;
+static short kernell_gps_speed;
 
 // sorteia os elementos para a primeira partida ou apos chegar no destino
 static void first_quadrant() {
-    kernell_gps_start_x = get_random_u32() % 50;
-    kernell_gps_start_y = get_random_u32() % 50;
-    kernell_gps_end_x = get_random_u32() % 50;
-    kernell_gps_end_y = get_random_u32() % 50;
-    kernell_gps_speed = get_random_u32() % 6;
+    kernell_gps_start_x = (short)get_random_u32() % 50;
+    kernell_gps_start_y = (short)get_random_u32() % 50;
+    kernell_gps_end_x = (short)get_random_u32() % 50;
+    kernell_gps_end_y = (short)get_random_u32() % 50;
+    kernell_gps_speed = (short)get_random_u32() % 6;
 }
 
 static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
@@ -50,8 +50,8 @@ static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long
         return -ENOTTY;
 
     mutex_lock(&gps_lock);
-    s64 quad, x, y;
-    s64 time = (s64)ktime_get_ns() * 1e9;
+    short q, x, y;
+    short time = (short)ktime_get_ns() * 1e-9;
     if (kernell_gps_start_x < kernell_gps_end_x) {
         x = kernell_gps_start_x + kernell_gps_speed * time;
     } else {
@@ -86,7 +86,7 @@ static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long
     
     quad = current_quadrant;
     mutex_unlock(&gps_lock);
-    return put_user(value, (s64 __user *)arg);
+    return put_user(value, (short __user *)arg);
 }
 
 static const struct file_operations kernell_gps_fops = {
