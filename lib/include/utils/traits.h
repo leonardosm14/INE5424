@@ -72,15 +72,15 @@ struct Traits<Local_Bus> {
 // the time can load it.
 template <>
 struct Traits<Clock> {
-    static constexpr const char *MODULE = "/student/so2_clock.ko";
+    static constexpr const char *MODULE = "/student/kernell_clock.ko";
 };
 
-// The payload the application sends today is 12 bytes. 64 leaves room for the
+// The payload the application sends today is 12 bytes. 72 leaves room for the
 // coordinates and codes the next stages add, and stays far below the MTU,
 // which is what keeps messages from ever being fragmented.
 template <>
 struct Traits<Message> {
-    static constexpr unsigned int MAX_SIZE = 64;
+    static constexpr unsigned int MAX_SIZE = 72;
 };
 
 #endif  // UTILS_TRAITS_H_
