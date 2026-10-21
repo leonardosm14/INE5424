@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 IMAGE="${1:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
 LOGS="${2:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
 
-VM_COUNT="${SO2_VM_COUNT:-5}"
+VM_COUNT="${SO2_VM_COUNT:-15}"
 MCAST="${SO2_MCAST:-239.5.4.24:15424}"
 # Fixed by the application: one process per entry of its assembly table.
 COMPONENTS=5
@@ -46,7 +46,7 @@ esac
 # table is indexed from 0, so id MAX_VEHICLES is the first one that does not
 # fit.
 if [ "$VM_COUNT" -gt 16 ]; then
-    echo "SO2_VM_COUNT is $VM_COUNT, and the application records up to 16 vehicles" >&2
+    echo "SO2_VM_COUNT is $VM_COUNT, and the application records up to 15 vehicles + the RSU" >&2
     exit 1
 fi
 
