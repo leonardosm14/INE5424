@@ -6,10 +6,15 @@
 # touched.
 set -euo pipefail
 
-USAGE="usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <module.ko> <output-image>"
+USAGE="usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image> <module.ko>..."
 APP_INPUT="${1:?$USAGE}"
-MODULE="${2:?$USAGE}"
-IMAGE="${3:?$USAGE}"
+IMAGE="${2:?$USAGE}"
+shift 2
+if [ "$#" -eq 0 ]; then
+    echo "$USAGE" >&2
+    exit 1
+fi
+MODULES=("$@")
 
 cd "$(dirname "$0")/.."
 
@@ -52,10 +57,14 @@ esac
 STAGE="$IMAGE.rootfs"
 rm -rf "$STAGE"
 install -D -m 0755 "$APP" "$STAGE/student/app"
-install -m 0644 "$MODULE" "$STAGE/student/so2_clock.ko"
+LIST=$'student\nstudent/app\n'
+for module in "${MODULES[@]}"; do
+    install -m 0644 "$module" "$STAGE/student/$(basename "$module")"
+    LIST+="student/$(basename "$module")"$'\n'
+done
 
-(cd "$STAGE" && printf 'student\nstudent/app\nstudent/so2_clock.ko\n' |
+(cd "$STAGE" && printf '%s' "$LIST" |
     cpio -o -H newc --owner=0:0 --quiet) > "$IMAGE.app"
 cat vm/x86_64-starter/initramfs.cpio "$IMAGE.app" > "$IMAGE"
 
-echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app + $MODULE"
+echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app + ${MODULES[*]}"

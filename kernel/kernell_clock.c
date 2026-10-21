@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * so2_clock.c
+ * kernell_clock.c
  * INE5424
  *
  * The vehicle's logical clock, the one the PTP adjusts. It is the kernel's own
  * time, ktime_get_ns(), plus an offset kept here, and it is read and corrected
- * through /dev/so2_clock. The kernel's clock is never set: stepping it back
+ * through /dev/kernell_clock. The kernel's clock is never set: stepping it back
  * would show every other service on the machine time going backwards, while an
  * offset added on top only ever changes what this driver answers.
  *
@@ -24,49 +24,49 @@
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 
-#include "so2_clock.h"
+#include "kernell_clock.h"
 
-static DEFINE_MUTEX(so2_clock_lock);
-static s64 so2_clock_offset;
-static s64 so2_clock_last;
+static DEFINE_MUTEX(kernell_clock_lock);
+static s64 kernell_clock_offset;
+static s64 kernell_clock_last;
 
-static long so2_clock_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static long kernell_clock_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	s64 value;
 
 	switch (cmd) {
-	case SO2_CLOCK_GET:
-		mutex_lock(&so2_clock_lock);
-		value = (s64)ktime_get_ns() + so2_clock_offset;
-		if (value <= so2_clock_last)
-			value = so2_clock_last + 1;
-		so2_clock_last = value;
-		mutex_unlock(&so2_clock_lock);
+	case KERNELL_CLOCK_GET:
+		mutex_lock(&kernell_clock_lock);
+		value = (s64)ktime_get_ns() + kernell_clock_offset;
+		if (value <= kernell_clock_last)
+			value = kernell_clock_last + 1;
+		kernell_clock_last = value;
+		mutex_unlock(&kernell_clock_lock);
 		return put_user(value, (s64 __user *)arg);
-	case SO2_CLOCK_ADJUST:
+	case KERNELL_CLOCK_ADJUST:
 		if (get_user(value, (s64 __user *)arg))
 			return -EFAULT;
-		mutex_lock(&so2_clock_lock);
-		so2_clock_offset += value;
-		mutex_unlock(&so2_clock_lock);
+		mutex_lock(&kernell_clock_lock);
+		kernell_clock_offset += value;
+		mutex_unlock(&kernell_clock_lock);
 		return 0;
 	default:
 		return -ENOTTY;
 	}
 }
 
-static const struct file_operations so2_clock_fops = {
+static const struct file_operations kernell_clock_fops = {
 	.owner = THIS_MODULE,
-	.unlocked_ioctl = so2_clock_ioctl,
+	.unlocked_ioctl = kernell_clock_ioctl,
 };
 
-static struct miscdevice so2_clock_device = {
+static struct miscdevice kernell_clock_device = {
 	.minor = MISC_DYNAMIC_MINOR,
-	.name = "so2_clock",
-	.fops = &so2_clock_fops,
+	.name = "kernell_clock",
+	.fops = &kernell_clock_fops,
 };
 
-module_misc_device(so2_clock_device);
+module_misc_device(kernell_clock_device);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("INE5424 logical clock adjusted by the PTP");

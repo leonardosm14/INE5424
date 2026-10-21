@@ -24,11 +24,13 @@ class Message {
     // Physical address plus port: unique network-wide, so a receiver can reply
     // to the exact sender without the payload having to carry it. The same pair
     // names where a message goes.
-    struct Origin {
+    struct Destination {
         Ethernet::Address paddr;
         unsigned short port;
     };
-    typedef Origin Destination;
+    struct Origin : Destination {
+        short quad;
+    };
 
     static const unsigned int MAX_SIZE = Traits<Message>::MAX_SIZE;
 
@@ -55,9 +57,10 @@ class Message {
         return _origin;
     }
 
-    void origin(Ethernet::Address paddr, unsigned short port) {
+    void origin(Ethernet::Address paddr, unsigned short port, short quad = 0) {
         _origin.paddr = paddr;
         _origin.port = port;
+        _origin.quad = quad;
     }
 
     // The synchronised time the message was stamped with at its origin, in

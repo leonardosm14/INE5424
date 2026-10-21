@@ -3,7 +3,7 @@
  * INE5424
  *
  * The vehicle's synchronised time, as the library reads and corrects it. The
- * clock itself lives in the kernel, in the so2_clock driver: the kernel's own
+ * clock itself lives in the kernel, in the kernell_clock driver: the kernel's own
  * time plus an offset the PTP adjusts, never going back nor repeating. Every
  * process of the VM opens the same device, so they all read one time, and
  * nothing here is per process. The first call loads the driver if no process
@@ -29,7 +29,7 @@
 #include <cerrno>
 #include <stdexcept>
 
-#include "kernel/so2_clock.h"
+#include "kernel/kernell_clock.h"
 #include "lib/include/utils/traits.h"
 
 class Clock {
@@ -38,7 +38,7 @@ class Clock {
     // driver's own and the argument is always a valid address.
     static long long now() {
         __s64 value;
-        ioctl(device(), SO2_CLOCK_GET, &value);
+        ioctl(device(), KERNELL_CLOCK_GET, &value);
         return value;
     }
 
@@ -50,7 +50,7 @@ class Clock {
 
     static void adjust(long long delta) {
         __s64 value = delta;
-        ioctl(device(), SO2_CLOCK_ADJUST, &value);
+        ioctl(device(), KERNELL_CLOCK_ADJUST, &value);
     }
 
  private:
@@ -64,7 +64,7 @@ class Clock {
     // together. The kernel lets one in and answers EEXIST to the others once it
     // is loaded, and by then misc_register has already created the node.
     static int open_device() {
-        int fd = open(SO2_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
+        int fd = open(KERNELL_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             return fd;
         }
@@ -78,7 +78,7 @@ class Clock {
         if (loaded != 0 && error != EEXIST) {
             throw std::runtime_error("failed to load the clock driver");
         }
-        fd = open(SO2_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
+        fd = open(KERNELL_CLOCK_DEVICE, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             throw std::runtime_error("the clock driver loaded but its device is missing");
         }

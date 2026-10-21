@@ -55,6 +55,7 @@ typedef Channel::Port Port;
 const Port PORT_ANY = Channel::PORT_ANY;
 const Port PORT_RCU = Channel::PORT_RCU;
 const Port PORT_RSU = Channel::PORT_RSU;
+const Port PORT_CENTRAL = Channel::PORT_CENTRAL;
 
 // The queue is a ring and spends one slot telling full from empty, so it really
 // holds QUEUE_SIZE - 1. The gateway's end-point is handed buffers from both

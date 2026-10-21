@@ -139,6 +139,9 @@ class Component {
     // port than the one the sender wrote in the payload. The fleet fails unless
     // this ends at zero: it is how M = {origin, payload} gets checked end to end.
     unsigned int _wrong_origin;
+    // Messages delivered from a quadrant other than this machine's. The library
+    // drops them at the gateway, so the fleet fails unless this ends at zero.
+    unsigned int _foreign;
     std::uint32_t _peers;
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };

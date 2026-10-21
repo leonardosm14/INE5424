@@ -55,6 +55,14 @@ const std::uint32_t WARMUP_MESSAGES = 2;
 const unsigned int HEADERS = sizeof(Ethernet::Header) + sizeof(Channel::Header);
 const unsigned int MESSAGE_SIZE = HEADERS + sizeof(Payload);
 
+// The RSUs on the bus: one per quadrant, and the central one they take their
+// time from.
+const std::size_t RSUS = 5;
+
+// How far apart the clocks of two vehicles in different quadrants may be seen
+// from one capture, which only holds if the RSUs keep one time between them.
+const long long QUADRANT_SKEW_LIMIT_NS = 5000000;
+
 // Nothing this fleet sends is bigger, so a record claiming more means a damaged
 // file rather than a frame.
 const std::uint32_t MAX_FRAME = sizeof(Ethernet::Frame);
@@ -70,6 +78,8 @@ struct Layout {
     // Frames whose header names the very vehicle that sent them: those were
     // meant to stay inside it, so any of them on the wire is a leak.
     unsigned int leaked = 0;
+    // Application frames stamped with no quadrant of the four.
+    unsigned int unplaced = 0;
     std::map<std::string, unsigned int> sources;
     // Each frame by its origin, the sender's address and port, and its
     // timestamp. The same frame is sighted in every capture and twice in its
@@ -105,6 +115,10 @@ struct Capture {
     std::map<Identity, unsigned int> occurrences;
     std::map<Exchange, std::int64_t> requests;
     std::map<Exchange, std::int64_t> replies;
+    // For each sender, how long after its stamp this capture saw each of its
+    // application frames. The capture's clock is the same for all of them, so
+    // how far apart two senders sit says how far apart their clocks are.
+    std::map<unsigned int, std::vector<long long>> lateness;
 };
 
 std::string format_address(const Ethernet::Address &address) {
@@ -184,6 +198,10 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     if (header.host() == ethernet.src) {
         ++layout->leaked;
     }
+    if (header.quad() < 1 || header.quad() > 4) {
+        ++layout->unplaced;
+    }
+    capture->lateness[sender].push_back(at * 1000 - header.timestamp());
     auto first = layout->first_stamp.find(sender);
     if (first == layout->first_stamp.end() || header.timestamp() < first->second) {
         layout->first_stamp[sender] = header.timestamp();
@@ -285,6 +303,35 @@ void pair_exchanges(const Capture &capture, std::vector<double> *samples) {
     }
 }
 
+// How far apart the clocks of the senders in this capture are, as seen by it:
+// the median of how long after its stamp each sender's frames showed up, and
+// the gap between the largest and the smallest. The owner is left out, since
+// its own frames are seen as they leave. Senders in different quadrants take
+// their time from different RSUs, so this only stays small if those keep one
+// time between them.
+long long skew_between_senders(const Capture &capture) {
+    const std::size_t ENOUGH = 10;
+    bool any = false;
+    long long smallest = 0;
+    long long largest = 0;
+    for (const auto &sender : capture.lateness) {
+        if (static_cast<int>(sender.first) == capture.owner || sender.second.size() < ENOUGH) {
+            continue;
+        }
+        std::vector<long long> sorted = sender.second;
+        std::sort(sorted.begin(), sorted.end());
+        long long median = sorted[sorted.size() / 2];
+        if (!any || median < smallest) {
+            smallest = median;
+        }
+        if (!any || median > largest) {
+            largest = median;
+        }
+        any = true;
+    }
+    return largest - smallest;
+}
+
 struct Summary {
     unsigned int count = 0;
     double min = 0;
@@ -339,6 +386,7 @@ int main(int argc, char *argv[]) {
 
     Layout layout;
     std::vector<double> samples;
+    long long worst_skew = 0;
     for (int i = 1; i < argc; ++i) {
         Capture capture;
         if (!read_capture(argv[i], &layout, &capture)) {
@@ -350,6 +398,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         pair_exchanges(capture, &samples);
+        worst_skew = std::max(worst_skew, skew_between_senders(capture));
     }
 
     if (layout.ours == 0) {
@@ -395,14 +444,27 @@ int main(int argc, char *argv[]) {
     }
     // Every capture records the whole bus, so this is the set of addresses that
     // transmitted, not one per file. With one capture per vehicle, the vehicles
-    // and the RSU make one source more than there are files, which means
+    // and the RSUs make RSUS more sources than there are files, which means
     // everybody transmitted and no two machines share a MAC.
     std::size_t fleet = static_cast<std::size_t>(argc - 1);
-    if (layout.sources.size() != fleet + 1) {
+    if (layout.sources.size() != fleet + RSUS) {
         std::fprintf(stderr,
                      "analyze-capture: the bus carried frames from %zu distinct source "
-                     "addresses; %zu vehicles and the RSU were expected\n",
-                     layout.sources.size(), fleet);
+                     "addresses; %zu vehicles and %zu RSUs were expected\n",
+                     layout.sources.size(), fleet, RSUS);
+        return 1;
+    }
+    if (layout.unplaced != 0) {
+        std::fprintf(stderr,
+                     "analyze-capture: %u application frames carry no quadrant from 1 to 4\n",
+                     layout.unplaced);
+        return 1;
+    }
+    if (worst_skew > QUADRANT_SKEW_LIMIT_NS) {
+        std::fprintf(stderr,
+                     "analyze-capture: two vehicles seen from one capture have clocks %.3f ms "
+                     "apart, and the RSUs of their quadrants were to keep one time\n",
+                     worst_skew / 1e6);
         return 1;
     }
 
@@ -415,6 +477,9 @@ int main(int argc, char *argv[]) {
     std::printf("\n");
     std::printf("captures: no frame for its own vehicle left it, and no agent stamped two "
                 "frames with one time\n");
+    std::printf("captures: vehicles in different quadrants, seen from one capture, keep clocks "
+                "%.3f ms apart at most\n",
+                worst_skew / 1e6);
 
     Summary latency = summarise(&samples);
     if (latency.count == 0) {

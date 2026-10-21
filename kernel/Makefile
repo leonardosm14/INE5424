@@ -1,1 +1,1 @@
-obj-m := so2_clock.o
+obj-m := kernell_clock.o kernell_gps.o

@@ -56,6 +56,12 @@ class Communicator final
         return Channel::now();
     }
 
+    // The quadrant this machine is in, the one a message must have been sent
+    // from to get here.
+    short quadrant() const {
+        return Channel::quadrant();
+    }
+
     // Detaches first so nothing more is delivered here, then posts the semaphore
     // once. What was already queued still comes out of receive() normally, and
     // the extra post is what makes the call after the last of them return false
@@ -77,8 +83,10 @@ class Communicator final
         // placed in time: M = {origin, timestamp, payload}.
         Address from;
         long long timestamp = 0;
-        int size = _channel->receive(buf, &from, &timestamp, message->data(), Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port());
+        short quad = 0;
+        int size = _channel->receive(buf, &from, &timestamp, &quad, message->data(),
+                                     Message::MAX_SIZE);
+        message->origin(from.paddr(), from.port(), quad);
         message->timestamp(timestamp);
         message->size(size);
         return true;
