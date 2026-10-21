@@ -15,10 +15,10 @@ cd "$(dirname "$0")/.."
 IMAGE="${1:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
 LOGS="${2:?usage: ./tests/run-fleet.sh <initramfs> <logs-dir>}"
 
-VM_COUNT="${SO2_VM_COUNT:-6}"
+VM_COUNT="${SO2_VM_COUNT:-15}"
 MCAST="${SO2_MCAST:-239.5.4.24:15424}"
-# The quadrant of vehicle 1, 2, 3... Two vehicles share the first, one is alone
-# in the second, two share the third, one is alone in the fourth.
+# The quadrant of vehicle 1, 2, 3... With 15 vehicles: 5 in the first, 3 in the
+# second, 4 in the third, 3 in the fourth.
 QUADRANTS=(${SO2_QUADRANTS:-1 1 2 3 3 4 1 2 3 4 1 2 3 4 1 2})
 # Fixed by the application: one process per entry of its assembly table.
 COMPONENTS=5
@@ -55,7 +55,7 @@ esac
 # table is indexed from 0, so id MAX_VEHICLES is the first one that does not
 # fit.
 if [ "$VM_COUNT" -gt 16 ]; then
-    echo "SO2_VM_COUNT is $VM_COUNT, and the application records up to 16 vehicles" >&2
+    echo "SO2_VM_COUNT is $VM_COUNT, and the application records up to 15 vehicles + the RSU" >&2
     exit 1
 fi
 
