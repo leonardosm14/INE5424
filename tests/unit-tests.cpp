@@ -21,6 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -52,6 +53,10 @@ void check(bool condition, const char *what) {
     }
 }
 
+// The GPS driver only exists inside the VMs. Every engine on the host answers
+// with this quadrant, which a test moves to move the "vehicle".
+std::atomic<short> host_quadrant{1};
+
 // The clock driver only exists inside the VMs. An engine on the host reads
 // CLOCK_MONOTONIC instead, the kernel time the driver adds its offset to, plus
 // an offset of its own that a test can move.
@@ -67,6 +72,9 @@ class Host_Clock {
     }
     void adjust_clock(long long delta) {
         _offset += delta;
+    }
+    short quadrant() {
+        return host_quadrant;
     }
 
  private:
@@ -136,15 +144,17 @@ void protocol_addressing() {
 
 void protocol_header_is_network_order() {
     const Ethernet::Address host(0x02, 0x00, 0x00, 0x00, 0x00, 0x07);
-    Channel::Header header(host, 0x0102, 0x0304, 0x0506, 0x0708090A0B0C0D0ELL);
+    Channel::Header header(host, 0x0102, 0x0304, 0x0506, 0x0708090A0B0C0D0ELL, 0x1112);
     check(header.host() == host && header.from() == 0x0102 && header.to() == 0x0304 &&
-                  header.size() == 0x0506 && header.timestamp() == 0x0708090A0B0C0D0ELL,
+                  header.size() == 0x0506 && header.timestamp() == 0x0708090A0B0C0D0ELL &&
+                  header.quad() == 0x1112,
           "header fields survive the round trip");
 
     unsigned char wire[sizeof(Channel::Header)];
     std::memcpy(wire, &header, sizeof(wire));
     const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04,
-                                      0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E};
+                                      0x05, 0x06, 0x11, 0x12, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+                                      0x0D, 0x0E};
     check(std::memcmp(wire, expected, sizeof(wire)) == 0, "header goes out in network order");
     check(sizeof(Channel::Packet) == sizeof(Channel::Header) + Channel::MTU,
           "a packet is its header followed by its data");
@@ -756,13 +766,14 @@ typedef Bus_Channel<0x13> Lone_Channel;
 typedef Communicator<Lone_Channel> Lone_Endpoint;
 
 // Builds a frame the way a peer would, for tests that need one the local stack
-// did not produce.
+// did not produce. The peer is in `quad`, the host's own quadrant unless a test
+// says otherwise.
 unsigned int lay_out(Ethernet::Frame *frame, Ethernet::Protocol ethertype, unsigned short from,
-                     unsigned short to, const Exchange &payload) {
+                     unsigned short to, const Exchange &payload, short quad = 1) {
     frame->header.dst = Ethernet::Address::BROADCAST;
     frame->header.src = Ethernet::Address(0x02, 0x00, 0x00, 0x00, 0x00, 0x99);
     frame->header.prot = htons(ethertype);
-    Lone_Channel::Header header(Ethernet::Address::BROADCAST, from, to, sizeof(payload));
+    Lone_Channel::Header header(Ethernet::Address::BROADCAST, from, to, sizeof(payload), 0, quad);
     std::memcpy(frame->payload, &header, sizeof(header));
     std::memcpy(frame->payload + sizeof(header), &payload, sizeof(payload));
     return sizeof(Ethernet::Header) + sizeof(header) + sizeof(payload);
@@ -1841,6 +1852,7 @@ class Test_Shared_Engine : public Shared_Engine, protected Host_Clock {
     using Host_Clock::adjust_clock;
     using Host_Clock::clock_now;
     using Host_Clock::kernel_time;
+    using Host_Clock::quadrant;
 };
 
 // Named outside the class: inside it, Test_Shared_Engine would find the NIC's
@@ -1869,6 +1881,7 @@ class Gated_Engine : public Shared_Engine, protected Host_Clock {
     using Host_Clock::adjust_clock;
     using Host_Clock::clock_now;
     using Host_Clock::kernel_time;
+    using Host_Clock::quadrant;
 };
 
 typedef NIC<Gated_Engine> Gated_NIC_Base;
@@ -2081,6 +2094,7 @@ class Sibling_Engine : public Shared_Engine, protected Host_Clock {
     using Host_Clock::adjust_clock;
     using Host_Clock::clock_now;
     using Host_Clock::kernel_time;
+    using Host_Clock::quadrant;
 };
 
 template <int COMPONENT>
@@ -2110,6 +2124,7 @@ class Gateway_Local_Engine : public Shared_Engine, protected Host_Clock {
     using Host_Clock::adjust_clock;
     using Host_Clock::clock_now;
     using Host_Clock::kernel_time;
+    using Host_Clock::quadrant;
 };
 
 template <int TAG>
@@ -2240,6 +2255,72 @@ void the_gateway_drains_a_burst_behind_one_notification() {
         check(all, "every frame of the burst reaches the component, woken once");
         comp_nic.stop();
     }
+    check(bus_is_gone(vehicle_key), "the bus goes when they leave");
+    alarm(0);
+}
+
+// The domains of collision. Everything on the wire is broadcast, and the gateway
+// keeps only the frames of the quadrant its vehicle is in: a frame stamped with
+// another one never reaches a component, until the vehicle drives there. What
+// the vehicle sends carries the quadrant it was in when it sent.
+void the_gateway_only_hears_its_own_quadrant() {
+    alarm(20);
+    vehicle_key = bus_key(14);
+    Test_Wire::reset();
+    host_quadrant = 1;
+    {
+        Test_Gateway<14> gateway;
+
+        Sibling_NIC<14> comp_nic;
+        Sibling_Channel<14> comp_channel(&comp_nic);
+        comp_nic.start();
+        Communicator<Sibling_Channel<14>> component(
+                &comp_channel, Sibling_Channel<14>::Address(VEHICLE_MAC, PORT_A));
+
+        auto inject = [](std::uint32_t seq, short quad) {
+            Ethernet::Frame incoming = {};
+            Exchange payload = {ANSWER, seq};
+            unsigned int size =
+                    lay_out(&incoming, Sibling_Channel<14>::PROTO, PORT_B, PORT_A, payload, quad);
+            incoming.header.src = Ethernet::Address(0x02, 0, 0, 0, 0, 0x42);
+            Test_Wire::inject(&incoming, size);
+        };
+        auto next = [&component](Exchange *got, short *quad) {
+            Message message;
+            bool ok = component.receive(&message);
+            std::memcpy(got, message.data(), sizeof(*got));
+            *quad = message.origin().quad;
+            return ok;
+        };
+
+        // The wire is first in first out, so when the quadrant-1 frame arrives
+        // the two before it have been handled, and dropped.
+        inject(1, 2);
+        inject(2, 3);
+        inject(3, 1);
+        Exchange got = {};
+        short quad = 0;
+        check(next(&got, &quad) && got.seq == 3 && quad == 1,
+              "of three frames on the wire, only the one from the vehicle's own quadrant arrives");
+
+        // Driving into another quadrant changes what is heard.
+        host_quadrant = 2;
+        inject(4, 1);
+        inject(5, 2);
+        check(next(&got, &quad) && got.seq == 5 && quad == 2,
+              "and once the vehicle is in another one, it hears that one instead");
+
+        const char reading = 'R';
+        Sibling_Channel<14>::send(Sibling_Channel<14>::Address(VEHICLE_MAC, PORT_A),
+                                  Sibling_Channel<14>::Address::BROADCAST, &reading, 1);
+        check(Test_Wire::went_out(1), "a message leaves for the wire");
+        std::vector<std::vector<unsigned char>> wire = Test_Wire::sent();
+        Sibling_Channel<14>::Header sent;
+        std::memcpy(&sent, wire.back().data() + sizeof(Ethernet::Header), sizeof(sent));
+        check(sent.quad() == 2, "stamped with the quadrant the vehicle was in");
+        comp_nic.stop();
+    }
+    host_quadrant = 1;
     check(bus_is_gone(vehicle_key), "the bus goes when they leave");
     alarm(0);
 }
@@ -2773,11 +2854,16 @@ struct Synthetic_Slave {
     static const Ethernet::Address &address() {
         return SLAVE_MAC;
     }
-    static int send_ptp(const void *data, unsigned int size);
+    static const short QUAD_ANY = 0;
+    static short quadrant() {
+        return 1;
+    }
+    static int send_ptp(const void *data, unsigned int size, short quad);
 };
 PTP<Synthetic_Slave> *Synthetic_Slave::ptp = nullptr;
 
-int Synthetic_Slave::send_ptp(const void *data, unsigned int size) {
+int Synthetic_Slave::send_ptp(const void *data, unsigned int size, short quad) {
+    check(quad == quadrant(), "a vehicle asks inside its own quadrant");
     typedef PTP<Synthetic_Slave>::Frame Frame;
     Frame request;
     std::memcpy(&request, data, sizeof(request));
@@ -2807,7 +2893,7 @@ int Synthetic_Slave::send_ptp(const void *data, unsigned int size) {
     long long t4 = kernel_time();
     Synthetic_Time::truth += Synthetic_Time::step;
     Synthetic_Time::lock.v();
-    ptp->on_ptp(MASTER_MAC, reply, t4);
+    ptp->on_ptp(MASTER_MAC, quadrant(), reply, t4);
     return static_cast<int>(size);
 }
 
@@ -2827,7 +2913,7 @@ void ptp_calibrates_until_the_delay_settles() {
                           50000000);
     Synthetic_Slave::ptp = nullptr;
     {
-        PTP<Synthetic_Slave> slave(false);
+        PTP<Synthetic_Slave> slave(PTP<Synthetic_Slave>::SLAVE);
         check(synchronise(&slave), "the slave synchronises");
         check(slave.state() == PTP<Synthetic_Slave>::SYNCHRONIZED, "and says so");
         Synthetic_Time::lock.p();
@@ -2850,7 +2936,7 @@ void ptp_calibrates_until_the_delay_settles() {
 void ptp_takes_its_period_from_the_drift() {
     Synthetic_Time::reset(0, 1.0001, {200000}, 100000000);
     {
-        PTP<Synthetic_Slave> slave(false);
+        PTP<Synthetic_Slave> slave(PTP<Synthetic_Slave>::SLAVE);
         check(synchronise(&slave), "the slave synchronises against a drifting master");
         long long period = slave.period();
         check(period >= 900000000 && period <= 1200000000,
@@ -2863,7 +2949,7 @@ void ptp_takes_its_period_from_the_drift() {
 void ptp_resynchronises_at_least_every_five_seconds() {
     Synthetic_Time::reset(0, 1.0, {200000}, 500000000);
     {
-        PTP<Synthetic_Slave> slave(false);
+        PTP<Synthetic_Slave> slave(PTP<Synthetic_Slave>::SLAVE);
         check(synchronise(&slave), "the slave synchronises against a perfect master");
         check(slave.period() == PTP<Synthetic_Slave>::MAX_PERIOD_NS,
               "and comes back to it every five seconds all the same");
@@ -2881,7 +2967,7 @@ void ptp_never_corrects_by_an_exchange_the_host_held() {
     Synthetic_Time::held_ns = 5000000;
     Synthetic_Time::watch_until = 3 * PTP<Synthetic_Slave>::BURST;
     {
-        PTP<Synthetic_Slave> slave(false);
+        PTP<Synthetic_Slave> slave(PTP<Synthetic_Slave>::SLAVE);
         check(synchronise(&slave), "the slave synchronises");
         check(Synthetic_Time::watched.timed_p(20000), "and keeps resynchronising after it");
         Synthetic_Time::lock.p();
@@ -2895,6 +2981,7 @@ void ptp_never_corrects_by_an_exchange_the_host_held() {
 // What the master's side of the PTP sees, and what it sends.
 struct Synthetic_Master {
     static std::vector<PTP<Synthetic_Master>::Frame> sent;
+    static std::vector<short> quads;
     static unsigned int posts;
 
     static long long now() {
@@ -2912,29 +2999,37 @@ struct Synthetic_Master {
     static const Ethernet::Address &address() {
         return MASTER_MAC;
     }
-    static int send_ptp(const void *data, unsigned int size) {
+    static const short QUAD_ANY = 0;
+    static short quadrant() {
+        return QUAD_ANY;
+    }
+    static int send_ptp(const void *data, unsigned int size, short quad) {
         PTP<Synthetic_Master>::Frame frame;
         std::memcpy(&frame, data, sizeof(frame));
         sent.push_back(frame);
+        quads.push_back(quad);
         return static_cast<int>(size);
     }
 };
 std::vector<PTP<Synthetic_Master>::Frame> Synthetic_Master::sent;
+std::vector<short> Synthetic_Master::quads;
 unsigned int Synthetic_Master::posts = 0;
 
-// The RSU: its clock is the reference, so its machine's agents may talk at once,
-// and it answers each request with the times the slave needs.
+// The central RSU: its clock is the reference, so its machine's agents may talk
+// at once, and it answers each request with the times the slave needs.
 void the_master_answers_and_never_waits() {
-    PTP<Synthetic_Master> master(true);
+    PTP<Synthetic_Master> master(PTP<Synthetic_Master>::MASTER);
     check(Synthetic_Master::posts == 1, "the master lets its agents through at once");
 
     PTP<Synthetic_Master>::Frame request = {};
     request.type = PTP<Synthetic_Master>::REQUEST;
     request.sequence = 9;
     request.t1 = 1000;
-    master.on_ptp(SLAVE_MAC, request, 5000000);
+    master.on_ptp(SLAVE_MAC, Synthetic_Master::QUAD_ANY, request, 5000000);
 
     check(Synthetic_Master::sent.size() == 1, "it answers the request");
+    check(Synthetic_Master::quads.front() == Synthetic_Master::QUAD_ANY,
+          "on no quadrant, since it is in none");
     const PTP<Synthetic_Master>::Frame &reply = Synthetic_Master::sent.front();
     check(reply.type == PTP<Synthetic_Master>::REPLY && reply.sequence == 9 &&
                   std::memcmp(reply.target, SLAVE_MAC.bytes(), Ethernet::ADDRESS_SIZE) == 0,
@@ -3062,6 +3157,7 @@ int main() {
     an_address_reaches_exactly_what_it_names();
     the_gateway_keeps_local_frames_in_and_carries_the_rest();
     the_gateway_drains_a_burst_behind_one_notification();
+    the_gateway_only_hears_its_own_quadrant();
     a_vehicle_talks_inside_and_out_through_its_gateway();
 
     if (failures != 0) {

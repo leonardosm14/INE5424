@@ -12,11 +12,16 @@
  * The vehicle drives straight toward a random destination at a random speed.
  * On arrival it sets off from there toward a new one. Every process of the VM
  * opens the same device, so they all read one position.
+ *
+ * Loaded with quadrant=N (1 to 4), the vehicle stays where it is instead of
+ * driving: that is how an RSU, which never moves, and a reproducible test
+ * place a machine.
  */
 
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/random.h>
 #include <linux/timekeeping.h>
@@ -27,6 +32,10 @@
 #define GRID 50
 #define QUADRANT_SIZE 25
 #define MAX_SPEED 5
+
+static short kernell_gps_fixed;
+module_param_named(quadrant, kernell_gps_fixed, short, 0444);
+MODULE_PARM_DESC(quadrant, "stay in this quadrant (1 to 4) instead of driving");
 
 static DEFINE_MUTEX(kernell_gps_lock);
 static bool kernell_gps_started;
@@ -73,6 +82,9 @@ static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long
 
 	if (cmd != KERNELL_GPS_GET)
 		return -ENOTTY;
+
+	if (kernell_gps_fixed >= 1 && kernell_gps_fixed <= 4)
+		return put_user(kernell_gps_fixed, (short __user *)arg);
 
 	mutex_lock(&kernell_gps_lock);
 	if (!kernell_gps_started)

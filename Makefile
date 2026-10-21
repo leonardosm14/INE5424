@@ -17,9 +17,12 @@ APP := $(BUILD)/vehicle
 MODULE_NAMES := kernell_clock kernell_gps
 MODULES := $(patsubst %,$(BUILD)/kernel/%.ko,$(MODULE_NAMES))
 CLOCK_MODULE := $(BUILD)/kernel/kernell_clock.ko
+GPS_MODULE := $(BUILD)/kernel/kernell_gps.ko
 IMAGE := $(BUILD)/initramfs.cpio
 CLOCK_TEST := $(BUILD)/clock-test
 CLOCK_IMAGE := $(BUILD)/clock.cpio
+GPS_TEST := $(BUILD)/gps-test
+GPS_IMAGE := $(BUILD)/gps.cpio
 UNIT_TESTS := $(BUILD)/unit-tests
 ANALYZER := $(BUILD)/analyze-capture
 
@@ -43,12 +46,14 @@ all: test
 
 # The evaluation path in order, stopping at the first failure: the checks that
 # need no network and no kernel source run first, then
-# the clock driver inside one VM, then five vehicles and the RSU talking over
+# the clock driver inside one VM, then the GPS driver inside two, then five
+# vehicles and the RSUs talking over
 # the virtual network, then the numbers worked out from what that run left.
 test: $(UNIT_TESTS) $(ANALYZER)
 	./$(UNIT_TESTS)
-	$(MAKE) $(CLOCK_IMAGE) $(IMAGE)
+	$(MAKE) $(CLOCK_IMAGE) $(GPS_IMAGE) $(IMAGE)
 	./tests/run-clock.sh $(CLOCK_IMAGE)
+	./tests/run-gps.sh $(GPS_IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
 	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/report.txt
 
@@ -118,6 +123,13 @@ $(CLOCK_TEST): tests/clock-test.cpp lib/include/clock.h kernel/kernell_clock.h
 
 $(CLOCK_IMAGE): $(CLOCK_TEST) $(CLOCK_MODULE) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
 	./scripts/pack-vm-image.sh $(CLOCK_TEST) $@ $(CLOCK_MODULE)
+
+$(GPS_TEST): tests/gps-test.cpp lib/include/gps.h kernel/kernell_gps.h
+	mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -static $< -o $@
+
+$(GPS_IMAGE): $(GPS_TEST) $(GPS_MODULE) vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
+	./scripts/pack-vm-image.sh $(GPS_TEST) $@ $(GPS_MODULE)
 
 $(UNIT_TESTS): tests/unit-tests.cpp $(HEADERS)
 	mkdir -p $(BUILD)

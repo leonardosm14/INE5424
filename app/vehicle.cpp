@@ -41,9 +41,13 @@ const Assembly ASSEMBLY[] = {&assemble<Sensor>, &assemble<Powertrain>, &assemble
 
 constexpr unsigned int COMPONENTS = sizeof(ASSEMBLY) / sizeof(*ASSEMBLY);
 
-// The machine the fleet test boots as the RSU: the last id the starter's
-// launcher accepts, so it never collides with a vehicle.
-constexpr unsigned int RSU_ID = 254;
+// The machines the fleet test boots as RSUs, one per quadrant: the ids from
+// the starter's launcher that never collide with a vehicle. Which quadrant a
+// machine is in is the GPS's to say, and an RSU is told at boot.
+constexpr unsigned int RSU_FIRST_ID = 250;
+constexpr unsigned int RSU_COUNT = 4;
+// The central RSU, in no quadrant, which the four RSUs take their time from.
+constexpr unsigned int CENTRAL_ID = 254;
 
 // The vehicle is the machine, so when it finishes the machine goes down. That
 // is what lets the fleet test wait on the QEMU processes instead of scraping
@@ -105,14 +109,18 @@ int Vehicle::run() {
     // The RCU hears everything broadcast, so it reads until the very end:
     // a queue nobody drains would keep the buffers the bridging needs.
     std::uint32_t heard = 0;
+    unsigned int foreign = 0;
     std::thread listener;
     if (rcu) {
         Endpoint *endpoint = rcu.get();
-        listener = std::thread([endpoint, &heard] {
+        listener = std::thread([endpoint, &heard, &foreign] {
             Message message;
             while (endpoint->receive(&message)) {
                 if (message.size() < sizeof(Payload)) {
                     continue;
+                }
+                if (message.origin().quad != endpoint->quadrant()) {
+                    ++foreign;
                 }
                 Payload data;
                 std::memcpy(&data, message.data(), sizeof(data));
@@ -138,12 +146,25 @@ int Vehicle::run() {
     if (rcu) {
         rcu->stop();
         listener.join();  // nothing else touches `heard`, so it is final after this
+        short quadrant = rcu->quadrant();
         rcu.reset();
+        char who[128];
+        unsigned int length = 0;
         unsigned int peers = 0;
         for (unsigned int bit = 0; bit < 32; ++bit) {
-            peers += (heard >> bit) & 1u;
+            if ((heard & (1u << bit)) == 0) {
+                continue;
+            }
+            ++peers;
+            int written = std::snprintf(who + length, sizeof(who) - length, "%s%u",
+                                        length == 0 ? "" : ",", bit);
+            if (written > 0 && static_cast<unsigned int>(written) < sizeof(who) - length) {
+                length += static_cast<unsigned int>(written);
+            }
         }
-        std::printf("VEHICLE vm=%u peers=%u\n", _id, peers);
+        who[length] = '\0';
+        std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u who=%s\n", _id, quadrant, peers,
+                    foreign, who);
     }
 
     return failures == 0 ? 0 : 1;
@@ -182,18 +203,46 @@ int Vehicle::run_component(unsigned int index) {
 
 namespace {
 
-// The roadside unit: a fixed point by the road, and the machine every vehicle
-// takes its time from. It runs until the fleet test stops its machine.
+// The roadside unit: fixed in one quadrant, and the machine every vehicle in it
+// takes its time from. It runs until the fleet test stops its machine, and says
+// which vehicle it hears the first time it hears it, so the log is complete
+// whenever it is cut.
 int run_rsu() {
     try {
         Endpoint rsu(channel(), local(PORT_RSU));
-        std::printf("RSU ready\n");
+        std::printf("RSU ready quad=%d\n", rsu.quadrant());
+        std::uint32_t heard = 0;
         Message message;
         while (rsu.receive(&message)) {
+            if (message.size() < sizeof(Payload)) {
+                continue;
+            }
+            Payload data;
+            std::memcpy(&data, message.data(), sizeof(data));
+            if (data.vehicle < 32 && (heard & (1u << data.vehicle)) == 0) {
+                heard |= 1u << data.vehicle;
+                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.quadrant(), data.vehicle);
+            }
         }
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "rsu: %s\n", error.what());
+        return 1;
+    }
+}
+
+// The central RSU hears only what is stamped for no quadrant, which is nothing
+// an application sends. It is there for its clock.
+int run_central() {
+    try {
+        Endpoint central(channel(), local(PORT_CENTRAL));
+        std::printf("RSU ready central\n");
+        Message message;
+        while (central.receive(&message)) {
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "central rsu: %s\n", error.what());
         return 1;
     }
 }
@@ -208,7 +257,11 @@ int main() {
         std::fprintf(stderr, "SO2_VM_ID is not set; /init exports it from so2.vm_id\n");
         return 1;
     }
-    if (static_cast<unsigned int>(std::atoi(id)) == RSU_ID) {
+    unsigned int machine = static_cast<unsigned int>(std::atoi(id));
+    if (machine == CENTRAL_ID) {
+        return run_central();
+    }
+    if (machine >= RSU_FIRST_ID && machine < RSU_FIRST_ID + RSU_COUNT) {
         return run_rsu();
     }
 

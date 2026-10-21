@@ -150,6 +150,10 @@ class NIC : public Ethernet,
         Engine::adjust_clock(delta);
     }
 
+    short quadrant() {
+        return Engine::quadrant();
+    }
+
     void wait_synchronized() {
         Engine::wait_synchronized();
     }

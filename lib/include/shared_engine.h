@@ -16,6 +16,7 @@
 
 #include "lib/include/clock.h"
 #include "lib/include/ethernet.h"
+#include "lib/include/gps.h"
 #include "lib/include/local_bus.h"
 #include "lib/include/utils/traits.h"
 
@@ -62,6 +63,12 @@ class Shared_Engine {
 
     void adjust_clock(long long delta) {
         Clock::adjust(delta);
+    }
+
+    // The vehicle's position, in the kernel like the clock: every process of the
+    // VM reads the same one.
+    short quadrant() {
+        return GPS::quadrant();
     }
 
     void wait_synchronized() {
