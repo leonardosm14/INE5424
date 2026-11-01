@@ -13,15 +13,18 @@
 #include <stdexcept>
 
 #include "kernel/kernell_gps.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/traits.h"
 
 class GPS {
  public:
-    // 1 to 4, the quadrant the vehicle is in right now.
-    static short quadrant() {
-        short value = 0;
-        ioctl(device(), KERNELL_GPS_GET, &value);
-        return value;
+    // Where the vehicle is right now. The quadrant is the position's to say.
+    static Position position() {
+        kernell_gps_position value = {};
+        if (ioctl(device(), KERNELL_GPS_GET, &value) != 0) {
+            throw std::runtime_error("the gps driver did not answer a position");
+        }
+        return Position(value.x, value.y);
     }
 
  private:
@@ -32,8 +35,9 @@ class GPS {
     }
 
     // A machine that does not drive, an RSU, is told its quadrant on the kernel
-    // command line, and the driver is loaded with it. Left out, the driver
-    // moves the vehicle on its own.
+    // command line, and a vehicle that has to follow a known route is told the
+    // route, so a test knows when it changes quadrant. The driver is loaded
+    // with whichever it is told. Left out, the driver moves the vehicle on its own.
     static void parameters(char *into, unsigned int size) {
         into[0] = '\0';
         std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
@@ -44,6 +48,19 @@ class GPS {
         std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
         std::fclose(cmdline);
         text[length] = '\0';
+
+        const char *route_key = "so2.route=";
+        const char *route = std::strstr(text, route_key);
+        if (route != nullptr) {
+            route += std::strlen(route_key);
+            // Only digits and commas reach the module loader, nothing it would
+            // read as another parameter.
+            std::size_t span = std::strspn(route, "0123456789,");
+            if (span > 0 && span < 40) {
+                std::snprintf(into, size, "route=%.*s", static_cast<int>(span), route);
+            }
+            return;
+        }
 
         const char *key = "so2.quadrant=";
         const char *found = std::strstr(text, key);
@@ -68,7 +85,7 @@ class GPS {
         if (module < 0) {
             throw std::runtime_error("the gps driver is neither loaded nor in the image");
         }
-        char arguments[32];
+        char arguments[64];
         parameters(arguments, sizeof(arguments));
         long loaded = syscall(SYS_finit_module, module, arguments, 0);
         int error = errno;
