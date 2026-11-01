@@ -20,6 +20,8 @@
 #include "lib/include/nic.h"
 #include "lib/include/protocol.h"
 #include "lib/include/shared_engine.h"
+#include "lib/include/smart_data.h"
+#include "lib/include/teds.h"
 
 // NIC and Protocol have protected constructors, so a stack is built by
 // specialising them rather than by instantiating them directly. This is the
@@ -48,6 +50,7 @@ class Channel : public Protocol<Network_Interface, External_Interface> {
 };
 
 typedef Communicator<Channel> Endpoint;
+typedef Smart_Data<Channel> Smart;
 typedef Channel::Address Address;
 typedef Channel::Port Port;
 

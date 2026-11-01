@@ -160,11 +160,6 @@ class PTP {
         long long offset = ((reply.t2 - reply.t1) + (reply.t3 - t4)) / 2;
         long long delay = ((t4 - reply.t1) - (reply.t3 - reply.t2)) / 2;
 
-        bool synchronized_now = false;
-        unsigned int samples = 0;
-        long long mean_delay = 0;
-        long long period = 0;
-        long long at = 0;
         switch (_state) {
             case CALIBRATING: {
                 correct(offset);
@@ -186,11 +181,10 @@ class PTP {
                     _period_ns = elapsed < MAX_PERIOD_NS ? elapsed : MAX_PERIOD_NS;
                     correct(offset);
                     _state = SYNCHRONIZED;
-                    synchronized_now = true;
-                    samples = _samples;
-                    mean_delay = _mean_delay;
-                    period = _period_ns;
-                    at = Channel::now();
+                    _master = master.bytes()[Ethernet::ADDRESS_SIZE - 1];
+                    // The driver holds after a backward correction until the
+                    // kernel's time catches up; the gate opens once it does.
+                    _opens_at = Channel::now();
                 }
                 break;
             }
@@ -209,19 +203,38 @@ class PTP {
                 break;
         }
         _lock.v();
+        open_gate();
+    }
 
-        if (synchronized_now) {
-            // A reading of the vehicle's clock right after it was synchronised.
-            // The driver never hands out the same time twice nor goes back, so
-            // every frame stamped before this reading carries a smaller time and
-            // every one after it a larger: the capture analysis checks the
-            // vehicle's first application frame against it.
-            std::printf("PTP vm=%u synchronized samples=%u delay_ns=%lld period_ms=%lld at_ns=%lld "
-                        "master=%u\n",
-                        self(), samples, mean_delay, period / 1000000, at,
-                        master.bytes()[Ethernet::ADDRESS_SIZE - 1]);
-            Channel::synchronized();
+    // How long, in ms, until the driver stops holding; 0 once the gate is open.
+    unsigned int open_gate() {
+        _lock.p();
+        if (_opens_at == 0) {
+            _lock.v();
+            return 0;
         }
+        long long held = _opens_at - (Channel::kernel_time() + _applied);
+        if (held > 0) {
+            _lock.v();
+            return static_cast<unsigned int>(held / 1000000) + 1;
+        }
+        _opens_at = 0;
+        unsigned int samples = _samples;
+        long long mean_delay = _mean_delay;
+        long long period = _period_ns;
+        unsigned int master = _master;
+        _lock.v();
+
+        // A reading of the vehicle's clock right after it was synchronised.
+        // The driver never hands out the same time twice nor goes back, so
+        // every frame stamped before this reading carries a smaller time and
+        // every one after it a larger: the capture analysis checks the
+        // vehicle's first application frame against it.
+        std::printf("PTP vm=%u synchronized samples=%u delay_ns=%lld period_ms=%lld at_ns=%lld "
+                    "master=%u\n",
+                    self(), samples, mean_delay, period / 1000000, Channel::now(), master);
+        Channel::synchronized();
+        return 0;
     }
 
     void ask_loop() {
@@ -250,6 +263,10 @@ class PTP {
             _lock.v();
 
             Channel::send_ptp(&request, sizeof(request), asking_position());
+            unsigned int held = open_gate();
+            if (held > 0 && held < wait) {
+                wait = held;
+            }
             if (_wake.timed_p(wait)) {
                 return;  // the destructor posted
             }
@@ -295,6 +312,9 @@ class PTP {
 
     State _state;
     bool _running;
+    // The driver's time when the gate is to open, 0 when it is not waiting.
+    long long _opens_at = 0;
+    unsigned int _master = 0;
     unsigned int _sequence;
     unsigned int _pending;
     unsigned int _samples;

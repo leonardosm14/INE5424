@@ -3,9 +3,9 @@
  * INE5424
  *
  * A component of a vehicle: sensor, powertrain, ECU, actuator or fusor, each a
- * POSIX process with its own end-point. They all publish a reading on a period,
- * to everyone. The ECU also answers its own vehicle's sensor, addressed to it
- * alone, so the answer never leaves the vehicle.
+ * POSIX process with its own end-point. Each produces one TEDS type, answering
+ * whoever is interested in it, and is itself interested in all five, so it
+ * hears every component that shares its quadrant.
  *
  * Copyright (c) 2026. All rights reserved.
  */
@@ -13,18 +13,13 @@
 #ifndef APP_COMPONENT_H_
 #define APP_COMPONENT_H_
 
-#include <time.h>
-
 #include <cstdint>
 #include <random>
 #include <vector>
 
 #include "lib/include/stack.h"
 
-// One port per role, the same number on every vehicle. It is the key an
-// end-point registers under and the sender's identity in the header, and the
-// uniform numbering is what lets an answer be addressed to a sender straight
-// from the origin of its message.
+// One port per role, the same number on every vehicle.
 enum Role : Port {
     ROLE_SENSOR = 1,
     ROLE_POWERTRAIN = 2,
@@ -33,78 +28,46 @@ enum Role : Port {
     ROLE_FUSOR = 5
 };
 
-// The payload of M = {origin, timestamp, payload}: opaque bytes to the library.
-// The vehicle and port in it are the test's own record of who sent a reading,
-// never used to decide anything: the fleet checks them against the origin the
-// library delivers, and the capture analysis against the Ethernet source.
-// Multibyte fields are in network order.
-struct Payload {
-    std::uint8_t kind;
-    std::uint8_t vehicle;
-    std::uint16_t port;
-    std::uint32_t seq;
-    std::int32_t value;
-} __attribute__((packed));
-
-// This one is a plain aggregate, unlike the library's frame layouts, so packed
-// really does apply. The assertion is what proves it did.
-static_assert(sizeof(Payload) == 12, "the payload goes to the wire without padding");
-
-enum Kind : std::uint8_t { KIND_DATA = 1, KIND_REPLY = 2, KIND_HELLO = 3 };
-
-// Room for a reading from every component of every vehicle in the fleet.
 const unsigned int MAX_VEHICLES = 16;
 const unsigned int MAX_ROLES = ROLE_FUSOR + 1;
 
-// One reading, and one announcement, per second.
-const long PERIOD_NS = 1000L * 1000 * 1000;
+// The type each role produces, by port. The fleet checks a response's type
+// against the port it came from.
+const std::uint32_t TYPE_OF[MAX_ROLES] = {0, TEDS::TEMPERATURE, TEDS::ANGULAR_VELOCITY,
+                                         TEDS::VOLTAGE, TEDS::PRESSURE, TEDS::DISTANCE};
 
-// An absolute deadline does not drift the way sleeping for an interval does,
-// and a signal costs it nothing, which matters in the vehicle's process, where
-// the gateway catches SIGIO on every frame from the wire: the deadline is
-// unchanged on the way back in, and that is what the EINTR loop in wait_until()
-// counts on. Both periodic agents use these.
-void advance(timespec *deadline, long nanoseconds);
-void wait_until(const timespec &deadline);
+// The launcher gives vehicle N the address 02:00:00:00:00:N.
+inline unsigned int vehicle_of(const Message &message) {
+    return message.origin().paddr.bytes()[Ethernet::ADDRESS_SIZE - 1];
+}
 
 class Component {
  public:
-    Component(const char *role, Role port, unsigned int vehicle);
+    Component(const char *role, Role port, unsigned int vehicle, std::uint32_t period_us);
     virtual ~Component() {
     }
 
-    // Publishes `messages` readings while answering whatever shows up, then
-    // reports what it heard and leaves.
-    void run(unsigned int messages);
+    // Produces and listens for `seconds`, then reports what it heard.
+    void run(unsigned int seconds);
 
  protected:
     virtual std::int32_t produce() = 0;
 
-    // What this role does with a message it hears. Most only listen; the ones
-    // that answer or time an answer override this.
-    virtual void react(const Message &, const Payload &) {
+    virtual void react(const Smart::Reading &) {
     }
 
-    // Printed after the run, never during it, so it costs the measurement
-    // nothing.
+    // Printed after the run, so it costs the measurement nothing.
     virtual void report_latency() const {
     }
 
-    // To everyone unless `to` names someone.
-    bool send(const Payload &payload, const Message::Destination *to = nullptr);
-
-    // How long ago the message was produced, on the clock it was stamped with.
-    long long age(const Message &message) const {
-        return _endpoint.now() - message.timestamp();
+    long long age(const Smart::Reading &reading) const {
+        return _smart.now() - reading.message.timestamp();
     }
 
-    bool own(const Message &message) const {
-        return message.origin().paddr == _address.paddr();
+    bool own(const Smart::Reading &reading) const {
+        return reading.message.origin().paddr == _address.paddr();
     }
 
-    Role port() const {
-        return _port;
-    }
     unsigned int vehicle() const {
         return _vehicle;
     }
@@ -114,46 +77,42 @@ class Component {
     }
 
  private:
-    void publish(unsigned int messages);
     void serve();
-    void report() const;
+    void report();
 
-    // What was heard from one other component. The span of sequence numbers
-    // sits next to the count because a late start and a lost reading look alike
-    // in a total: booting late moves `first`, a loss leaves a hole.
+    // The span between arrivals sits next to the count because booting late
+    // only shortens the count, while a lost response leaves a long interval.
     struct Source {
-        std::uint32_t first;
-        std::uint32_t last;
-        std::uint16_t count;
+        unsigned int count;
+        long long first;
+        long long last;
     };
 
     const char *_role;
     Role _port;
     unsigned int _vehicle;
+    std::uint32_t _period;
     std::mt19937 _random;
     Address _address;
-    Endpoint _endpoint;
-    unsigned int _sent;
+    Smart _smart;
     unsigned int _received;
-    // Messages whose origin, as the library delivered it, names a different
-    // port than the one the sender wrote in the payload. The fleet fails unless
-    // this ends at zero: it is how M = {origin, payload} gets checked end to end.
+    // Responses whose type is not the one their origin's port produces.
     unsigned int _wrong_origin;
-    // Messages delivered from a quadrant other than this machine's. The library
-    // drops them at the gateway, so the fleet fails unless this ends at zero.
+    // Responses from a quadrant other than this machine's.
     unsigned int _foreign;
-    // Where the vehicle was when this component first published.
+    // Intervals between two responses of one source longer than the period
+    // asked for allows: a response lost on the way.
+    unsigned int _late;
     Position _start;
     std::uint32_t _peers;
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };
 
-// The sensor times how old messages are when they arrive, from the timestamp the
-// library stamped them with: its own ECU's answers, on the clock they share, and
-// the other vehicles' sensor readings, on clocks the PTP synchronises.
+// The sensor times how old responses are when they arrive: its own ECU's,
+// through shared memory, and the other vehicles' sensors', across the network.
 class Sensor : public Component {
  public:
-    explicit Sensor(unsigned int vehicle) : Component("sensor", ROLE_SENSOR, vehicle) {
+    explicit Sensor(unsigned int vehicle) : Component("sensor", ROLE_SENSOR, vehicle, 500000) {
     }
 
  protected:
@@ -161,22 +120,25 @@ class Sensor : public Component {
         return random(-40, 120);  // celsius
     }
 
-    void react(const Message &message, const Payload &data) override;
+    void react(const Smart::Reading &reading) override;
     void report_latency() const override;
 
  private:
     struct Sample {
         bool inside;
-        std::uint32_t seq;
+        unsigned int seq;
         long long nanoseconds;
     };
 
     std::vector<Sample> _samples;
+    unsigned int _from_ecu = 0;
+    unsigned int _from_sensors[MAX_VEHICLES] = {};
 };
 
 class Powertrain : public Component {
  public:
-    explicit Powertrain(unsigned int vehicle) : Component("powertrain", ROLE_POWERTRAIN, vehicle) {
+    explicit Powertrain(unsigned int vehicle)
+            : Component("powertrain", ROLE_POWERTRAIN, vehicle, 1000000) {
     }
 
  protected:
@@ -185,40 +147,36 @@ class Powertrain : public Component {
     }
 };
 
-// The ECU answers its own vehicle's sensor readings, addressed to the sensor that
-// sent each one, so the answer stays in shared memory.
 class ECU : public Component {
  public:
-    explicit ECU(unsigned int vehicle) : Component("ecu", ROLE_ECU, vehicle) {
+    explicit ECU(unsigned int vehicle) : Component("ecu", ROLE_ECU, vehicle, 1000000) {
     }
 
  protected:
     std::int32_t produce() override {
-        return random(0, 100);  // load percentage
+        return random(11000, 14500);  // battery, mV
     }
-
-    void react(const Message &message, const Payload &data) override;
 };
 
 class Actuator : public Component {
  public:
-    explicit Actuator(unsigned int vehicle) : Component("actuator", ROLE_ACTUATOR, vehicle) {
+    explicit Actuator(unsigned int vehicle) : Component("actuator", ROLE_ACTUATOR, vehicle, 1000000) {
     }
 
  protected:
     std::int32_t produce() override {
-        return random(-45, 45);  // steering degrees
+        return random(0, 9000);  // brake pressure, kPa
     }
 };
 
 class Fusor : public Component {
  public:
-    explicit Fusor(unsigned int vehicle) : Component("fusor", ROLE_FUSOR, vehicle) {
+    explicit Fusor(unsigned int vehicle) : Component("fusor", ROLE_FUSOR, vehicle, 1000000) {
     }
 
  protected:
     std::int32_t produce() override {
-        return random(0, 1000);  // distance to the nearest obstacle, in cm
+        return random(0, 1000);  // distance to the nearest obstacle, cm
     }
 };
 

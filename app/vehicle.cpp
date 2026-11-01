@@ -11,9 +11,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <arpa/inet.h>
-#include <time.h>
-
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,10 +22,11 @@
 
 namespace {
 
-// How many readings each component publishes before reporting and leaving.
-// Five components on five vehicles gives a few hundred request/response pairs,
-// enough to throw away the warm-up and still have something to measure.
-constexpr unsigned int MESSAGES = 20;
+// How long each component produces and listens, once its clock is synchronised.
+constexpr unsigned int SECONDS = 20;
+
+// What the RCUs and the RSUs ask each other for.
+constexpr std::uint32_t RCU_PERIOD_US = 1000000;
 
 typedef std::unique_ptr<Component> (*Assembly)(unsigned int);
 
@@ -65,6 +65,32 @@ bool booted_as_vehicle() {
     return std::strstr(parameters, "so2.vm_id=") != nullptr;
 }
 
+// The vehicle's speed, from how far the GPS moved it since the last reading.
+class Speedometer {
+ public:
+    void reset(const Position &here) {
+        _last = here;
+        _at = std::chrono::steady_clock::now();
+    }
+
+    // Millimetres per second.
+    std::int32_t read(const Position &here) {
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        double seconds = std::chrono::duration<double>(now - _at).count();
+        double metres = std::hypot(here.x() - _last.x(), here.y() - _last.y());
+        _last = here;
+        _at = now;
+        if (seconds <= 0) {
+            return 0;
+        }
+        return static_cast<std::int32_t>(metres * 1000 / seconds);
+    }
+
+ private:
+    Position _last;
+    std::chrono::steady_clock::time_point _at;
+};
+
 }  // namespace
 
 int Vehicle::run() {
@@ -94,10 +120,10 @@ int Vehicle::run() {
     // starts threads; fork() would copy the socket into every child but none of
     // the threads. The components meanwhile wait in their own end-points for
     // this one to synchronise the vehicle's clock.
-    std::unique_ptr<Endpoint> rcu;
+    std::unique_ptr<Smart> rcu;
     if (complete) {
         try {
-            rcu.reset(new Endpoint(channel(), local(PORT_RCU)));
+            rcu.reset(new Smart(channel(), local(PORT_RCU)));
         } catch (const std::exception &error) {
             // The components then wait for a clock that never comes, and the
             // fleet's timeout ends the run; this line says why.
@@ -106,30 +132,33 @@ int Vehicle::run() {
         }
     }
 
-    // The RCU hears everything broadcast, so it reads until the very end:
-    // a queue nobody drains would keep the buffers the bridging needs.
+    // The RCU produces the vehicle's speed and wants the other vehicles'. It
+    // reads until the very end: a queue nobody drains would keep the buffers
+    // the bridging needs, and reading is also how it takes in interests.
     std::uint32_t heard = 0;
     unsigned int foreign = 0;
     std::thread listener;
+    Speedometer speedometer;
     if (rcu) {
-        Endpoint *endpoint = rcu.get();
-        listener = std::thread([endpoint, &heard, &foreign] {
-            Message message;
-            while (endpoint->receive(&message)) {
-                if (message.size() < sizeof(Payload)) {
-                    continue;
-                }
-                if (message.origin().position.quadrant() != endpoint->position().quadrant()) {
+        Smart *agent = rcu.get();
+        speedometer.reset(agent->position());
+        agent->produce(TEDS::VELOCITY, [agent, &speedometer] {
+            return speedometer.read(agent->position());
+        });
+        agent->subscribe(TEDS::VELOCITY, RCU_PERIOD_US);
+        listener = std::thread([agent, &heard, &foreign] {
+            Smart::Reading reading;
+            while (agent->receive(&reading)) {
+                if (reading.message.origin().position.quadrant() !=
+                    agent->position().quadrant()) {
                     ++foreign;
                 }
-                Payload data;
-                std::memcpy(&data, message.data(), sizeof(data));
-                if (data.kind == KIND_HELLO && data.vehicle < 32) {
-                    heard |= 1u << data.vehicle;
+                unsigned int vehicle = vehicle_of(reading.message);
+                if (vehicle < 32) {
+                    heard |= 1u << vehicle;
                 }
             }
         });
-        announce(endpoint);
     }
 
     // Wait for the components already started even if a later step failed,
@@ -170,30 +199,10 @@ int Vehicle::run() {
     return failures == 0 ? 0 : 1;
 }
 
-// Over the same API the components use: same Endpoint, same Message, to
-// everyone. Like any other agent, it names no layer below its own end-point.
-void Vehicle::announce(Endpoint *endpoint) {
-    timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    for (unsigned int seq = 0; seq < _messages; ++seq) {
-        Payload hello = {};
-        hello.kind = KIND_HELLO;
-        hello.vehicle = static_cast<std::uint8_t>(_id);
-        hello.port = htons(PORT_RCU);
-        hello.seq = htonl(seq);
-
-        Message message(&hello, sizeof(hello));
-        endpoint->send(&message);
-
-        advance(&deadline, PERIOD_NS);
-        wait_until(deadline);
-    }
-}
-
 int Vehicle::run_component(unsigned int index) {
     try {
         std::unique_ptr<Component> component = ASSEMBLY[index](_id);
-        component->run(_messages);
+        component->run(_seconds);
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "vm%u component %u: %s\n", _id, index, error.what());
@@ -204,25 +213,21 @@ int Vehicle::run_component(unsigned int index) {
 namespace {
 
 // The roadside unit: fixed in one quadrant, and the machine every vehicle in it
-// takes its time from. It runs until the fleet test stops its machine, and says
-// which vehicle it hears the first time it hears it, so the log is complete
-// whenever it is cut.
+// takes its time from. It wants the speed of the vehicles around it, runs until
+// the fleet test stops its machine, and says which vehicle it hears the first
+// time it hears it, so the log is complete whenever it is cut.
 int run_rsu() {
     try {
-        Endpoint rsu(channel(), local(PORT_RSU));
+        Smart rsu(channel(), local(PORT_RSU));
         std::printf("RSU ready quad=%d\n", rsu.position().quadrant());
+        rsu.subscribe(TEDS::VELOCITY, RCU_PERIOD_US);
         std::uint32_t heard = 0;
-        Message message;
-        while (rsu.receive(&message)) {
-            if (message.size() < sizeof(Payload)) {
-                continue;
-            }
-            Payload data;
-            std::memcpy(&data, message.data(), sizeof(data));
-            if (data.vehicle < 32 && (heard & (1u << data.vehicle)) == 0) {
-                heard |= 1u << data.vehicle;
-                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.position().quadrant(),
-                            data.vehicle);
+        Smart::Reading reading;
+        while (rsu.receive(&reading)) {
+            unsigned int vehicle = vehicle_of(reading.message);
+            if (vehicle < 32 && (heard & (1u << vehicle)) == 0) {
+                heard |= 1u << vehicle;
+                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.position().quadrant(), vehicle);
             }
         }
         return 0;
@@ -266,7 +271,7 @@ int main() {
         return run_rsu();
     }
 
-    Vehicle vehicle(static_cast<unsigned int>(std::atoi(id)), MESSAGES);
+    Vehicle vehicle(static_cast<unsigned int>(std::atoi(id)), SECONDS);
     int result = vehicle.run();
 
     if (booted_as_vehicle()) {

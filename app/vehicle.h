@@ -22,7 +22,7 @@
 
 class Vehicle {
  public:
-    Vehicle(unsigned int id, unsigned int messages) : _id(id), _messages(messages) {
+    Vehicle(unsigned int id, unsigned int seconds) : _id(id), _seconds(seconds) {
     }
 
     int run();
@@ -30,11 +30,8 @@ class Vehicle {
  private:
     int run_component(unsigned int index);
 
-    // Announces this vehicle to the others while its components run.
-    void announce(Endpoint *endpoint);
-
     unsigned int _id;
-    unsigned int _messages;
+    unsigned int _seconds;
 };
 
 #endif  // APP_VEHICLE_H_
