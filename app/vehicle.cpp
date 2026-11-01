@@ -119,7 +119,7 @@ int Vehicle::run() {
                 if (message.size() < sizeof(Payload)) {
                     continue;
                 }
-                if (message.origin().quad != endpoint->quadrant()) {
+                if (message.origin().position.quadrant() != endpoint->position().quadrant()) {
                     ++foreign;
                 }
                 Payload data;
@@ -146,7 +146,7 @@ int Vehicle::run() {
     if (rcu) {
         rcu->stop();
         listener.join();  // nothing else touches `heard`, so it is final after this
-        short quadrant = rcu->quadrant();
+        short quadrant = rcu->position().quadrant();
         rcu.reset();
         char who[128];
         unsigned int length = 0;
@@ -210,7 +210,7 @@ namespace {
 int run_rsu() {
     try {
         Endpoint rsu(channel(), local(PORT_RSU));
-        std::printf("RSU ready quad=%d\n", rsu.quadrant());
+        std::printf("RSU ready quad=%d\n", rsu.position().quadrant());
         std::uint32_t heard = 0;
         Message message;
         while (rsu.receive(&message)) {
@@ -221,7 +221,8 @@ int run_rsu() {
             std::memcpy(&data, message.data(), sizeof(data));
             if (data.vehicle < 32 && (heard & (1u << data.vehicle)) == 0) {
                 heard |= 1u << data.vehicle;
-                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.quadrant(), data.vehicle);
+                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.position().quadrant(),
+                            data.vehicle);
             }
         }
         return 0;

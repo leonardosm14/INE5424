@@ -142,6 +142,8 @@ class Component {
     // Messages delivered from a quadrant other than this machine's. The library
     // drops them at the gateway, so the fleet fails unless this ends at zero.
     unsigned int _foreign;
+    // Where the vehicle was when this component first published.
+    Position _start;
     std::uint32_t _peers;
     Source _heard[MAX_VEHICLES][MAX_ROLES];
 };

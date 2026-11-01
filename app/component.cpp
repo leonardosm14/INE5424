@@ -110,15 +110,19 @@ void Component::report() const {
         }
     }
 
-    std::printf("RESULT vm=%u port=%u role=%s quad=%d sent=%u received=%u sources=%u "
-                "scarcest=%u gaps=%u wrong_origin=%u foreign=%u peers=%s\n",
-                _vehicle, _port, _role, _endpoint.quadrant(), _sent, _received, sources, scarcest,
-                gaps, _wrong_origin, _foreign, peers);
+    Position pos = _endpoint.position();
+    std::printf("RESULT vm=%u port=%u role=%s quad=%d x=%d y=%d start_quad=%d start_x=%d "
+                "start_y=%d sent=%u received=%u sources=%u scarcest=%u gaps=%u wrong_origin=%u "
+                "foreign=%u peers=%s\n",
+                _vehicle, _port, _role, pos.quadrant(), pos.x(), pos.y(), _start.quadrant(),
+                _start.x(), _start.y(), _sent, _received, sources, scarcest, gaps, _wrong_origin,
+                _foreign, peers);
 }
 
 void Component::publish(unsigned int messages) {
     timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
+    _start = _endpoint.position();
 
     for (unsigned int seq = 0; seq < messages; ++seq) {
         Payload data = {};
@@ -153,7 +157,7 @@ void Component::serve() {
         if (message.origin().port != ntohs(data.port)) {
             ++_wrong_origin;
         }
-        if (message.origin().quad != _endpoint.quadrant()) {
+        if (message.origin().position.quadrant() != _endpoint.position().quadrant()) {
             ++_foreign;
         }
         if (data.vehicle < 32) {
