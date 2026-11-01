@@ -56,10 +56,11 @@ class Communicator final
         return Channel::now();
     }
 
-    // The quadrant this machine is in, the one a message must have been sent
+    // Where this machine is, the position every message it sends is stamped
+    // with, and the quadrant of which is the one a message must have been sent
     // from to get here.
-    short quadrant() const {
-        return Channel::quadrant();
+    Position position() const {
+        return Channel::position();
     }
 
     // Detaches first so nothing more is delivered here, then posts the semaphore
@@ -78,15 +79,16 @@ class Communicator final
         if (buf == nullptr) {
             return false;  // released by Concurrent_Observer::stop()
         }
-        // The sender and the origin timestamp come from the headers the frame
-        // already carries, and go into the message so it can be answered and
-        // placed in time: M = {origin, timestamp, payload}.
+        // The sender, the origin timestamp and the position come from the
+        // headers the frame already carries, and go into the message so it can
+        // be answered and placed in time and space:
+        // M = {origin, timestamp, payload}.
         Address from;
         long long timestamp = 0;
-        short quad = 0;
-        int size = _channel->receive(buf, &from, &timestamp, &quad, message->data(),
+        Position position;
+        int size = _channel->receive(buf, &from, &timestamp, &position, message->data(),
                                      Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port(), quad);
+        message->origin(from.paddr(), from.port(), position);
         message->timestamp(timestamp);
         message->size(size);
         return true;

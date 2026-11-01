@@ -4,7 +4,8 @@
  *
  * What the application hands to a Communicator and gets back from it. A message
  * is M = {origin, timestamp, payload}: the opaque payload the application fills,
- * plus the origin and the timestamp the library fills on reception, so the
+ * plus the origin, which includes the position the sender was at, and the
+ * timestamp, which the library fills on reception, so the
  * message can be answered and placed in time. Where it goes is the message's
  * too: the Communicator takes the destination from here.
  *
@@ -17,6 +18,7 @@
 #include <cstring>
 
 #include "lib/include/ethernet.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/traits.h"
 
 class Message {
@@ -28,8 +30,10 @@ class Message {
         Ethernet::Address paddr;
         unsigned short port;
     };
+    // Where the sender was when it sent, filled on reception like the rest of
+    // the origin.
     struct Origin : Destination {
-        short quad;
+        Position position;
     };
 
     static const unsigned int MAX_SIZE = Traits<Message>::MAX_SIZE;
@@ -57,10 +61,11 @@ class Message {
         return _origin;
     }
 
-    void origin(Ethernet::Address paddr, unsigned short port, short quad = 0) {
+    void origin(Ethernet::Address paddr, unsigned short port,
+                Position position = Position()) {
         _origin.paddr = paddr;
         _origin.port = port;
-        _origin.quad = quad;
+        _origin.position = position;
     }
 
     // The synchronised time the message was stamped with at its origin, in

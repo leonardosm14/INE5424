@@ -23,6 +23,7 @@
 #include "lib/include/buffer.h"
 #include "lib/include/ethernet.h"
 #include "lib/include/observer.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/statistics.h"
 #include "lib/include/utils/traits.h"
@@ -150,8 +151,8 @@ class NIC : public Ethernet,
         Engine::adjust_clock(delta);
     }
 
-    short quadrant() {
-        return Engine::quadrant();
+    Position position() {
+        return Engine::position();
     }
 
     void wait_synchronized() {

@@ -67,8 +67,8 @@ class Shared_Engine {
 
     // The vehicle's position, in the kernel like the clock: every process of the
     // VM reads the same one.
-    short quadrant() {
-        return GPS::quadrant();
+    Position position() {
+        return GPS::position();
     }
 
     void wait_synchronized() {

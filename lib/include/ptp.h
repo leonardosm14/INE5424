@@ -1,41 +1,6 @@
 /**
  * ptp.h
  * INE5424
- *
- * Simplified PTP (IEEE 1588), part of the Protocol: the Protocol of the process
- * holding the raw socket builds one, on a reserved port the Communicators never
- * see. A vehicle's gateway is a slave, and it is the slave that asks. It takes
- * its time from the RSU of the quadrant it is in, which is a relay: a slave of
- * the central RSU, the master, and the master of its own quadrant. The central
- * RSU is the one fixed point every clock in the fleet comes from, so a vehicle
- * that drives into another quadrant finds that quadrant's RSU already agreeing
- * with the one it left. A relay only answers once it is synchronised itself,
- * and only the vehicles of its quadrant: what it asks of the central RSU goes
- * out on no quadrant, and so does the answer. Four timestamps
- * give
- *
- *   offset = ((t2 - t1) + (t3 - t4)) / 2   master minus slave, added to the slave
- *   delay  = ((t4 - t1) - (t3 - t2)) / 2   one-way message time
- *
- * t1 and t3 are read just before the request and the reply go out, t2 and t4
- * as they arrive, on the kernel's time plus every correction this PTP has made:
- * the time the driver hands out, except that it does not hold still after a
- * backward correction, and an exchange timed on a clock held still measures
- * nothing. The master never corrects, so its time is the kernel's; a relay
- * answers on the kernel's time plus the corrections it made. The frame
- * carries them, and travels like any other as PTP = {origin, timestamp, ptp
- * frame}, the origin being the Ethernet source and the timestamp the header's.
- *
- * A slave goes through three states, once, while the library starts:
- *
- *   CALIBRATING      exchanges until the mean delay stops moving, correcting
- *   MEASURING_DRIFT  exchanges without correcting, until the clock has drifted
- *                    half the mean delay from the master, or MAX_PERIOD passed;
- *                    that time is the period
- *   SYNCHRONIZED     BURST exchanges every period, correcting by the fastest;
- *                    the vehicle's agents are let through to talk only from
- *                    here on
- *
  * Copyright (c) 2026. All rights reserved.
  */
 
@@ -50,6 +15,7 @@
 #include <vector>
 
 #include "lib/include/ethernet.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/semaphore.h"
 
 template <typename Channel>
@@ -133,11 +99,12 @@ class PTP {
     PTP &operator=(const PTP &) = delete;
 
     // On the receive thread, with the kernel's time when the frame reached
-    // this machine, and the quadrant the frame was stamped with.
-    void on_ptp(const Ethernet::Address &from, short quad, const Frame &frame, long long arrival) {
+    // this machine, and the position the frame was stamped with.
+    void on_ptp(const Ethernet::Address &from, const Position &sender, const Frame &frame,
+                long long arrival) {
         long long applied = 0;
         if (frame.type == REQUEST) {
-            if (serves(quad, &applied)) {
+            if (serves(sender, &applied)) {
                 Frame reply = {};
                 reply.type = REPLY;
                 std::memcpy(reply.target, from.bytes(), Ethernet::ADDRESS_SIZE);
@@ -145,11 +112,11 @@ class PTP {
                 reply.t1 = frame.t1;
                 reply.t2 = arrival + applied;
                 reply.t3 = Channel::kernel_time() + applied;
-                // The master is in no quadrant. A relay answers a vehicle on the
-                // quadrant they share.
-                short on = Channel::QUAD_ANY;
+                // The master is in no quadrant. A relay answers a vehicle from
+                // where it is, the quadrant they share.
+                Position on;
                 if (_role == RELAY) {
-                    on = Channel::quadrant();
+                    on = Channel::position();
                 }
                 Channel::send_ptp(&reply, sizeof(reply), on);
             }
@@ -282,7 +249,7 @@ class PTP {
             request.t1 = Channel::kernel_time() + _applied;
             _lock.v();
 
-            Channel::send_ptp(&request, sizeof(request), asking_quadrant());
+            Channel::send_ptp(&request, sizeof(request), asking_position());
             if (_wake.timed_p(wait)) {
                 return;  // the destructor posted
             }
@@ -295,25 +262,26 @@ class PTP {
         _applied += offset;
     }
 
-    // Whether to answer a request stamped with this quadrant, and the
+    // Whether to answer a request stamped with this position, and the
     // corrections to answer on. The master answers everyone; a relay only the
-    // vehicles, and once it keeps the master's time.
-    bool serves(short quad, long long *applied) {
+    // vehicles, which are somewhere on the grid, and once it keeps the master's
+    // time.
+    bool serves(const Position &sender, long long *applied) {
         _lock.p();
         *applied = _applied;
         bool serving = _role == MASTER ||
-                       (_role == RELAY && quad != Channel::QUAD_ANY && _state == SYNCHRONIZED);
+                       (_role == RELAY && sender.on_grid() && _state == SYNCHRONIZED);
         _lock.v();
         return serving;
     }
 
-    // A vehicle asks inside its quadrant. A relay asks the master, which is in
-    // none.
-    short asking_quadrant() {
+    // A vehicle asks from where it is. A relay asks the master, which is in no
+    // quadrant.
+    Position asking_position() {
         if (_role == RELAY) {
-            return Channel::QUAD_ANY;
+            return Position();
         }
-        return Channel::quadrant();
+        return Channel::position();
     }
 
     static unsigned int self() {

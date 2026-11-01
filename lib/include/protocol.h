@@ -1,62 +1,6 @@
 /**
  * protocol.h
  * INE5424
- *
- * Protocol turns Ethernet addresses into logical ones. An address is
- * {vehicle MAC, component port}, which any vehicle can build for any other
- * without looking anything up. The communicators observe it by port.
- *
- * It is also where a frame's medium is decided, so no application ever chooses
- * between the bus and the socket. Every process builds the same stack: one
- * Protocol over a local NIC, on Shared_Engine, the bus the processes of one
- * vehicle share. Three ports are reserved for the agents that speak for a whole
- * machine on the network: PORT_RCU, the vehicle's gateway, PORT_RSU, the
- * roadside unit of a quadrant, and PORT_CENTRAL, the one all of those take
- * their time from. An end-point attached on any of them brings up a second NIC
- * on this same Protocol, a NIC<Engine> over the raw socket, and the PTP that
- * keeps the machine's clock; the central RSU's PTP is the master. That address
- * is the only thing
- * that makes a process the gateway, and the routing between the two media
- * lives here, in send() and update().
- *
- * What an address reaches:
- *
- *   {own MAC,   port}      one component of this vehicle, never on the wire
- *   {own MAC,   PORT_ANY}  every component of this vehicle, never on the wire
- *   {other MAC, port}      one component of another vehicle
- *   {other MAC, PORT_ANY}  every component of another vehicle
- *   {BROADCAST, port}      that role on every vehicle, this one included
- *   {BROADCAST, PORT_ANY}  everyone
- *
- * On the external interface the link-layer destination is always broadcast, so
- * the vehicle a frame is for travels in the header. Off the bus, the gateway
- * carries out every frame not addressed to its own MAC; off the wire, it puts
- * every frame back on the bus verbatim, so each component receives it with its
- * true origin and timestamp. Every process, the gateway included, then delivers
- * to its own end-points what is addressed to them.
- *
- * Frames on PORT_PTP are the clock exchange between machines. They are handed
- * to the PTP and never reach a Communicator.
- *
- * Every frame carries the quadrant its sender was in, which is how the domains
- * of collision are modelled: on the wire everything is still broadcast, and the
- * gateway drops what comes off it from another quadrant, before it reaches the
- * bus. A vehicle therefore only hears, and is only heard by, the machines in its
- * own quadrant, the RSU of that quadrant included. There is one RSU per
- * quadrant, fixed, and each is the PTP master of its own: a vehicle takes its
- * time from the RSU of the quadrant it is in. Those RSUs are themselves slaves
- * of one more, the central RSU, which is in no quadrant: what it sends and what
- * is sent to it is stamped QUAD_ANY, which no quadrant filters out. So the
- * fleet has one time, and a vehicle that drives into another quadrant finds the
- * clock it already keeps.
- *
- * The observed list, the NIC pointers and the PTP are static, as the
- * specification writes it for the NIC pointer and the observed: the
- * send/receive/attach/detach entry points it declares are static and have to
- * reach them. Exactly one Protocol is built per process, so these statics are
- * its own. The unit tests give each of their hosts a different engine type,
- * which yields a different Protocol type with its own statics.
- *
  * Copyright (c) 2026. All rights reserved.
  */
 
@@ -70,6 +14,7 @@
 
 #include "lib/include/ethernet.h"
 #include "lib/include/observer.h"
+#include "lib/include/position.h"
 #include "lib/include/ptp.h"
 #include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/traits.h"
@@ -96,9 +41,6 @@ class Protocol : private NIC::Observer {
     static const Port PORT_RSU = 0xFFFC;
     // The central RSU, the one every RSU takes its time from.
     static const Port PORT_CENTRAL = 0xFFFB;
-    // The quadrant of a frame that belongs to none, so none drops it. Only the
-    // clock exchange between the RSUs carries it; the GPS answers 1 to 4.
-    static const short QUAD_ANY = 0;
 
     typedef Concurrent_Observer<Buffer, Port> Observer;
     typedef Concurrent_Observed<Buffer, Port> Observed;
@@ -140,25 +82,27 @@ class Protocol : private NIC::Observer {
     };
 
     // The destination vehicle, both ports, the payload length, the origin
-    // timestamp and the quadrant the sender was in. Only the destination's MAC
+    // timestamp and the position the sender was at. Only the destination's MAC
     // is here: the sender's already travels as the Ethernet source. The length
     // travels instead of being derived from the frame size because a frame can
     // carry more bytes than the
     // payload: real Ethernet pads anything under 60 bytes, and the padding is
     // indistinguishable from payload on the other side. The timestamp is the
     // synchronised time the sender stamped, in network order like the rest, so
-    // M = {origin, timestamp, payload} rides in the header.
+    // M = {origin, timestamp, payload} rides in the header. A position off the
+    // grid, the default, is the one of a sender that is in no quadrant.
     class Header {
      public:
-        Header() : _host(), _from(0), _to(0), _size(0), _quad(0), _timestamp{} {
+        Header() : Header(Physical_Address(), 0, 0, 0) {
         }
         Header(Physical_Address host, Port from, Port to, unsigned short size,
-               long long timestamp = 0, short quad = 0)
+               long long timestamp = 0, Position position = Position())
                 : _host(host),
                   _from(htons(from)),
                   _to(htons(to)),
                   _size(htons(size)),
-                  _quad(htons(static_cast<unsigned short>(quad))) {
+                  _x(htons(static_cast<unsigned short>(position.x()))),
+                  _y(htons(static_cast<unsigned short>(position.y()))) {
             unsigned long long network = htobe64(static_cast<unsigned long long>(timestamp));
             std::memcpy(_timestamp, &network, sizeof(_timestamp));
         }
@@ -175,8 +119,8 @@ class Protocol : private NIC::Observer {
         unsigned short size() const {
             return ntohs(_size);
         }
-        short quad() const {
-            return static_cast<short>(ntohs(_quad));
+        Position position() const {
+            return Position(static_cast<short>(ntohs(_x)), static_cast<short>(ntohs(_y)));
         }
         long long timestamp() const {
             unsigned long long network;
@@ -189,7 +133,8 @@ class Protocol : private NIC::Observer {
         unsigned short _from;
         unsigned short _to;
         unsigned short _size;
-        unsigned short _quad;
+        unsigned short _x;
+        unsigned short _y;
         // A byte array, not a 64-bit integer, so the header needs no padding to
         // align it and no packed attribute, which the non-POD MAC above would
         // defeat anyway. It travels big-endian like the fields before it.
@@ -219,8 +164,8 @@ class Protocol : private NIC::Observer {
 
     // send() and update() lay a Packet straight over the frame payload, so the
     // header has to come first with the data right behind it.
-    static_assert(sizeof(Header) == 22,
-                  "protocol header is a MAC, four 16-bit fields and a 64-bit timestamp");
+    static_assert(sizeof(Header) == 24,
+                  "protocol header is a MAC, five 16-bit fields and a 64-bit timestamp");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "packet must be header plus data");
 
  protected:
@@ -262,9 +207,10 @@ class Protocol : private NIC::Observer {
         return _nic->address();
     }
 
-    // The quadrant this machine is in right now, from the GPS driver.
-    static short quadrant() {
-        return _nic->quadrant();
+    // Where this machine is right now, from the GPS driver: what every frame
+    // it sends is stamped with.
+    static Position position() {
+        return _nic->position();
     }
 
     // The kernel's time, before any correction: the PTP measures with it.
@@ -274,16 +220,16 @@ class Protocol : private NIC::Observer {
 
     // Out the external interface, on the reserved port. Only the PTP calls it,
     // and the PTP only ever exists once the external interface does. The
-    // quadrant is the PTP's to say, since it is the one that knows whom it is
-    // talking to.
-    static int send_ptp(const void *data, unsigned int size, short quad) {
+    // position is the PTP's to say, since it is the one that knows whom it is
+    // talking to: a machine in no quadrant stamps none.
+    static int send_ptp(const void *data, unsigned int size, Position position) {
         Buffer *buf = _external->alloc(Physical_Address::BROADCAST, PROTO, sizeof(Header) + size);
         if (buf == nullptr) {
             return -1;
         }
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
         *packet->header() = Header(Physical_Address::BROADCAST, PORT_PTP, PORT_PTP,
-                                   static_cast<unsigned short>(size), now(), quad);
+                                   static_cast<unsigned short>(size), now(), position);
         std::memcpy(packet->template data<unsigned char>(), data, size);
         int sent = _external->send(buf);
         _external->free(buf);
@@ -309,7 +255,7 @@ class Protocol : private NIC::Observer {
         // Stamped as late as possible, so it names the moment the frame leaves.
         // The driver never hands out the same time twice nor goes back, so no
         // two frames of one agent, nor of one machine, carry the same time.
-        *packet->header() = Header(to.paddr(), from.port(), to.port(), size, now(), quadrant());
+        *packet->header() = Header(to.paddr(), from.port(), to.port(), size, now(), position());
         std::memcpy(packet->template data<unsigned char>(), data, size);
 
         // The bus reaches the siblings, and the vehicle's gateway picks the
@@ -325,8 +271,8 @@ class Protocol : private NIC::Observer {
         return sent > 0 ? static_cast<int>(size) : -1;
     }
 
-    static int receive(Buffer *buf, Address *from, long long *timestamp, short *quad, void *data,
-                       unsigned int size) {
+    static int receive(Buffer *buf, Address *from, long long *timestamp, Position *position,
+                       void *data, unsigned int size) {
         Packet packet;
         Physical_Address src;
         int unmarshalled = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
@@ -346,8 +292,8 @@ class Protocol : private NIC::Observer {
         if (timestamp != nullptr) {
             *timestamp = packet.header()->timestamp();
         }
-        if (quad != nullptr) {
-            *quad = packet.header()->quad();
+        if (position != nullptr) {
+            *position = packet.header()->position();
         }
         return payload;
     }
@@ -412,16 +358,17 @@ class Protocol : private NIC::Observer {
         return wire;
     }
 
-    // The central RSU is in no quadrant, so it hears only what is stamped for
-    // none.
-    static bool in_range(short quad) {
-        if (quad == QUAD_ANY) {
-            return true;
+    // The central RSU is in no quadrant, so it hears only what is stamped with
+    // no position. A position that is neither on the grid nor that one comes
+    // from a peer that is not one of ours.
+    static bool in_range(const Position &sender) {
+        if (!sender.on_grid()) {
+            return sender == Position();
         }
         _media.p();
         bool central = _central;
         _media.v();
-        return !central && quad == quadrant();
+        return !central && sender.quadrant() == position().quadrant();
     }
 
     // Taken out of update()'s reach first, then deleted, which joins the
@@ -456,12 +403,13 @@ class Protocol : private NIC::Observer {
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
 
         // The domain of collision: the wire carries every quadrant's frames and
-        // a machine only hears its own. What comes off it stamped with another
-        // quadrant goes no further than here, so no component of the vehicle
-        // sees it. The bus is the vehicle's own, in one quadrant, and is not
-        // filtered.
+        // a machine only hears its own, by the position the sender stamped.
+        // What comes off it from another quadrant goes no further than here, so
+        // no component of the vehicle sees it. The bus is the vehicle's own, in
+        // one quadrant, and is not filtered.
         bool from_wire = arrived_on_wire(obs);
-        if (from_wire && !in_range(packet->header()->quad())) {
+        Position sender = packet->header()->position();
+        if (from_wire && !in_range(sender)) {
             release(buf);
             return;
         }
@@ -474,7 +422,7 @@ class Protocol : private NIC::Observer {
             std::memcpy(&frame, packet->template data<unsigned char>(), sizeof(frame));
             _media.p();
             if (_ptp != nullptr) {
-                _ptp->on_ptp(buf->frame()->header.src, packet->header()->quad(), frame, arrival);
+                _ptp->on_ptp(buf->frame()->header.src, sender, frame, arrival);
             }
             _media.v();
             release(buf);
