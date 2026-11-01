@@ -198,7 +198,7 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     if (header.host() == ethernet.src) {
         ++layout->leaked;
     }
-    if (header.quad() < 1 || header.quad() > 4) {
+    if (header.position().quadrant() == Position::NO_QUADRANT) {
         ++layout->unplaced;
     }
     capture->lateness[sender].push_back(at * 1000 - header.timestamp());

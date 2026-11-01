@@ -2,7 +2,10 @@
 # Boots the fleet on a private multicast bus, plus the four RSUs, one fixed in
 # each quadrant, every vehicle in a quadrant takes its time from. The vehicles
 # are put in quadrants at boot, so the run is reproducible: what each of them
-# has to hear follows from who shares its quadrant. It waits for the vehicles to
+# has to hear follows from who shares its quadrant. One of them drives instead:
+# it follows a route given at boot, accelerating from rest out of one quadrant
+# into another, so what it hears, and who hears it, changes halfway through the
+# run, and the test knows exactly how. It waits for the vehicles to
 # finish. Each vehicle powers itself
 # off once its components are done, so the test ends on an event and never on a
 # timer; the RSUs have nothing to finish and are stopped once the vehicles are
@@ -20,6 +23,11 @@ MCAST="${SO2_MCAST:-239.5.4.24:15424}"
 # The quadrant of vehicle 1, 2, 3... With 15 vehicles: 5 in the first, 3 in the
 # second, 4 in the third, 3 in the fourth.
 QUADRANTS=(${SO2_QUADRANTS:-1 1 2 3 3 4 1 2 3 4 1 2 3 4 1 2})
+# The vehicle that drives, and its route: from x0,y0 to x1,y1 in metres, at an
+# acceleration in mm/s^2. At 3 m/s^2 over 500 m it crosses into the next
+# quadrant about 13 s after its PTP starts, halfway through its 20 readings.
+# Empty, every vehicle stays where it is put.
+ROUTE="${SO2_ROUTE-15:250,250,750,250,3000}"
 # Fixed by the application: one process per entry of its assembly table.
 COMPONENTS=5
 TIMEOUT="${SO2_TIMEOUT:-180}"
@@ -83,6 +91,45 @@ for quadrant in "${QUADRANTS[@]}"; do
     esac
 done
 
+# The quadrant of a point, as lib/include/position.h works it out.
+quadrant_of() {
+    if [ "$1" -lt 500 ]; then
+        if [ "$2" -lt 500 ]; then echo 1; else echo 4; fi
+    else
+        if [ "$2" -lt 500 ]; then echo 2; else echo 3; fi
+    fi
+}
+
+# The driving vehicle leaves its quadrant for another one. MOVER=0 is no vehicle.
+MOVER=0
+FROM_QUAD=0
+TO_QUAD=0
+if [ -n "$ROUTE" ]; then
+    if ! [[ "$ROUTE" =~ ^([0-9]+):([0-9]+),([0-9]+),([0-9]+),([0-9]+),([0-9]+)$ ]]; then
+        echo "SO2_ROUTE is '$ROUTE', and it has to read vehicle:x0,y0,x1,y1,accel" >&2
+        exit 1
+    fi
+    MOVER=${BASH_REMATCH[1]}
+    for coordinate in 2 3 4 5; do
+        if [ "${BASH_REMATCH[coordinate]}" -ge 1000 ]; then
+            echo "SO2_ROUTE leaves the 1000 m grid" >&2
+            exit 1
+        fi
+    done
+    FROM_QUAD=$(quadrant_of "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+    TO_QUAD=$(quadrant_of "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}")
+    if [ "$MOVER" -lt 1 ] || [ "$MOVER" -gt "$VM_COUNT" ]; then
+        echo "SO2_ROUTE drives vehicle $MOVER, and there are $VM_COUNT" >&2
+        exit 1
+    fi
+    if [ "$FROM_QUAD" = "$TO_QUAD" ]; then
+        echo "SO2_ROUTE stays in quadrant $FROM_QUAD, and it is there to cross into another" >&2
+        exit 1
+    fi
+    # The table names where every vehicle starts, the driving one included.
+    QUADRANTS[MOVER - 1]=$FROM_QUAD
+fi
+
 # QEMU emulates unless told otherwise, so a machine that could virtualise would
 # still run x86 through the interpreter and we would be timing the emulator. The
 # accelerator is printed with the fleet because it moves the numbers by an order
@@ -127,8 +174,8 @@ mkdir -p "$LOGS"
 # straight to the serial port while the application's line is still going through
 # the tty, so an INFO message can land in the middle of a marker this script
 # parses. It is rare and it did happen. The parser below also recovers from it.
-# One machine of the fleet: its id, the name its capture and log take, and the
-# quadrant it is put in. The GPS driver reads the last off the command line.
+# One machine of the fleet: its id, the name its capture and log take, and where
+# it is put, a quadrant or a route. The GPS driver reads that off the command line.
 # exec, so the background job is timeout itself: stopping that PID stops the
 # machine, where stopping the subshell would leave it running on the bus.
 boot() {
@@ -137,7 +184,7 @@ boot() {
         -machine q35 -m 128M -smp 1 -nographic \
         -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
-        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 so2.quadrant=$3" \
+        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 $3" \
         -netdev socket,id=net0,mcast="$MCAST" \
         -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$1")" \
         -object filter-dump,id=dump0,netdev=net0,file="$LOGS/$2.pcap" \
@@ -146,17 +193,24 @@ boot() {
 
 # The RSUs are stopped on purpose at the end, and QEMU says so on stderr.
 for quadrant in $(seq 1 "$RSU_COUNT"); do
-    boot "$((RSU_FIRST_ID + quadrant - 1))" "rsu$quadrant" "$quadrant" 2>/dev/null &
+    boot "$((RSU_FIRST_ID + quadrant - 1))" "rsu$quadrant" "so2.quadrant=$quadrant" 2>/dev/null &
     RSU_PIDS+=($!)
 done
 for id in $(seq 1 "$VM_COUNT"); do
-    boot "$id" "vm$id" "${QUADRANTS[id - 1]}" &
+    placement="so2.quadrant=${QUADRANTS[id - 1]}"
+    if [ "$id" = "$MOVER" ]; then
+        placement="so2.route=${ROUTE#*:}"
+    fi
+    boot "$id" "vm$id" "$placement" &
     PIDS+=($!)
 done
 # The central RSU is in no quadrant, so it is not told one.
 boot "$CENTRAL_ID" central "" 2>/dev/null &
 RSU_PIDS+=($!)
 echo "fleet: $VM_COUNT vehicles in quadrants ${QUADRANTS[*]}, $RSU_COUNT RSUs and the central RSU running on $MCAST, accelerator $ACCEL, cpu $CPU"
+if [ "$MOVER" -ne 0 ]; then
+    echo "fleet: vm$MOVER drives from quadrant $FROM_QUAD into quadrant $TO_QUAD along ${ROUTE#*:}"
+fi
 
 unfinished=0
 for index in "${!PIDS[@]}"; do
@@ -225,14 +279,23 @@ KERNEL_TAIL='s/\[[[:space:]]*[0-9]+\.[0-9]+\].*$//'
 # side processed it. The shell in /init shares the console, so a marker can come
 # out with the prompt glued to its front: match the marker, not the whole line.
 if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" |
-    awk -v vehicles="$VM_COUNT" -v components="$COMPONENTS" -v quads="${QUADRANTS[*]}" '
+    awk -v vehicles="$VM_COUNT" -v components="$COMPONENTS" -v quads="${QUADRANTS[*]}" \
+        -v mover="$MOVER" -v from_quad="$FROM_QUAD" -v to_quad="$TO_QUAD" '
+        # The same as meet() in the script: the driving vehicle shares both of
+        # its quadrants with everyone in them.
+        function meet(v, w) {
+            if (v == w) return 1
+            if (v == mover) return quad[w] == from_quad || quad[w] == to_quad
+            if (w == mover) return quad[v] == from_quad || quad[v] == to_quad
+            return quad[w] == quad[v]
+        }
         BEGIN {
             split(quads, quad, " ")
             for (v = 1; v <= vehicles; v++) {
                 same[v] = 0
                 who[v] = ""
                 for (w = 1; w <= vehicles; w++) {
-                    if (quad[w] == quad[v]) {
+                    if (meet(v, w)) {
                         same[v]++
                         if (who[v] != "") {
                             who[v] = who[v] ","
@@ -249,29 +312,45 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL
                 value[pair[1]] = pair[2]
             }
             v = value["vm"]
-            # Where the GPS driver put it is where it is.
-            if (value["quad"] != quad[v]) {
-                printf "vm%s %s: is in quadrant %s, and was put in %s\n",
-                    v, value["role"], value["quad"], quad[v] > "/dev/stderr"
+            driving = (v == mover)
+            # Where the GPS driver put it is where it is, from the first reading
+            # to the report. The driving one started in one quadrant and is in
+            # the other by the end, having really moved.
+            if (driving) {
+                if (value["start_quad"] != from_quad || value["quad"] != to_quad) {
+                    printf "vm%s %s: drove from quadrant %s to %s, and was to go from %s to %s\n",
+                        v, value["role"], value["start_quad"], value["quad"], from_quad,
+                        to_quad > "/dev/stderr"
+                    failures++
+                }
+            } else if (value["quad"] != quad[v] || value["start_quad"] != quad[v] ||
+                       value["x"] != value["start_x"] || value["y"] != value["start_y"]) {
+                printf "vm%s %s: went from quadrant %s (%s,%s) to %s (%s,%s), and was put in %s\n",
+                    v, value["role"], value["start_quad"], value["start_x"], value["start_y"],
+                    value["quad"], value["x"], value["y"], quad[v] > "/dev/stderr"
                 failures++
             }
-            # Every other component of its quadrant heard, local siblings
-            # included, and no one else: frames between the components of one VM
-            # cross shared memory, and the ones from other vehicles are dropped
-            # at the gateway unless they came from the same quadrant.
+            # Every other component it shared a quadrant with heard, local
+            # siblings included, and no one else: frames between the components
+            # of one VM cross shared memory, and the ones from other vehicles are
+            # dropped at the gateway unless they came from the same quadrant.
             if (value["sources"] != same[v] * components - 1) {
-                printf "vm%s %s: heard %s of the %d other components of its quadrant\n",
+                printf "vm%s %s: heard %s of the %d other components it shared a quadrant with\n",
                     v, value["role"], value["sources"],
                     same[v] * components - 1 > "/dev/stderr"
                 failures++
             }
             if (value["peers"] != who[v]) {
-                printf "vm%s %s: heard vehicles %s, and its quadrant holds %s\n",
+                printf "vm%s %s: heard vehicles %s, and shared a quadrant with %s\n",
                     v, value["role"], value["peers"], who[v] > "/dev/stderr"
                 failures++
             }
-            # Nothing the library delivered came from another quadrant.
-            if (value["foreign"] != "0") {
+            # Nothing the library delivered came from another quadrant. The
+            # driving vehicle compares with where it is when it reads, and a
+            # frame let in just before it crossed can be read just after.
+            limit = 0
+            if (driving) limit = components
+            if (value["foreign"] > limit) {
                 printf "vm%s %s: %s messages arrived from another quadrant\n",
                     v, value["role"], value["foreign"] > "/dev/stderr"
                 failures++
@@ -280,8 +359,10 @@ if ! grep -ho 'RESULT vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL
             # the vehicles do not boot together, so one that starts early stops
             # listening before a late one has finished publishing. This catches a
             # component that barely hears a peer, which is a real fault. The
-            # exact count is not a property of the library.
-            if (value["scarcest"] < value["sent"] / 2) {
+            # exact count is not a property of the library. The driving vehicle
+            # and the ones it passes only share part of the run, by design.
+            passed = driving || meet(v, mover)
+            if (!passed && value["scarcest"] < value["sent"] / 2) {
                 printf "vm%s %s: took only %s readings from some component, of %s\n",
                     value["vm"], value["role"], value["scarcest"],
                     value["sent"] > "/dev/stderr"
@@ -322,13 +403,20 @@ fi
 # rather than asserted: each vehicle has to have heard the other vehicles of its
 # quadrant, and only those.
 if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAIL" |
-    awk -v vehicles="$VM_COUNT" -v quads="${QUADRANTS[*]}" '
+    awk -v vehicles="$VM_COUNT" -v quads="${QUADRANTS[*]}" -v components="$COMPONENTS" \
+        -v mover="$MOVER" -v from_quad="$FROM_QUAD" -v to_quad="$TO_QUAD" '
+        function meet(v, w) {
+            if (v == w) return 1
+            if (v == mover) return quad[w] == from_quad || quad[w] == to_quad
+            if (w == mover) return quad[v] == from_quad || quad[v] == to_quad
+            return quad[w] == quad[v]
+        }
         BEGIN {
             split(quads, quad, " ")
             for (v = 1; v <= vehicles; v++) {
                 others[v] = ""
                 for (w = 1; w <= vehicles; w++) {
-                    if (w != v && quad[w] == quad[v]) {
+                    if (w != v && meet(v, w)) {
                         if (others[v] != "") {
                             others[v] = others[v] ","
                         }
@@ -344,17 +432,21 @@ if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAI
                 value[pair[1]] = pair[2]
             }
             v = value["vm"]
-            if (value["quad"] != quad[v]) {
-                printf "vm%s: the vehicle is in quadrant %s, and was put in %s\n",
-                    v, value["quad"], quad[v] > "/dev/stderr"
+            where = quad[v]
+            if (v == mover) where = to_quad
+            if (value["quad"] != where) {
+                printf "vm%s: the vehicle ended in quadrant %s, and was to end in %s\n",
+                    v, value["quad"], where > "/dev/stderr"
                 failures++
             }
             if (value["who"] != others[v]) {
-                printf "vm%s: the vehicle itself heard vehicles [%s], and its quadrant holds [%s]\n",
+                printf "vm%s: the vehicle itself heard vehicles [%s], and shared a quadrant with [%s]\n",
                     v, value["who"], others[v] > "/dev/stderr"
                 failures++
             }
-            if (value["foreign"] != "0") {
+            limit = 0
+            if (v == mover) limit = components
+            if (value["foreign"] > limit) {
                 printf "vm%s: the vehicle itself got %s messages from another quadrant\n",
                     v, value["foreign"] > "/dev/stderr"
                 failures++
@@ -373,11 +465,16 @@ if ! grep -ho 'VEHICLE vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERNEL_TAI
     exit 1
 fi
 
-# The RSU of a quadrant hears the vehicles of that quadrant and no others, and
-# one that has no vehicle hears none.
+# The RSU of a quadrant hears the vehicles that were in that quadrant and no
+# others, the driving one in both of its quadrants, and one that has no vehicle
+# hears none.
 for quadrant in $(seq 1 "$RSU_COUNT"); do
     want=$(for id in $(seq 1 "$VM_COUNT"); do
-        if [ "${QUADRANTS[id - 1]}" = "$quadrant" ]; then
+        if [ "$id" = "$MOVER" ]; then
+            if [ "$quadrant" = "$FROM_QUAD" ] || [ "$quadrant" = "$TO_QUAD" ]; then
+                echo "$quadrant:$id"
+            fi
+        elif [ "${QUADRANTS[id - 1]}" = "$quadrant" ]; then
             echo "$quadrant:$id"
         fi
     done | sort -u | tr '\n' ' ')
@@ -389,8 +486,8 @@ for quadrant in $(seq 1 "$RSU_COUNT"); do
     fi
 done
 
-# Every vehicle takes its time from the RSU of its own quadrant, and each of
-# those RSUs from the central one.
+# Every vehicle takes its time from the RSU of the quadrant it starts in, and
+# each of those RSUs from the central one.
 for id in $(seq 1 "$VM_COUNT"); do
     master=$(grep -ao "PTP vm=$id synchronized .*master=[0-9]*" "$LOGS/vm$id.log" | tr -d '\r' |
         sed -E 's/.*master=([0-9]+).*/\1/' | head -n 1)
@@ -419,3 +516,6 @@ grep -ho 'LATENCY vm=.*\|PTP vm=.*' "$LOGS"/vm*.log | tr -d '\r' | sed -E "$KERN
 echo "fleet: $EXPECTED components each heard exactly the other components of their quadrant, with no sequence gaps and every origin right"
 echo "fleet: each vehicle reached the other vehicles of its quadrant on the same API, and each RSU heard only its own quadrant"
 echo "fleet: every vehicle took its time from the RSU of its quadrant, and every RSU from the central one"
+if [ "$MOVER" -ne 0 ]; then
+    echo "fleet: vm$MOVER drove from quadrant $FROM_QUAD into $TO_QUAD mid-run, heard both and was heard by both, and the vehicles that stayed never moved"
+fi
