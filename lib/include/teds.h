@@ -14,10 +14,12 @@
 namespace TEDS {
 
 constexpr std::uint32_t unit(int m, int kg, int s, int A, int K, int mol, int cd) {
-    return static_cast<std::uint32_t>(m + 8) | static_cast<std::uint32_t>(kg + 8) << 4 |
-           static_cast<std::uint32_t>(s + 8) << 8 | static_cast<std::uint32_t>(A + 8) << 12 |
-           static_cast<std::uint32_t>(K + 8) << 16 | static_cast<std::uint32_t>(mol + 8) << 20 |
-           static_cast<std::uint32_t>(cd + 8) << 24;
+    const int exponents[] = {m, kg, s, A, K, mol, cd};
+    std::uint32_t code = 0;
+    for (int i = 0; i < 7; ++i) {
+        code |= static_cast<std::uint32_t>(exponents[i] + 8) << (4 * i);
+    }
+    return code;
 }
 
 //                                              m  kg   s   A  K mol cd
