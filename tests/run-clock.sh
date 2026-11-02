@@ -1,8 +1,5 @@
 #!/bin/bash
-# Boots one VM on an image whose program is the clock test, and reads its
-# verdict off the console. The driver only exists inside the VM's kernel, so
-# this is the only place it can be tested. The VM powers itself off once the
-# test is done, so this waits on an event and never on a timer.
+# Boots one VM running the clock test and reads its verdict off the console.
 set -eu
 
 cd "$(dirname "$0")/.."

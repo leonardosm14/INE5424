@@ -1,12 +1,7 @@
 #!/bin/bash
-# Boots two VMs on an image whose program is the GPS test, and reads their
-# verdicts off the console. One boots as a vehicle, free to drive: its position
-# has to stay on the grid, to move, never faster than the driver can, and to
-# cover more ground in the second half of the test than in the first, as a
-# vehicle accelerating from rest does. The other is told its quadrant on the
-# kernel command line, as an RSU is, and has to stay put at the centre of it.
-# Each VM powers itself off once the test is done, so this waits on an event and
-# never on a timer.
+# Boots two VMs running the GPS test: a free vehicle, which must move, stay on
+# the grid and accelerate, and one pinned to quadrant 3, which must stay at its
+# centre.
 set -eu
 
 cd "$(dirname "$0")/.."

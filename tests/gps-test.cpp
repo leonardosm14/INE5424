@@ -2,19 +2,9 @@
  * gps-test.cpp
  * INE5424
  *
- * The GPS driver, inside a real VM, through the library's GPS: the image boots
- * this program instead of the vehicle. It samples the position for four
- * seconds, prints one GPS line the script reads and powers the machine off. The
- * driver answers a point of the grid, and the quadrant is worked out from it
- * here, by the library. Whether the position has to move or stay put is the
- * script's to judge, since it is the one that boots the machine with or without
- * a fixed quadrant.
- *
- * A vehicle starts from rest and accelerates at a constant rate for at least
- * the first six seconds of its trip, so the distance it covers goes as t^2: it
- * has to travel further in the second half of the window than in the first.
- *
- * Copyright (c) 2026. All rights reserved.
+ * Booted instead of the vehicle: samples the GPS for four seconds, prints one
+ * GPS line for run-gps.sh and powers off. A free vehicle starts from rest at a
+ * constant acceleration, so it covers more ground in the second half.
  */
 
 #include <sys/reboot.h>
@@ -29,9 +19,7 @@
 
 namespace {
 
-// The fastest the driver can go: sqrt(5 m/s^2 * 1415 m), the longest trip at the
-// strongest acceleration. A step between two samples is never longer than this
-// for the time that really passed between them.
+// sqrt(5 m/s^2 * 1415 m): the strongest acceleration over the longest trip.
 const double MAX_SPEED = 85.0;
 const unsigned int SAMPLES = 40;
 const long PAUSE_NS = 100 * 1000 * 1000;
