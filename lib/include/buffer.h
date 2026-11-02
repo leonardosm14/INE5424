@@ -2,15 +2,9 @@
  * buffer.h
  * INE5424
  *
- * One network frame plus how many bytes of it are in use, passed up the stack
- * (NIC to Protocol to Communicator) without being copied. Each buffer carries
- * its own pool state, which saves the NIC a parallel array of flags.
- *
- * That state counts holders rather than being a busy flag, because a logical
- * broadcast hands the same buffer to several end-points at once. The slot only
- * goes back to the pool when the last of them releases it.
- *
- * Copyright (c) 2026. All rights reserved.
+ * A frame and its length, passed up the stack without copies. It counts its
+ * holders because a broadcast hands one buffer to several end-points; the last
+ * to release it gives it back to the pool.
  */
 
 #ifndef BUFFER_H_
@@ -21,9 +15,6 @@
 template <typename T>
 class Buffer {
  public:
-    Buffer() : _size(0), _holders(0) {
-    }
-
     T *frame() {
         return &_frame;
     }
@@ -31,38 +22,28 @@ class Buffer {
     unsigned int size() const {
         return _size;
     }
-
     void size(unsigned int size) {
         _size = size;
     }
 
-    // busy() and take() run under the NIC's pool mutex, hold() under the
-    // observed's, and release() under neither. Three different locks reach
-    // _holders, so it keeps one of its own.
-    bool busy() const {
+    // Takes the buffer if nobody holds it.
+    bool take() {
         _mutex.p();
-        bool result = _holders != 0;
+        bool free = _holders == 0;
+        if (free) {
+            _holders = 1;
+        }
         _mutex.v();
-        return result;
+        return free;
     }
 
-    // Called from that same scan, with the slot already known to be free.
-    void take() {
-        _mutex.p();
-        _holders = 1;
-        _mutex.v();
-    }
-
-    // Extra takers of one notification, added before any of them is woken. An
-    // observer woken early would otherwise read, release, and hand the slot back
-    // to the pool while the rest had not been told about it yet.
     void hold(unsigned int extra) {
         _mutex.p();
         _holders += extra;
         _mutex.v();
     }
 
-    // How many holders are left, so the caller can tell whether it was the last.
+    // How many holders are left.
     unsigned int release() {
         _mutex.p();
         unsigned int left = --_holders;
@@ -72,9 +53,9 @@ class Buffer {
 
  private:
     T _frame;
-    unsigned int _size;
-    unsigned int _holders;
-    mutable Semaphore _mutex{1};
+    unsigned int _size = 0;
+    unsigned int _holders = 0;
+    Semaphore _mutex{1};
 };
 
 #endif  // BUFFER_H_

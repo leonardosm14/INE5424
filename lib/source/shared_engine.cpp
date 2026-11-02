@@ -1,8 +1,6 @@
 /**
  * shared_engine.cpp
  * INE5424
- *
- * Copyright (c) 2026. All rights reserved.
  */
 
 #include "lib/include/shared_engine.h"
@@ -13,7 +11,7 @@
 
 namespace {
 
-// Read from sysfs, which needs no socket: a component never opens one.
+// From sysfs, since a component has no socket to ask.
 Ethernet::Address interface_address() {
     std::string path = std::string("/sys/class/net/") + Traits<Engine>::INTERFACE + "/address";
     std::FILE *file = std::fopen(path.c_str(), "r");

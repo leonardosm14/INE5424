@@ -1,7 +1,23 @@
 /**
  * protocol.h
  * INE5424
- * Copyright (c) 2026. All rights reserved.
+ *
+ * Protocol turns MACs into logical addresses {vehicle MAC, port} and decides
+ * the medium of every frame. Every process runs it over the local bus NIC; an
+ * end-point on PORT_RCU (the vehicle's gateway), PORT_RSU or PORT_CENTRAL also
+ * brings up the raw socket NIC and the PTP that keeps the machine's clock.
+ *
+ *   {own MAC,   port}      one component of this vehicle, never on the wire
+ *   {other MAC, port}      one component of another vehicle
+ *   {BROADCAST, PORT_ANY}  everyone; any MAC/port mix narrows it the same way
+ *
+ * On the wire the destination is always broadcast. The gateway carries out
+ * every bus frame not addressed to its own MAC and puts every wire frame back
+ * on the bus unchanged. Frames carry the sender's position, and the gateway
+ * drops wire frames from another quadrant: that is the collision domain.
+ * The central RSU stamps no position, which every quadrant accepts.
+ *
+ * All state is static, as the specification has it: one Protocol per process.
  */
 
 #ifndef PROTOCOL_H_
@@ -30,16 +46,10 @@ class Protocol : private NIC::Observer {
     typedef unsigned short Port;
 
     static const Port PORT_NONE = 0;
-    // Logical broadcast: reaches every communicator, whatever port it took.
     static const Port PORT_ANY = 0xFFFF;
-    // Reserved for the PTP exchange between machines. A frame on this port is
-    // handled by the PTP and never surfaces to a Communicator.
     static const Port PORT_PTP = 0xFFFE;
-    // The agent that speaks for a vehicle on the network, its gateway.
     static const Port PORT_RCU = 0xFFFD;
-    // The roadside unit, the fixed point every vehicle takes its time from.
     static const Port PORT_RSU = 0xFFFC;
-    // The central RSU, the one every RSU takes its time from.
     static const Port PORT_CENTRAL = 0xFFFB;
 
     typedef Concurrent_Observer<Buffer, Port> Observer;
@@ -57,14 +67,10 @@ class Protocol : private NIC::Observer {
         }
 
         operator bool() const {
-            return (_paddr != Physical_Address() || _port != PORT_NONE);
+            return _paddr != Physical_Address() || _port != PORT_NONE;
         }
-        // The specification's signature plus const. Without const this is not
-        // viable for a const operand, overload resolution falls back on the
-        // conversion to bool, and two different addresses compare equal with no
-        // warning at all.
-        bool operator==(Address a) const {
-            return (_paddr == a._paddr) && (_port == a._port);
+        bool operator==(const Address &a) const {
+            return _paddr == a._paddr && _port == a._port;
         }
 
         const Physical_Address &paddr() const {
@@ -81,16 +87,9 @@ class Protocol : private NIC::Observer {
         Port _port;
     };
 
-    // The destination vehicle, both ports, the payload length, the origin
-    // timestamp and the position the sender was at. Only the destination's MAC
-    // is here: the sender's already travels as the Ethernet source. The length
-    // travels instead of being derived from the frame size because a frame can
-    // carry more bytes than the
-    // payload: real Ethernet pads anything under 60 bytes, and the padding is
-    // indistinguishable from payload on the other side. The timestamp is the
-    // synchronised time the sender stamped, in network order like the rest, so
-    // M = {origin, timestamp, payload} rides in the header. A position off the
-    // grid, the default, is the one of a sender that is in no quadrant.
+    // Destination MAC, ports, payload length (Ethernet pads short frames),
+    // sender position and timestamp, all in network order. The sender's MAC is
+    // the Ethernet source.
     class Header {
      public:
         Header() : Header(Physical_Address(), 0, 0, 0) {
@@ -135,10 +134,7 @@ class Protocol : private NIC::Observer {
         unsigned short _size;
         unsigned short _x;
         unsigned short _y;
-        // A byte array, not a 64-bit integer, so the header needs no padding to
-        // align it and no packed attribute, which the non-POD MAC above would
-        // defeat anyway. It travels big-endian like the fields before it.
-        unsigned char _timestamp[8];
+        unsigned char _timestamp[8];  // bytes, so the header needs no padding
     };
 
     static const unsigned int MTU = NIC::MTU - sizeof(Header);
@@ -146,9 +142,6 @@ class Protocol : private NIC::Observer {
 
     class Packet : public Header {
      public:
-        Packet() {
-        }
-
         Header *header() {
             return this;
         }
@@ -162,106 +155,64 @@ class Protocol : private NIC::Observer {
         Data _data;
     } __attribute__((packed));
 
-    // send() and update() lay a Packet straight over the frame payload, so the
-    // header has to come first with the data right behind it.
-    static_assert(sizeof(Header) == 24,
-                  "protocol header is a MAC, five 16-bit fields and a 64-bit timestamp");
-    static_assert(sizeof(Packet) == sizeof(Header) + MTU, "packet must be header plus data");
+    static_assert(sizeof(Header) == 24, "a MAC, five 16-bit fields and a 64-bit timestamp");
+    static_assert(sizeof(Packet) == sizeof(Header) + MTU, "a packet is its header and data");
 
  protected:
-    Protocol(NIC *nic) {
+    explicit Protocol(NIC *nic) {
         _nic = nic;
         _self = this;
         _nic->attach(this, PROTO);
     }
 
  public:
-    // The wire outlives the end-point that brought it up: a buffer from its
-    // pool may still sit in an end-point's queue after that end-point left, and
-    // it is only safe to delete once the whole stack is going away.
+    // The raw socket goes only with the stack: its buffers may still sit in
+    // an end-point's queue.
     ~Protocol() {
         if (_external != nullptr) {
             _external->stop();
             _external->detach(this, PROTO);
             delete _external;
+            _external = nullptr;
         }
         _nic->detach(this, PROTO);
     }
 
-    // The vehicle's synchronised time, from the clock driver, through the bus
-    // NIC so the unit tests can stand a clock of their own in for it.
     static long long now() {
         return _nic->clock_now();
     }
-
+    static long long kernel_time() {
+        return _nic->kernel_time();
+    }
     static void adjust_clock(long long delta) {
         _nic->adjust_clock(delta);
     }
-
-    // Lets the agents of this machine through to talk; the PTP calls it once.
     static void synchronized() {
         _nic->synchronized();
     }
-
     static const Physical_Address &address() {
         return _nic->address();
     }
-
-    // Where this machine is right now, from the GPS driver: what every frame
-    // it sends is stamped with.
     static Position position() {
         return _nic->position();
     }
 
-    // The kernel's time, before any correction: the PTP measures with it.
-    static long long kernel_time() {
-        return _nic->kernel_time();
-    }
-
-    // Out the external interface, on the reserved port. Only the PTP calls it,
-    // and the PTP only ever exists once the external interface does. The
-    // position is the PTP's to say, since it is the one that knows whom it is
-    // talking to: a machine in no quadrant stamps none.
-    static int send_ptp(const void *data, unsigned int size, Position position) {
-        Buffer *buf = _external->alloc(Physical_Address::BROADCAST, PROTO, sizeof(Header) + size);
-        if (buf == nullptr) {
-            return -1;
-        }
-        Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
-        *packet->header() = Header(Physical_Address::BROADCAST, PORT_PTP, PORT_PTP,
-                                   static_cast<unsigned short>(size), now(), position);
-        std::memcpy(packet->template data<unsigned char>(), data, size);
-        int sent = _external->send(buf);
-        _external->free(buf);
-        return sent > 0 ? static_cast<int>(size) : -1;
-    }
-
     static int send(Address from, Address to, const void *data, unsigned int size) {
-        // Checked here and not left to NIC::alloc: near 2^32, sizeof(Header) +
-        // size wraps around to a small number that alloc would accept, and the
-        // copy below would then run gigabytes past the buffer.
-        // The reserved port is the PTP's: a frame on it would be taken for a
-        // clock exchange by every machine that hears it.
         if (size > MTU || to.port() == PORT_PTP) {
             return -1;
         }
         bool inside = to.paddr() == _nic->address();
-        Buffer *buf = _nic->alloc(inside ? _nic->address() : Physical_Address::BROADCAST, PROTO,
-                                  sizeof(Header) + size);
+        Physical_Address link = inside ? _nic->address() : Physical_Address::BROADCAST;
+        Buffer *buf = _nic->alloc(link, PROTO, sizeof(Header) + size);
         if (buf == nullptr) {
             return -1;
         }
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
-        // Stamped as late as possible, so it names the moment the frame leaves.
-        // The driver never hands out the same time twice nor goes back, so no
-        // two frames of one agent, nor of one machine, carry the same time.
         *packet->header() = Header(to.paddr(), from.port(), to.port(), size, now(), position());
         std::memcpy(packet->template data<unsigned char>(), data, size);
 
-        // The bus reaches the siblings, and the vehicle's gateway picks the
-        // frame up there to carry it out. The gateway never hears its own frames
-        // on the bus, so an outward-bound one of its own goes out from here.
         int sent = _nic->send(buf);
+        // The gateway never hears its own frames on the bus, so it sends them out itself.
         _media.p();
         if (_external != nullptr && !inside) {
             _external->send(buf);
@@ -271,21 +222,32 @@ class Protocol : private NIC::Observer {
         return sent > 0 ? static_cast<int>(size) : -1;
     }
 
+    // Only the PTP calls it, and the PTP exists only with the raw socket.
+    static int send_ptp(const void *data, unsigned int size, Position position) {
+        Buffer *buf = _external->alloc(Physical_Address::BROADCAST, PROTO, sizeof(Header) + size);
+        if (buf == nullptr) {
+            return -1;
+        }
+        Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
+        *packet->header() = Header(Physical_Address::BROADCAST, PORT_PTP, PORT_PTP, size, now(),
+                                   position);
+        std::memcpy(packet->template data<unsigned char>(), data, size);
+        int sent = _external->send(buf);
+        _external->free(buf);
+        return sent > 0 ? static_cast<int>(size) : -1;
+    }
+
     static int receive(Buffer *buf, Address *from, long long *timestamp, Position *position,
                        void *data, unsigned int size) {
         Packet packet;
         Physical_Address src;
-        int unmarshalled = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
+        int length = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
         release(buf);
 
-        // update() only lets through frames holding both headers, so a header
-        // is always here. One claiming more payload than arrived is a truncated
-        // frame or a peer that is not one of ours: take what is really there
-        // instead of reading past the buffer.
-        unsigned int available = unmarshalled - sizeof(Header);
+        // A header claiming more than arrived is cut to what did.
         unsigned int payload = packet.header()->size();
-        if (payload > available) {
-            payload = available;
+        if (payload > length - sizeof(Header)) {
+            payload = length - sizeof(Header);
         }
         std::memcpy(data, packet.template data<unsigned char>(), payload);
         *from = Address(src, packet.header()->from());
@@ -298,13 +260,8 @@ class Protocol : private NIC::Observer {
         return payload;
     }
 
-    // Nobody talks before the machine's clock is synchronised, so an end-point
-    // is only handed back once it is. The gateway's own end-point is what
-    // starts that synchronisation, so it brings the wire and the PTP up first.
-    // The end-point is attached only after the wait: attached before, it would
-    // be handed frames its application cannot read yet, since the application
-    // is still in the constructor, and in the gateway those would hold the
-    // wire's buffers until no PTP reply could come in any more.
+    // Nobody talks before the machine's clock is synchronised. The gateway's
+    // end-point is what starts the PTP, so it brings it up before waiting.
     static void attach(Observer *obs, Address address) {
         if (speaks_for_machine(address.port())) {
             bring_up(address.port());
@@ -313,9 +270,6 @@ class Protocol : private NIC::Observer {
         _observed.attach(obs, address.port());
     }
 
-    // The gateway's end-point leaving stops the PTP; the wire stays until the
-    // stack goes (see ~Protocol). Communicator::stop() detaches and its
-    // destructor detaches again, so the PTP may already be gone here.
     static void detach(Observer *obs, Address address) {
         _observed.detach(obs, address.port());
         if (speaks_for_machine(address.port())) {
@@ -339,28 +293,32 @@ class Protocol : private NIC::Observer {
         }
         External *external = new External;
         external->attach(_self, PROTO);
-        // The wire before the PTP, since a slave starts asking from its
-        // constructor, and both before the receive thread, which drains whatever
-        // already waits in the socket and has to tell it came from the wire.
         _media.p();
         _external = external;
-        _central = (role == PTP::MASTER);
+        _central = role == PTP::MASTER;
         _ptp = new PTP(role);
         _media.v();
         external->start();
     }
 
-    static bool arrived_on_wire(typename NIC::Observed *obs) {
+    static void stop_ptp() {
         _media.p();
-        bool wire = (_external != nullptr) &&
-                    (obs == static_cast<typename External::Observed *>(_external));
+        PTP *ptp = _ptp;
+        _ptp = nullptr;
+        _media.v();
+        delete ptp;
+    }
+
+    static bool from_wire(typename NIC::Observed *obs) {
+        _media.p();
+        bool wire = _external != nullptr &&
+                    obs == static_cast<typename External::Observed *>(_external);
         _media.v();
         return wire;
     }
 
-    // The central RSU is in no quadrant, so it hears only what is stamped with
-    // no position. A position that is neither on the grid nor that one comes
-    // from a peer that is not one of ours.
+    // Same quadrant, or no position at all (the central RSU). The central RSU
+    // itself only hears the latter.
     static bool in_range(const Position &sender) {
         if (!sender.on_grid()) {
             return sender == Position();
@@ -371,18 +329,7 @@ class Protocol : private NIC::Observer {
         return !central && sender.quadrant() == position().quadrant();
     }
 
-    // Taken out of update()'s reach first, then deleted, which joins the
-    // slave's thread while the wire it sends on is still there.
-    static void stop_ptp() {
-        _media.p();
-        PTP *ptp = _ptp;
-        _ptp = nullptr;
-        _media.v();
-        delete ptp;
-    }
-
-    // A buffer goes back to the NIC whose pool it came from. Frames off the wire
-    // reach the gateway's own end-points too, so they come back through here.
+    // Back to the pool it came from.
     static void release(Buffer *buf) {
         _media.p();
         bool external = _external != nullptr && _external->owns(buf);
@@ -399,23 +346,14 @@ class Protocol : private NIC::Observer {
             release(buf);
             return;
         }
-
         Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
-
-        // The domain of collision: the wire carries every quadrant's frames and
-        // a machine only hears its own, by the position the sender stamped.
-        // What comes off it from another quadrant goes no further than here, so
-        // no component of the vehicle sees it. The bus is the vehicle's own, in
-        // one quadrant, and is not filtered.
-        bool from_wire = arrived_on_wire(obs);
+        bool wire = from_wire(obs);
         Position sender = packet->header()->position();
-        if (from_wire && !in_range(sender)) {
+        if (wire && !in_range(sender)) {
             release(buf);
             return;
         }
 
-        // The arrival is read before anything that may wait, so it is the time
-        // the frame got here and not the time this thread got the lock.
         if (packet->header()->to() == PORT_PTP) {
             long long arrival = kernel_time();
             typename PTP::Frame frame;
@@ -429,48 +367,33 @@ class Protocol : private NIC::Observer {
             return;
         }
 
-        // Between the two media. Off the wire, everything goes back on the bus
-        // verbatim; off the bus, what is not for this vehicle goes out. The
-        // link-layer destination the sender set is the whole decision, so own
-        // MAC keeps the frame inside. Locked, since an end-point may bring the
-        // wire up while the bus is already delivering.
         _media.p();
-        if (from_wire) {
+        if (wire) {
             _nic->send(buf);
         } else if (_external != nullptr && buf->frame()->header.dst != _nic->address()) {
             _external->send(buf);
         }
         _media.v();
 
-        // Then to this process's own end-points, dropping what is not for us.
         const Physical_Address &host = packet->header()->host();
         if (host != Physical_Address::BROADCAST && host != _nic->address()) {
             release(buf);
             return;
         }
         Port to = packet->header()->to();
-
-        // Whoever takes the buffer releases it, and one nobody takes goes
-        // straight back to the pool. Holds for any number of end-points, because
-        // deliver() counts them before waking anybody.
-        if (!((to == PORT_ANY) ? _observed.notify_all(to, buf) : _observed.notify(to, buf))) {
+        bool taken = to == PORT_ANY ? _observed.notify_all(to, buf) : _observed.notify(to, buf);
+        if (!taken) {
             release(buf);
         }
     }
 
     static NIC *_nic;
     static Protocol *_self;
-    // The external interface and the PTP, present only in a process whose
-    // end-point holds PORT_RCU or PORT_RSU. A null here is what tells every
-    // other process's Protocol apart from the gateway's. Guarded by _media,
-    // since an end-point brings them up, and the PTP down, while the bus is
-    // already delivering.
+    // Only with an end-point on a machine port; guarded by _media.
     static External *_external;
     static PTP *_ptp;
     static bool _central;
     static Semaphore _media;
-    // Channel protocols are usually singletons, and this one is: the library
-    // builds one stack per process and hands it out.
     static Observed _observed;
 };
 
@@ -481,19 +404,19 @@ template <typename NIC, typename External>
 NIC *Protocol<NIC, External>::_nic = nullptr;
 
 template <typename NIC, typename External>
-External *Protocol<NIC, External>::_external = nullptr;
+Protocol<NIC, External> *Protocol<NIC, External>::_self = nullptr;
 
 template <typename NIC, typename External>
-Protocol<NIC, External> *Protocol<NIC, External>::_self = nullptr;
+External *Protocol<NIC, External>::_external = nullptr;
 
 template <typename NIC, typename External>
 typename Protocol<NIC, External>::PTP *Protocol<NIC, External>::_ptp = nullptr;
 
 template <typename NIC, typename External>
-Semaphore Protocol<NIC, External>::_media{1};
+bool Protocol<NIC, External>::_central = false;
 
 template <typename NIC, typename External>
-bool Protocol<NIC, External>::_central = false;
+Semaphore Protocol<NIC, External>::_media{1};
 
 template <typename NIC, typename External>
 typename Protocol<NIC, External>::Observed Protocol<NIC, External>::_observed;
