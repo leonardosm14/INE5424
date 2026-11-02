@@ -3,6 +3,10 @@
  * kernell_gps.c
  * INE5424
  *
+ * /dev/kernell_gps: the VM's position on the grid. The vehicle drives straight
+ * to random destinations, accelerating from rest to halfway and braking to a
+ * stop. quadrant=N pins it to that quadrant's centre; route=x0,y0,x1,y1,accel
+ * drives one fixed trip and parks.
  */
 
 #include <linux/fs.h>

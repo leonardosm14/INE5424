@@ -3,18 +3,9 @@
  * kernell_clock.c
  * INE5424
  *
- * The vehicle's logical clock, the one the PTP adjusts. It is the kernel's own
- * time, ktime_get_ns(), plus an offset kept here, and it is read and corrected
- * through /dev/kernell_clock. The kernel's clock is never set: stepping it back
- * would show every other service on the machine time going backwards, while an
- * offset added on top only ever changes what this driver answers.
- *
- * Every process of the VM opens the same device, so they all read one time.
- *
- * The answer never goes back nor repeats, for the whole VM: it is the corrected
- * time or the last answer plus one nanosecond, whichever is later. A backward
- * correction therefore holds the clock until the kernel's time catches up, and
- * no message stamped after another can carry an earlier or equal time.
+ * /dev/kernell_clock: ktime_get_ns() plus an offset the PTP adjusts. It never
+ * goes back nor repeats: after a backward correction it holds until the
+ * kernel's time catches up.
  */
 
 #include <linux/fs.h>
