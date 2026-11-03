@@ -19,7 +19,6 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,29 +95,33 @@ long long Host_Clock::offset = 0;
 class Wire {
  public:
     static std::vector<std::vector<unsigned char>> log() {
-        std::lock_guard<std::mutex> lock(mutex());
-        return sent();
+        lock().p();
+        std::vector<std::vector<unsigned char>> all = sent();
+        lock().v();
+        return all;
     }
 
  protected:
     explicit Wire(unsigned char host) : _address(0x02, 0, 0, 0, 0, host) {
-        std::lock_guard<std::mutex> lock(mutex());
+        lock().p();
         members().push_back(this);
+        lock().v();
     }
 
     ~Wire() {
-        std::lock_guard<std::mutex> lock(mutex());
+        lock().p();
         for (auto it = members().begin(); it != members().end(); ++it) {
             if (*it == this) {
                 members().erase(it);
                 break;
             }
         }
+        lock().v();
     }
 
     int send(const void *frame, unsigned int size) {
         const unsigned char *bytes = static_cast<const unsigned char *>(frame);
-        std::lock_guard<std::mutex> lock(mutex());
+        lock().p();
         sent().emplace_back(bytes, bytes + size);
         // Like SIGIO, one wake-up for a burst: the drain has to empty the inbox.
         for (Wire *member : members()) {
@@ -130,17 +133,19 @@ class Wire {
                 }
             }
         }
+        lock().v();
         return static_cast<int>(size);
     }
 
     int receive(void *frame, unsigned int size) {
-        std::lock_guard<std::mutex> lock(mutex());
-        if (_inbox.empty()) {
-            return 0;
+        lock().p();
+        unsigned int length = 0;
+        if (!_inbox.empty()) {
+            length = std::min<std::size_t>(_inbox.front().size(), size);
+            std::memcpy(frame, _inbox.front().data(), length);
+            _inbox.pop_front();
         }
-        unsigned int length = std::min<std::size_t>(_inbox.front().size(), size);
-        std::memcpy(frame, _inbox.front().data(), length);
-        _inbox.pop_front();
+        lock().v();
         return static_cast<int>(length);
     }
 
@@ -161,9 +166,9 @@ class Wire {
     }
 
  private:
-    static std::mutex &mutex() {
-        static std::mutex m;
-        return m;
+    static Semaphore &lock() {
+        static Semaphore one{1};
+        return one;
     }
     static std::vector<Wire *> &members() {
         static std::vector<Wire *> all;
@@ -721,9 +726,10 @@ class Listener {
         _reader = std::thread([this] {
             typename Smart_Data<P>::Reading reading;
             while (smart.receive(&reading)) {
-                std::lock_guard<std::mutex> lock(_mutex);
+                _lock.p();
                 _arrivals.push_back(
                         Arrival{reading.type, reading.value, reading.message.timestamp()});
+                _lock.v();
             }
         });
     }
@@ -734,8 +740,10 @@ class Listener {
     }
 
     std::vector<Arrival> arrivals() {
-        std::lock_guard<std::mutex> lock(_mutex);
-        return _arrivals;
+        _lock.p();
+        std::vector<Arrival> got = _arrivals;
+        _lock.v();
+        return got;
     }
 
     // The shortest time between two arrivals, in ms.
@@ -751,7 +759,7 @@ class Listener {
     Smart_Data<P> smart;
 
  private:
-    std::mutex _mutex;
+    Semaphore _lock{1};
     std::vector<Arrival> _arrivals;
     std::thread _reader;
 };
