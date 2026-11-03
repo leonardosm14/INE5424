@@ -27,9 +27,11 @@ Agents interact by Interest and Response. An agent that wants a datum sends an
 Interest naming its TEDS type and a period; every agent that makes that type
 answers with a Response on that period, on its own thread, until the interest
 stops being repeated. The type is the port of the logical address, so only
-those who want or make a type receive its frames. A producer answers at the
-greatest common divisor of its consumers' periods, and each consumer drops what
-comes sooner than it asked for.
+those who want or make a type receive its frames. An Interest addressed to the
+vehicle's own MAC, and the Responses to it, never leave the vehicle; the
+battery voltage is asked for that way. A producer answers at the greatest
+common divisor of its consumers' periods, and each consumer drops what comes
+sooner than it asked for.
 
 Each process calls `init()` once before talking. It brings the stack up in
 order: the raw socket and the PTP on the machines that have them, then it waits
@@ -49,7 +51,8 @@ from the timestamps the library stamped; and the one-way delay each vehicle's
 PTP measured while it calibrated. It stops at the first failure.
 
 The fleet test checks the serial logs before it lets the build pass: that every
-component came up and heard exactly the components it shared a quadrant with,
+component came up and heard exactly the components it shared a quadrant with
+(the battery voltage only from its own vehicle's ECU),
 with the right origin, nothing from another quadrant, and never faster than the
 period it asked for; that each RCU and RSU heard only its quadrant; that the
 vehicle that drives from one quadrant into another was heard in both; and that
@@ -108,9 +111,10 @@ vm/      the starter archive supplied by the course, unmodified
 
 There are two kinds, and they have different rights over the library.
 
-`tests/run-fleet.sh` is the acceptance test. It runs the application, and the
-application only ever names `stack.h`: `init()`, its agents, and the TEDS types.
-That includes the RCU and the RSUs, which are agents like any other.
+`tests/run-fleet.sh` is the acceptance test. It runs the application, which
+uses only what `stack.h` gives it: `init()`, `protocol()` and `local()`, its
+Agents, `Message`, and the TEDS types. The RCU and the RSUs are agents like any
+other.
 
 `tests/run-clock.sh` and `tests/run-gps.sh` boot one VM each, whose program is
 `tests/clock-test.cpp` or `tests/gps-test.cpp`, since the drivers only exist
