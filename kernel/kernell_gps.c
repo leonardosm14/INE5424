@@ -3,22 +3,15 @@
  * kernell_gps.c
  * INE5424
  *
- * The vehicle's simulated position on a 50 x 50 grid, read through
- * /dev/kernell_gps as the quadrant it falls in:
- *
- *   q1: x 0..24,  y 0..24     q2: x 25..49, y 0..24
- *   q4: x 0..24,  y 25..49    q3: x 25..49, y 25..49
- *
- * The vehicle drives straight toward a random destination at a random speed.
- * On arrival it sets off from there toward a new one. Every process of the VM
- * opens the same device, so they all read one position.
- *
- * Loaded with quadrant=N (1 to 4), the vehicle stays where it is instead of
- * driving: that is how an RSU, which never moves, and a reproducible test
- * place a machine.
+ * /dev/kernell_gps: the VM's position on the grid. The vehicle drives straight
+ * to random destinations, accelerating from rest to halfway and braking to a
+ * stop. quadrant=N pins it to that quadrant's centre; route=x0,y0,x1,y1,accel
+ * drives one fixed trip and parks.
  */
 
 #include <linux/fs.h>
+#include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -29,88 +22,154 @@
 
 #include "kernell_gps.h"
 
-#define GRID 50
-#define QUADRANT_SIZE 25
-#define MAX_SPEED 5
+#define GRID KERNELL_GPS_GRID
+#define QUADRANT_CENTER (GRID / 4)
+#define MIN_TRIP 200
+/* Millimetres per second squared: from 2 to 5 m/s^2, a road car. */
+#define MIN_ACCEL 2000
+#define MAX_ACCEL 5000
 
 static short kernell_gps_fixed;
 module_param_named(quadrant, kernell_gps_fixed, short, 0444);
 MODULE_PARM_DESC(quadrant, "stay in this quadrant (1 to 4) instead of driving");
 
+/* x0,y0,x1,y1,accel: one trip, the same on every boot, then parked at x1,y1. */
+static short kernell_gps_route[5];
+static int kernell_gps_route_count;
+module_param_array_named(route, kernell_gps_route, short, &kernell_gps_route_count, 0444);
+MODULE_PARM_DESC(route, "drive once from x0,y0 to x1,y1 at accel mm/s^2, then stop");
+
 static DEFINE_MUTEX(kernell_gps_lock);
 static bool kernell_gps_started;
-static time64_t kernell_gps_departure;
+static bool kernell_gps_arrived;
+static u32 kernell_gps_accel;
+static u64 kernell_gps_departure;
+/* Time to the halfway point, where the vehicle stops accelerating and brakes. */
+static u64 kernell_gps_half;
+/* The length of the trip, in millimetres. */
+static u64 kernell_gps_trip;
 static short kernell_gps_start_x;
 static short kernell_gps_start_y;
 static short kernell_gps_end_x;
 static short kernell_gps_end_y;
-/* Cells per second, never zero, so every trip ends. */
-static short kernell_gps_speed;
 
+static u64 kernell_gps_now_ms(void) {
+	return div_u64(ktime_get_ns(), NSEC_PER_MSEC);
+}
+
+static bool kernell_gps_routed(void) {
+	return kernell_gps_route_count == 5;
+}
+
+static short kernell_gps_on_grid(short value) {
+	return clamp_t(short, value, 0, GRID - 1);
+}
+
+/* Starts from where the last trip ended, or from anywhere the first time. */
 static void kernell_gps_new_trip(void) {
+	s64 dx, dy;
+
+	if (kernell_gps_routed()) {
+		kernell_gps_start_x = kernell_gps_on_grid(kernell_gps_route[0]);
+		kernell_gps_start_y = kernell_gps_on_grid(kernell_gps_route[1]);
+		kernell_gps_end_x = kernell_gps_on_grid(kernell_gps_route[2]);
+		kernell_gps_end_y = kernell_gps_on_grid(kernell_gps_route[3]);
+		kernell_gps_accel = clamp_t(u32, kernell_gps_route[4], MIN_ACCEL, MAX_ACCEL);
+		kernell_gps_started = true;
+		dx = kernell_gps_end_x - kernell_gps_start_x;
+		dy = kernell_gps_end_y - kernell_gps_start_y;
+		goto timed;
+	}
+
 	if (!kernell_gps_started) {
 		kernell_gps_start_x = get_random_u32_below(GRID);
 		kernell_gps_start_y = get_random_u32_below(GRID);
+		kernell_gps_accel = MIN_ACCEL + get_random_u32_below(MAX_ACCEL - MIN_ACCEL + 1);
 		kernell_gps_started = true;
 	} else {
 		kernell_gps_start_x = kernell_gps_end_x;
 		kernell_gps_start_y = kernell_gps_end_y;
 	}
-	kernell_gps_end_x = get_random_u32_below(GRID);
-	kernell_gps_end_y = get_random_u32_below(GRID);
-	kernell_gps_speed = 1 + get_random_u32_below(MAX_SPEED);
-	kernell_gps_departure = ktime_get_seconds();
+	do {
+		kernell_gps_end_x = get_random_u32_below(GRID);
+		kernell_gps_end_y = get_random_u32_below(GRID);
+		dx = kernell_gps_end_x - kernell_gps_start_x;
+		dy = kernell_gps_end_y - kernell_gps_start_y;
+	} while (dx * dx + dy * dy < (s64)MIN_TRIP * MIN_TRIP);
+
+timed:
+	kernell_gps_trip = int_sqrt((unsigned long)(dx * dx + dy * dy) * 1000000UL);
+	/* Half the way at a constant acceleration: d / 2 = a * T^2 / 2. */
+	kernell_gps_half = int_sqrt(div64_u64(kernell_gps_trip * 1000000ULL, kernell_gps_accel));
 }
 
-/* One axis of the straight line, stopping at the destination. */
-static short kernell_gps_axis(short from, short to, time64_t elapsed) {
-	s64 travelled = (s64)kernell_gps_speed * elapsed;
+/* How far along the straight line, in millimetres, after this many milliseconds. */
+static u64 kernell_gps_travelled(u64 elapsed) {
+	u64 left;
 
-	if (from < to) {
-		if (travelled >= to - from)
-			return to;
-		return from + travelled;
-	}
-	if (travelled >= from - to)
-		return to;
-	return from - travelled;
+	if (elapsed <= kernell_gps_half)
+		return div64_u64((u64)kernell_gps_accel * elapsed * elapsed, 2000000ULL);
+	left = 2 * kernell_gps_half - elapsed;
+	return kernell_gps_trip - div64_u64((u64)kernell_gps_accel * left * left, 2000000ULL);
+}
+
+static short kernell_gps_axis(short from, short to, u64 travelled) {
+	return from + div64_s64((s64)(to - from) * travelled, kernell_gps_trip);
+}
+
+/* The centre of a quadrant, numbered as in the header comment. */
+static void kernell_gps_centre(short quadrant, struct kernell_gps_position *position) {
+	position->x = QUADRANT_CENTER;
+	position->y = QUADRANT_CENTER;
+	if (quadrant == 2 || quadrant == 3)
+		position->x += GRID / 2;
+	if (quadrant == 3 || quadrant == 4)
+		position->y += GRID / 2;
 }
 
 static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
-	short x, y, quadrant;
-	time64_t elapsed;
+	struct kernell_gps_position position;
+	u64 now, elapsed, travelled;
 
 	if (cmd != KERNELL_GPS_GET)
 		return -ENOTTY;
 
-	if (kernell_gps_fixed >= 1 && kernell_gps_fixed <= 4)
-		return put_user(kernell_gps_fixed, (short __user *)arg);
+	if (kernell_gps_fixed >= 1 && kernell_gps_fixed <= 4) {
+		kernell_gps_centre(kernell_gps_fixed, &position);
+		if (copy_to_user((void __user *)arg, &position, sizeof(position)))
+			return -EFAULT;
+		return 0;
+	}
 
 	mutex_lock(&kernell_gps_lock);
-	if (!kernell_gps_started)
+	now = kernell_gps_now_ms();
+	if (!kernell_gps_started) {
 		kernell_gps_new_trip();
-	elapsed = ktime_get_seconds() - kernell_gps_departure;
-	x = kernell_gps_axis(kernell_gps_start_x, kernell_gps_end_x, elapsed);
-	y = kernell_gps_axis(kernell_gps_start_y, kernell_gps_end_y, elapsed);
-	if (x == kernell_gps_end_x && y == kernell_gps_end_y) {
+		kernell_gps_departure = now;
+	}
+	/* Each trip leaves the instant the last one arrived, whenever it is asked. */
+	while (!kernell_gps_arrived && now - kernell_gps_departure >= 2 * kernell_gps_half) {
+		if (kernell_gps_routed()) {
+			kernell_gps_arrived = true;
+			break;
+		}
+		kernell_gps_departure += 2 * kernell_gps_half;
 		kernell_gps_new_trip();
-		x = kernell_gps_start_x;
-		y = kernell_gps_start_y;
+	}
+	if (kernell_gps_arrived) {
+		position.x = kernell_gps_end_x;
+		position.y = kernell_gps_end_y;
+	} else {
+		elapsed = now - kernell_gps_departure;
+		travelled = kernell_gps_travelled(elapsed);
+		position.x = kernell_gps_axis(kernell_gps_start_x, kernell_gps_end_x, travelled);
+		position.y = kernell_gps_axis(kernell_gps_start_y, kernell_gps_end_y, travelled);
 	}
 	mutex_unlock(&kernell_gps_lock);
 
-	if (x < QUADRANT_SIZE) {
-		if (y < QUADRANT_SIZE)
-			quadrant = 1;
-		else
-			quadrant = 4;
-	} else {
-		if (y < QUADRANT_SIZE)
-			quadrant = 2;
-		else
-			quadrant = 3;
-	}
-	return put_user(quadrant, (short __user *)arg);
+	if (copy_to_user((void __user *)arg, &position, sizeof(position)))
+		return -EFAULT;
+	return 0;
 }
 
 static const struct file_operations kernell_gps_fops = {

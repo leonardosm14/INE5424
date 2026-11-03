@@ -2,249 +2,189 @@
  * vehicle.cpp
  * INE5424
  *
- * Copyright (c) 2026. All rights reserved.
+ * The program every VM boots. A vehicle forks one process per component and
+ * then acts as the vehicle's RCU, the gateway to the other machines. The same
+ * program runs the RSUs, one per quadrant, and the central RSU.
  */
-
-#include "app/vehicle.h"
 
 #include <sys/reboot.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <arpa/inet.h>
-#include <time.h>
-
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <memory>
 #include <thread>
+
+#include "app/component.h"
 
 namespace {
 
-// How many readings each component publishes before reporting and leaving.
-// Five components on five vehicles gives a few hundred request/response pairs,
-// enough to throw away the warm-up and still have something to measure.
-constexpr unsigned int MESSAGES = 20;
+// How long each component runs once its clock is synchronised.
+const unsigned int SECONDS = 20;
+const std::uint32_t VELOCITY_PERIOD_US = 1000000;
 
-typedef std::unique_ptr<Component> (*Assembly)(unsigned int);
+const unsigned int RSU_FIRST_ID = 250;
+const unsigned int RSU_COUNT = 4;
+const unsigned int CENTRAL_ID = 254;
 
-template <typename T>
-std::unique_ptr<Component> assemble(unsigned int vehicle) {
-    return std::unique_ptr<Component>(new T(vehicle));
+const unsigned int COMPONENTS = 5;
+
+// Speed from how far the GPS moved the vehicle since the last reading, mm/s.
+class Speedometer {
+ public:
+    explicit Speedometer(const Position &here)
+            : _last(here), _at(std::chrono::steady_clock::now()) {
+    }
+
+    std::int32_t read(const Position &here) {
+        auto now = std::chrono::steady_clock::now();
+        double seconds = std::chrono::duration<double>(now - _at).count();
+        double metres = std::hypot(here.x() - _last.x(), here.y() - _last.y());
+        _last = here;
+        _at = now;
+        return seconds > 0 ? static_cast<std::int32_t>(metres * 1000 / seconds) : 0;
+    }
+
+ private:
+    Position _last;
+    std::chrono::steady_clock::time_point _at;
+};
+
+void run_component(unsigned int vehicle, unsigned int index) {
+    switch (index) {
+        case 0:
+            Sensor(vehicle).run(SECONDS);
+            break;
+        case 1:
+            Powertrain(vehicle).run(SECONDS);
+            break;
+        case 2:
+            ECU(vehicle).run(SECONDS);
+            break;
+        case 3:
+            Actuator(vehicle).run(SECONDS);
+            break;
+        case 4:
+            Fusor(vehicle).run(SECONDS);
+            break;
+    }
 }
 
-// One entry per process: which kind of Component each child turns into.
-const Assembly ASSEMBLY[] = {&assemble<Sensor>, &assemble<Powertrain>, &assemble<ECU>,
-                             &assemble<Actuator>, &assemble<Fusor>};
+int component_process(unsigned int vehicle, unsigned int index) {
+    try {
+        init(Station::COMPONENT);
+        run_component(vehicle, index);
+        finish();
+        return 0;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "vm%u component %u: %s\n", vehicle, index, error.what());
+        return 1;
+    }
+}
 
-constexpr unsigned int COMPONENTS = sizeof(ASSEMBLY) / sizeof(*ASSEMBLY);
+// The RCU produces the vehicle's speed and wants the other vehicles'. It keeps
+// reading until the components are done.
+int run_vehicle(unsigned int id) {
+    pid_t child[COMPONENTS];
+    unsigned int started = 0;
+    for (; started < COMPONENTS; ++started) {
+        child[started] = fork();
+        if (child[started] == 0) {
+            std::exit(component_process(id, started));
+        }
+        if (child[started] < 0) {
+            break;
+        }
+    }
+    int failures = started == COMPONENTS ? 0 : 1;
 
-// The machines the fleet test boots as RSUs, one per quadrant: the ids from
-// the starter's launcher that never collide with a vehicle. Which quadrant a
-// machine is in is the GPS's to say, and an RSU is told at boot.
-constexpr unsigned int RSU_FIRST_ID = 250;
-constexpr unsigned int RSU_COUNT = 4;
-// The central RSU, in no quadrant, which the four RSUs take their time from.
-constexpr unsigned int CENTRAL_ID = 254;
+    // After the fork: the raw socket and its threads belong to this process only.
+    init(Station::GATEWAY);
+    {  // the RCU's agent goes before finish()
+        Speedometer speedometer(Agent::position());
+        Agent rcu(protocol(), local(ROLE_RCU));
+        rcu.produce(TEDS::VELOCITY, [&speedometer] { return speedometer.read(Agent::position()); });
+        rcu.subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
 
-// The vehicle is the machine, so when it finishes the machine goes down. That
-// is what lets the fleet test wait on the QEMU processes instead of scraping
-// their console. Guarded by the boot parameter our launcher passes, so running
-// this binary anywhere else can never power anything off.
-bool booted_as_vehicle() {
+        std::uint32_t heard = 0;
+        unsigned int foreign = 0;
+        std::thread listener([&rcu, &heard, &foreign] {
+            Agent::Reading reading;
+            while (rcu.receive(&reading)) {
+                if (reading.message.origin().position.quadrant() != rcu.position().quadrant()) {
+                    ++foreign;
+                }
+                if (vehicle_of(reading.message) < 32) {
+                    heard |= 1u << vehicle_of(reading.message);
+                }
+            }
+        });
+
+        for (unsigned int index = 0; index < started; ++index) {
+            int status = 0;
+            waitpid(child[index], &status, 0);
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                ++failures;
+            }
+        }
+
+        rcu.stop();
+        listener.join();
+        unsigned int peers = 0;
+        for (unsigned int vehicle = 0; vehicle < 32; ++vehicle) {
+            if (heard & (1u << vehicle)) {
+                ++peers;
+            }
+        }
+        std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u who=%s\n", id,
+                    rcu.position().quadrant(), peers, foreign, list_of(heard).c_str());
+    }
+    finish();
+    return failures == 0 ? 0 : 1;
+}
+
+// Wants the speed of the vehicles in its quadrant; runs until the test stops it.
+int run_rsu() {
+    init(Station::RSU);
+    Agent rsu(protocol(), local(ROLE_RSU));
+    short quadrant = rsu.position().quadrant();
+    std::printf("RSU ready quad=%d\n", quadrant);
+    rsu.subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
+    std::uint32_t heard = 0;
+    Agent::Reading reading;
+    while (rsu.receive(&reading)) {
+        unsigned int vehicle = vehicle_of(reading.message);
+        if (vehicle < 32 && (heard & (1u << vehicle)) == 0) {
+            heard |= 1u << vehicle;
+            std::printf("RSU HEARD quad=%d vehicle=%u\n", quadrant, vehicle);
+        }
+    }
+    return 0;
+}
+
+// There for its clock only: its PTP answers on the receive thread.
+int run_central() {
+    init(Station::CENTRAL);
+    std::printf("RSU ready central\n");
+    for (;;) {
+        pause();
+    }
+}
+
+bool booted_in_vm() {
+    char text[1024] = {};
     std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
     if (cmdline == nullptr) {
         return false;
     }
-    char parameters[1024] = {};
-    std::size_t length = std::fread(parameters, 1, sizeof(parameters) - 1, cmdline);
+    std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
     std::fclose(cmdline);
-    parameters[length] = '\0';
-    return std::strstr(parameters, "so2.vm_id=") != nullptr;
-}
-
-}  // namespace
-
-int Vehicle::run() {
-    pid_t child[COMPONENTS];
-    unsigned int started = 0;
-    bool complete = true;
-
-    for (unsigned int index = 0; index < COMPONENTS; ++index) {
-        child[index] = fork();
-        if (child[index] == 0) {
-            // exit() rather than _exit(): this component's stack lives in
-            // function-local statics and only exit() destroys them, which stops
-            // the receive thread and leaves the bus. Nothing is buffered here,
-            // so flushing an inherited buffer cannot duplicate output.
-            std::exit(run_component(index));
-        }
-        if (child[index] < 0) {
-            std::fprintf(stderr, "vm%u: failed to fork component %u\n", _id, index);
-            complete = false;
-            break;
-        }
-        ++started;
-    }
-
-    // Only now, never before the fork. The RCU's stack opens the raw socket,
-    // and the kernel records this process as the owner of its SIGIO, and it
-    // starts threads; fork() would copy the socket into every child but none of
-    // the threads. The components meanwhile wait in their own end-points for
-    // this one to synchronise the vehicle's clock.
-    std::unique_ptr<Endpoint> rcu;
-    if (complete) {
-        try {
-            rcu.reset(new Endpoint(channel(), local(PORT_RCU)));
-        } catch (const std::exception &error) {
-            // The components then wait for a clock that never comes, and the
-            // fleet's timeout ends the run; this line says why.
-            std::fprintf(stderr, "vm%u: %s\n", _id, error.what());
-            complete = false;
-        }
-    }
-
-    // The RCU hears everything broadcast, so it reads until the very end:
-    // a queue nobody drains would keep the buffers the bridging needs.
-    std::uint32_t heard = 0;
-    unsigned int foreign = 0;
-    std::thread listener;
-    if (rcu) {
-        Endpoint *endpoint = rcu.get();
-        listener = std::thread([endpoint, &heard, &foreign] {
-            Message message;
-            while (endpoint->receive(&message)) {
-                if (message.size() < sizeof(Payload)) {
-                    continue;
-                }
-                if (message.origin().quad != endpoint->quadrant()) {
-                    ++foreign;
-                }
-                Payload data;
-                std::memcpy(&data, message.data(), sizeof(data));
-                if (data.kind == KIND_HELLO && data.vehicle < 32) {
-                    heard |= 1u << data.vehicle;
-                }
-            }
-        });
-        announce(endpoint);
-    }
-
-    // Wait for the components already started even if a later step failed,
-    // otherwise they outlive the vehicle.
-    int failures = complete ? 0 : 1;
-    for (unsigned int index = 0; index < started; ++index) {
-        int status = 0;
-        waitpid(child[index], &status, 0);
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            ++failures;
-        }
-    }
-
-    if (rcu) {
-        rcu->stop();
-        listener.join();  // nothing else touches `heard`, so it is final after this
-        short quadrant = rcu->quadrant();
-        rcu.reset();
-        char who[128];
-        unsigned int length = 0;
-        unsigned int peers = 0;
-        for (unsigned int bit = 0; bit < 32; ++bit) {
-            if ((heard & (1u << bit)) == 0) {
-                continue;
-            }
-            ++peers;
-            int written = std::snprintf(who + length, sizeof(who) - length, "%s%u",
-                                        length == 0 ? "" : ",", bit);
-            if (written > 0 && static_cast<unsigned int>(written) < sizeof(who) - length) {
-                length += static_cast<unsigned int>(written);
-            }
-        }
-        who[length] = '\0';
-        std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u who=%s\n", _id, quadrant, peers,
-                    foreign, who);
-    }
-
-    return failures == 0 ? 0 : 1;
-}
-
-// Over the same API the components use: same Endpoint, same Message, to
-// everyone. Like any other agent, it names no layer below its own end-point.
-void Vehicle::announce(Endpoint *endpoint) {
-    timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    for (unsigned int seq = 0; seq < _messages; ++seq) {
-        Payload hello = {};
-        hello.kind = KIND_HELLO;
-        hello.vehicle = static_cast<std::uint8_t>(_id);
-        hello.port = htons(PORT_RCU);
-        hello.seq = htonl(seq);
-
-        Message message(&hello, sizeof(hello));
-        endpoint->send(&message);
-
-        advance(&deadline, PERIOD_NS);
-        wait_until(deadline);
-    }
-}
-
-int Vehicle::run_component(unsigned int index) {
-    try {
-        std::unique_ptr<Component> component = ASSEMBLY[index](_id);
-        component->run(_messages);
-        return 0;
-    } catch (const std::exception &error) {
-        std::fprintf(stderr, "vm%u component %u: %s\n", _id, index, error.what());
-        return 1;
-    }
-}
-
-namespace {
-
-// The roadside unit: fixed in one quadrant, and the machine every vehicle in it
-// takes its time from. It runs until the fleet test stops its machine, and says
-// which vehicle it hears the first time it hears it, so the log is complete
-// whenever it is cut.
-int run_rsu() {
-    try {
-        Endpoint rsu(channel(), local(PORT_RSU));
-        std::printf("RSU ready quad=%d\n", rsu.quadrant());
-        std::uint32_t heard = 0;
-        Message message;
-        while (rsu.receive(&message)) {
-            if (message.size() < sizeof(Payload)) {
-                continue;
-            }
-            Payload data;
-            std::memcpy(&data, message.data(), sizeof(data));
-            if (data.vehicle < 32 && (heard & (1u << data.vehicle)) == 0) {
-                heard |= 1u << data.vehicle;
-                std::printf("RSU HEARD quad=%d vehicle=%u\n", rsu.quadrant(), data.vehicle);
-            }
-        }
-        return 0;
-    } catch (const std::exception &error) {
-        std::fprintf(stderr, "rsu: %s\n", error.what());
-        return 1;
-    }
-}
-
-// The central RSU hears only what is stamped for no quadrant, which is nothing
-// an application sends. It is there for its clock.
-int run_central() {
-    try {
-        Endpoint central(channel(), local(PORT_CENTRAL));
-        std::printf("RSU ready central\n");
-        Message message;
-        while (central.receive(&message)) {
-        }
-        return 0;
-    } catch (const std::exception &error) {
-        std::fprintf(stderr, "central rsu: %s\n", error.what());
-        return 1;
-    }
+    text[length] = '\0';
+    return std::strstr(text, "so2.vm_id=") != nullptr;
 }
 
 }  // namespace
@@ -252,24 +192,30 @@ int run_central() {
 int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    const char *id = std::getenv("SO2_VM_ID");
-    if (id == nullptr || std::atoi(id) <= 0) {
+    const char *text = std::getenv("SO2_VM_ID");
+    unsigned int id = text == nullptr ? 0 : static_cast<unsigned int>(std::atoi(text));
+    if (id == 0) {
         std::fprintf(stderr, "SO2_VM_ID is not set; /init exports it from so2.vm_id\n");
         return 1;
     }
-    unsigned int machine = static_cast<unsigned int>(std::atoi(id));
-    if (machine == CENTRAL_ID) {
-        return run_central();
-    }
-    if (machine >= RSU_FIRST_ID && machine < RSU_FIRST_ID + RSU_COUNT) {
-        return run_rsu();
+
+    int result = 0;
+    try {
+        if (id == CENTRAL_ID) {
+            return run_central();
+        }
+        if (id >= RSU_FIRST_ID && id < RSU_FIRST_ID + RSU_COUNT) {
+            return run_rsu();
+        }
+        result = run_vehicle(id);
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "vm%u: %s\n", id, error.what());
+        return 1;
     }
 
-    Vehicle vehicle(static_cast<unsigned int>(std::atoi(id)), MESSAGES);
-    int result = vehicle.run();
-
-    if (booted_as_vehicle()) {
-        std::printf("VEHICLE %s finished with status %d, powering off\n", id, result);
+    // The fleet test waits for the VM to power off; never power off anything else.
+    std::printf("VEHICLE %u finished with status %d, powering off\n", id, result);
+    if (booted_in_vm()) {
         reboot(RB_POWER_OFF);
     }
     return result;

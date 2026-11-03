@@ -1,9 +1,7 @@
 #!/bin/bash
-# Boots two VMs on an image whose program is the GPS test, and reads their
-# verdicts off the console. One boots as a vehicle, free to drive, and has to
-# answer a quadrant from 1 to 4. The other is told its quadrant on the kernel
-# command line, as an RSU is, and has to stay in it. Each VM powers itself off
-# once the test is done, so this waits on an event and never on a timer.
+# Boots two VMs running the GPS test: a free vehicle, which must move, stay on
+# the grid and accelerate, and one pinned to quadrant 3, which must stay at its
+# centre.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -24,14 +22,17 @@ boot() {
 boot gps-vehicle ""
 boot gps-rsu "so2.quadrant=3"
 
-if ! grep -aq 'GPS quadrant=[1-4] in_range=1' "$DIR/gps-vehicle.log"; then
-    echo "gps: a vehicle did not get a quadrant from 1 to 4:" >&2
+if ! grep -aq 'GPS x=[0-9]* y=[0-9]* quadrant=[1-4] on_grid=1 constant=0 moved=1 smooth=1 accelerating=1' \
+        "$DIR/gps-vehicle.log"; then
+    echo "gps: a vehicle did not accelerate smoothly across the grid:" >&2
     grep -a 'GPS' "$DIR/gps-vehicle.log" >&2 || echo "  the test never reported; see $DIR/gps-vehicle.log" >&2
     exit 1
 fi
-if ! grep -aq 'GPS quadrant=3 in_range=1 constant=1' "$DIR/gps-rsu.log"; then
-    echo "gps: a machine told to stay in quadrant 3 did not:" >&2
+# The centre of quadrant 3, the one told on the command line.
+if ! grep -aq 'GPS x=750 y=750 quadrant=3 on_grid=1 constant=1 moved=0 smooth=1 accelerating=0' \
+        "$DIR/gps-rsu.log"; then
+    echo "gps: a machine told to stay in quadrant 3 did not stay at its centre, 750 750:" >&2
     grep -a 'GPS' "$DIR/gps-rsu.log" >&2 || echo "  the test never reported; see $DIR/gps-rsu.log" >&2
     exit 1
 fi
-echo "gps: inside a VM, the driver places a vehicle in a quadrant from 1 to 4, and keeps a machine told its quadrant where it was put"
+echo "gps: inside a VM, the driver answers where a vehicle is, which accelerates from rest and never moves faster than it can, and keeps a machine told its quadrant at the centre of it"

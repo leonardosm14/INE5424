@@ -2,17 +2,14 @@
  * communicator.h
  * INE5424
  *
- * The end-point the application sees. It observes the protocol on its own port
- * and sleeps on a semaphore until something arrives for it, so receiving never
- * has to be arranged with the sender beforehand. With Message, Port and the
- * channel() and local() of stack.h, it is the whole surface an application
- * touches.
- *
- * Copyright (c) 2026. All rights reserved.
+ * The end-point an application holds. It observes its port on the Protocol,
+ * and any other it listens on, and receive() sleeps until something arrives.
  */
 
 #ifndef COMMUNICATOR_H_
 #define COMMUNICATOR_H_
+
+#include <vector>
 
 #include "lib/include/message.h"
 #include "lib/include/observer.h"
@@ -28,81 +25,63 @@ class Communicator final
  public:
     typedef typename Channel::Buffer Buffer;
     typedef typename Channel::Address Address;
+    typedef typename Channel::Port Port;
 
     Communicator(Channel *channel, Address address) : _channel(channel), _address(address) {
-        _channel->attach(this, address);
+        listen(address.port());
     }
 
     ~Communicator() {
-        Channel::detach(this, _address);
+        stop();
     }
 
-    // The destination travels in the message, as the logical address the
-    // Protocol decides the medium from. A message that names none goes to
-    // everyone; the link layer is broadcast either way.
+    // Also what is sent to this port, as an Agent does with each type it wants
+    // or makes.
+    void listen(Port port) {
+        for (Port known : _ports) {
+            if (known == port) {
+                return;
+            }
+        }
+        _ports.push_back(port);
+        _channel->attach(this, Address(_address.paddr(), port));
+    }
+
+    // To the message's destination, or to everyone when it names none.
     bool send(const Message *message) {
         Address to(message->destination().paddr, message->destination().port);
         if (!to) {
             to = Channel::Address::BROADCAST;
         }
-        return (_channel->send(_address, to, message->data(), message->size()) > 0);
+        return _channel->send(_address, to, message->data(), message->size()) > 0;
     }
 
-    // The machine's synchronised time, the clock every message is stamped with,
-    // so a receiver can tell how long ago a message was produced: now() minus
-    // Message::timestamp(), the same for a message from a sibling and from
-    // another vehicle.
-    long long now() const {
-        return Channel::now();
-    }
-
-    // The quadrant this machine is in, the one a message must have been sent
-    // from to get here.
-    short quadrant() const {
-        return Channel::quadrant();
-    }
-
-    // Detaches first so nothing more is delivered here, then posts the semaphore
-    // once. What was already queued still comes out of receive() normally, and
-    // the extra post is what makes the call after the last of them return false
-    // instead of blocking. No buffer stays stuck in an end-point that stopped
-    // reading. There is no way back: an end-point that reads past that false
-    // would block for good.
-    void stop() {
-        _channel->detach(this, _address);
-        Observer::stop();
-    }
-
+    // False once stop() was called and what had arrived was read.
     bool receive(Message *message) {
-        Buffer *buf = Observer::updated();  // block until a notification is triggered
+        Buffer *buf = Observer::updated();
         if (buf == nullptr) {
-            return false;  // released by Concurrent_Observer::stop()
+            return false;
         }
-        // The sender and the origin timestamp come from the headers the frame
-        // already carries, and go into the message so it can be answered and
-        // placed in time: M = {origin, timestamp, payload}.
-        Address from;
-        long long timestamp = 0;
-        short quad = 0;
-        int size = _channel->receive(buf, &from, &timestamp, &quad, message->data(),
-                                     Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port(), quad);
-        message->timestamp(timestamp);
-        message->size(size);
+        _channel->receive(buf, message);
         return true;
     }
 
+    void stop() {
+        for (Port port : _ports) {
+            Channel::detach(this, Address(_address.paddr(), port));
+        }
+        Observer::stop();
+    }
+
  private:
-    // The specification writes this, and it is where a notification lands: the
-    // protocol's observed calls it and it forwards to the queueing update in
-    // Concurrent_Observer. `override` makes the compiler check the two match.
     void update(typename Channel::Observed *, typename Channel::Observer::Observing_Condition c,
                 Buffer *buf) override {
-        Observer::update(c, buf);  // releases the thread waiting for data
+        Observer::update(c, buf);
     }
 
     Channel *_channel;
     Address _address;
+    std::vector<Port> _ports;
 };
 
 #endif  // COMMUNICATOR_H_

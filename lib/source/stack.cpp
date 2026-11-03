@@ -1,41 +1,51 @@
 /**
  * stack.cpp
  * INE5424
- *
- * Copyright (c) 2026. All rights reserved.
  */
 
 #include "lib/include/stack.h"
 
 namespace {
 
-struct Stack {
-    Network_Interface nic;
-    Channel channel{&nic};
+// NIC and Protocol have protected constructors, as the specification has them.
+class Bus : public NIC<Shared_Engine> {
+ public:
+    using NIC::stop;
+};
 
-    // The receive thread starts once the whole stack exists and stops before
-    // any part of it ceases to. Without this, ~Channel runs while the thread is
-    // still draining, and a notification reaches a Protocol whose vptr the
-    // derived destructor has already rewritten.
+class Stack_Protocol : public Protocol<> {
+ public:
+    explicit Stack_Protocol(NIC<Shared_Engine> *nic) : Protocol(nic) {
+    }
+};
+
+struct Stack {
+    Bus nic;
+    Stack_Protocol protocol{&nic};
+
+    // The receive thread stops before the Protocol it notifies is destroyed.
     ~Stack() {
         nic.stop();
     }
 };
 
-Stack &stack() {
-    static Stack stack;
-    // Only here, with the whole stack up. Started any earlier, the receive
-    // thread could notify a Protocol whose constructor had not finished.
-    stack.nic.start();
-    return stack;
-}
+Stack *stack = nullptr;
 
 }  // namespace
 
-Channel *channel() {
-    return &stack().channel;
+void init(Station station) {
+    stack = new Stack;
+    Protocol<>::init(station);
+}
+
+void finish() {
+    delete stack;
+}
+
+Protocol<> *protocol() {
+    return &stack->protocol;
 }
 
 Address local(Port port) {
-    return Address(stack().nic.address(), port);
+    return Address(stack->nic.address(), port);
 }

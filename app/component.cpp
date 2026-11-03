@@ -1,211 +1,102 @@
 /**
  * component.cpp
  * INE5424
- *
- * Copyright (c) 2026. All rights reserved.
  */
 
 #include "app/component.h"
 
-#include <arpa/inet.h>
-#include <time.h>
-
-#include <cerrno>
+#include <chrono>
 #include <cstdio>
-#include <cstring>
 #include <thread>
 
-void advance(timespec *deadline, long nanoseconds) {
-    deadline->tv_nsec += nanoseconds;
-    while (deadline->tv_nsec >= 1000L * 1000 * 1000) {
-        deadline->tv_nsec -= 1000L * 1000 * 1000;
-        ++deadline->tv_sec;
-    }
-}
-
-// clock_nanosleep returns the error instead of setting errno, and an absolute
-// sleep cut short by a signal does not resume by itself.
-void wait_until(const timespec &deadline) {
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, nullptr) == EINTR) {
-    }
-}
-
-namespace {
-
-std::int32_t to_network(std::int32_t value) {
-    return static_cast<std::int32_t>(htonl(static_cast<std::uint32_t>(value)));
-}
-
-}  // namespace
-
-Component::Component(const char *role, Role port, unsigned int vehicle)
+Component::Component(const char *role, Role port, unsigned int vehicle, std::uint32_t period_us)
         : _role(role),
           _port(port),
           _vehicle(vehicle),
+          _period(period_us),
           _random(vehicle * 16 + port),
           _address(local(port)),
-          _endpoint(channel(), _address),
-          _sent(0),
-          _received(0),
-          _wrong_origin(0),
-          _foreign(0),
-          _peers(0),
-          _heard{} {
+          _smart(protocol(), _address) {
 }
 
-void Component::run(unsigned int messages) {
+void Component::run(unsigned int seconds) {
     std::printf("READY vm=%u port=%u role=%s\n", _vehicle, _port, _role);
+    _start = _smart.position();
+    _smart.produce(TYPE_OF[_port], [this] { return produce(); });
+    for (unsigned int role = ROLE_SENSOR; role < MAX_ROLES; ++role) {
+        // The battery only matters inside the vehicle, so that interest, and
+        // its answers, never leave it.
+        Ethernet::Address whom =
+                role == ROLE_ECU ? _address.paddr() : Ethernet::Address::BROADCAST;
+        _smart.subscribe(TYPE_OF[role], _period, whom);
+    }
 
-    std::thread publisher(&Component::publish, this, messages);
-    serve();
-    publisher.join();
+    std::thread listener(&Component::serve, this);
+    std::this_thread::sleep_for(std::chrono::seconds(seconds));
+    _smart.stop();
+    listener.join();
 
-    report();
+    report(seconds);
     report_latency();
 }
 
-// Five components share one serial console, so a report goes out as one line in
-// one write rather than being built up by successive printfs.
-void Component::report() const {
-    char peers[128];
-    unsigned int length = 0;
-    for (unsigned int peer = 0; peer < 32; ++peer) {
-        if ((_peers & (1u << peer)) == 0) {
-            continue;
+void Component::serve() {
+    Reading reading;
+    while (_smart.receive(&reading)) {
+        const Message::Origin &origin = reading.message.origin();
+        ++_received;
+        if (origin.port >= MAX_ROLES || TYPE_OF[origin.port] != reading.type) {
+            ++_wrong_origin;
         }
-        // snprintf returns the length the output would have had, not what fit,
-        // so on truncation stop here instead of pushing the cursor past the end
-        // of the array.
-        int written = std::snprintf(peers + length, sizeof(peers) - length, "%s%u",
-                                    length == 0 ? "" : ",", peer);
-        if (written < 0 || static_cast<unsigned int>(written) >= sizeof(peers) - length) {
-            break;
+        if (origin.position.quadrant() != _smart.position().quadrant()) {
+            ++_foreign;
         }
-        length += static_cast<unsigned int>(written);
+        unsigned int vehicle = vehicle_of(reading.message);
+        if (vehicle < 32) {
+            _peers |= 1u << vehicle;
+        }
+        if (vehicle < MAX_VEHICLES && origin.port < MAX_ROLES) {
+            ++_heard[vehicle][origin.port];
+        }
+        react(reading);
     }
-    peers[length] = '\0';
+}
 
+// One printf, since five processes share the console.
+void Component::report(unsigned int seconds) {
     unsigned int sources = 0;
     unsigned int scarcest = 0;
-    unsigned int gaps = 0;
-    for (unsigned int vehicle = 0; vehicle < MAX_VEHICLES; ++vehicle) {
-        for (unsigned int role = 0; role < MAX_ROLES; ++role) {
-            const Source &source = _heard[vehicle][role];
-            if (source.count == 0) {
+    unsigned int most = 0;
+    for (const auto &vehicle : _heard) {
+        for (unsigned int count : vehicle) {
+            if (count == 0) {
                 continue;
             }
             ++sources;
-            if (scarcest == 0 || source.count < scarcest) {
-                scarcest = source.count;
+            if (scarcest == 0 || count < scarcest) {
+                scarcest = count;
             }
-            // Every sequence between the first and the last heard should be
-            // there. Boot skew cannot explain a hole, it only moves the first
-            // one. This compares counts, so a duplicate would hide a loss; the
-            // only frame that ever comes back twice is our own echo, and the
-            // library drops that one by source address.
-            unsigned int span = source.last - source.first + 1;
-            if (span > source.count) {
-                gaps += span - source.count;
+            if (count > most) {
+                most = count;
             }
         }
     }
-
-    std::printf("RESULT vm=%u port=%u role=%s quad=%d sent=%u received=%u sources=%u "
-                "scarcest=%u gaps=%u wrong_origin=%u foreign=%u peers=%s\n",
-                _vehicle, _port, _role, _endpoint.quadrant(), _sent, _received, sources, scarcest,
-                gaps, _wrong_origin, _foreign, peers);
+    Position here = _smart.position();
+    std::printf("RESULT vm=%u port=%u role=%s quad=%d x=%d y=%d start_quad=%d start_x=%d "
+                "start_y=%d seconds=%u period_us=%u sent=%u received=%u sources=%u scarcest=%u "
+                "most=%u wrong_origin=%u foreign=%u peers=%s\n",
+                _vehicle, _port, _role, here.quadrant(), here.x(), here.y(), _start.quadrant(),
+                _start.x(), _start.y(), seconds, _period, _smart.sent(), _received, sources,
+                scarcest, most, _wrong_origin, _foreign, list_of(_peers).c_str());
 }
 
-void Component::publish(unsigned int messages) {
-    timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-
-    for (unsigned int seq = 0; seq < messages; ++seq) {
-        Payload data = {};
-        data.kind = KIND_DATA;
-        data.vehicle = static_cast<std::uint8_t>(_vehicle);
-        data.port = htons(_port);
-        data.seq = htonl(seq);
-        data.value = to_network(produce());
-
-        if (send(data)) {
-            ++_sent;
-        }
-
-        advance(&deadline, PERIOD_NS);
-        wait_until(deadline);
-    }
-
-    std::printf("DONE vm=%u port=%u sent=%u\n", _vehicle, _port, _sent);
-    _endpoint.stop();  // wakes serve(), which is sitting in receive()
-}
-
-void Component::serve() {
-    Message message;
-    while (_endpoint.receive(&message)) {
-        if (message.size() < sizeof(Payload)) {
-            continue;
-        }
-        Payload data;
-        std::memcpy(&data, message.data(), sizeof(data));
-
-        ++_received;
-        if (message.origin().port != ntohs(data.port)) {
-            ++_wrong_origin;
-        }
-        if (message.origin().quad != _endpoint.quadrant()) {
-            ++_foreign;
-        }
-        if (data.vehicle < 32) {
-            _peers |= 1u << data.vehicle;
-        }
-        if (data.kind == KIND_DATA && data.vehicle < MAX_VEHICLES && ntohs(data.port) < MAX_ROLES) {
-            Source &source = _heard[data.vehicle][ntohs(data.port)];
-            std::uint32_t seq = ntohl(data.seq);
-            if (source.count == 0 || seq < source.first) {
-                source.first = seq;
-            }
-            if (source.count == 0 || seq > source.last) {
-                source.last = seq;
-            }
-            ++source.count;
-        }
-        react(message, data);
-    }
-}
-
-bool Component::send(const Payload &payload, const Message::Destination *to) {
-    Message message(&payload, sizeof(payload));
-    if (to != nullptr) {
-        message.destination(to->paddr, to->port);
-    }
-    return _endpoint.send(&message);
-}
-
-// Only its own vehicle's sensor: a component of another vehicle cannot be
-// addressed, since everything between vehicles goes to everyone.
-void ECU::react(const Message &message, const Payload &data) {
-    if (data.kind != KIND_DATA || message.origin().port != ROLE_SENSOR || !own(message)) {
-        return;
-    }
-    Payload reply = {};
-    reply.kind = KIND_REPLY;
-    reply.vehicle = static_cast<std::uint8_t>(vehicle());
-    reply.port = htons(port());
-    reply.seq = data.seq;
-
-    send(reply, &message.origin());
-}
-
-// Two ages, on the clock the library stamps with: its own ECU's answer, which
-// crossed shared memory, and the other vehicles' sensor readings, which crossed
-// the network and arrive on clocks the PTP keeps together.
-void Sensor::react(const Message &message, const Payload &data) {
-    bool answer = data.kind == KIND_REPLY;
-    bool remote_reading = data.kind == KIND_DATA && message.origin().port == ROLE_SENSOR &&
-                          !own(message);
-    if (answer || remote_reading) {
-        _samples.push_back(Sample{answer, ntohl(data.seq), age(message)});
+void Sensor::react(const Reading &reading) {
+    unsigned int from = vehicle_of(reading.message);
+    Port port = reading.message.origin().port;
+    if (own(reading) && port == ROLE_ECU) {
+        _samples.push_back(Sample{true, _from_ecu++, age(reading)});
+    } else if (!own(reading) && port == ROLE_SENSOR && from < MAX_VEHICLES) {
+        _samples.push_back(Sample{false, _from_sensor[from]++, age(reading)});
     }
 }
 

@@ -2,70 +2,57 @@
  * message.h
  * INE5424
  *
- * What the application hands to a Communicator and gets back from it. A message
- * is M = {origin, timestamp, payload}: the opaque payload the application fills,
- * plus the origin and the timestamp the library fills on reception, so the
- * message can be answered and placed in time. Where it goes is the message's
- * too: the Communicator takes the destination from here.
- *
- * Copyright (c) 2026. All rights reserved.
+ * M = {origin, timestamp, payload}. The application fills the payload and,
+ * to address someone, the destination; the library fills origin and
+ * timestamp, and on arrival the destination it was sent to.
  */
 
 #ifndef MESSAGE_H_
 #define MESSAGE_H_
 
+#include <cstdint>
 #include <cstring>
 
 #include "lib/include/ethernet.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/traits.h"
 
 class Message {
  public:
-    // Physical address plus port: unique network-wide, so a receiver can reply
-    // to the exact sender without the payload having to carry it. The same pair
-    // names where a message goes.
     struct Destination {
         Ethernet::Address paddr;
-        unsigned short port;
+        std::uint32_t port;
     };
     struct Origin : Destination {
-        short quad;
+        Position position;
     };
 
     static const unsigned int MAX_SIZE = Traits<Message>::MAX_SIZE;
 
     Message() : _origin{}, _destination{}, _timestamp(0), _size(0), _data{} {
     }
-
-    Message(const void *data, unsigned int size)
-            : _origin{}, _destination{}, _timestamp(0), _size(0), _data{} {
+    Message(const void *data, unsigned int size) : Message() {
         this->data(data, size);
     }
 
-    // Left unset, it is the null address, and the Communicator sends to
-    // everyone. Set to the origin of a message, it answers that sender.
+    // Left null, the message goes to everyone.
     const Destination &destination() const {
         return _destination;
     }
-
-    void destination(Ethernet::Address paddr, unsigned short port) {
-        _destination.paddr = paddr;
-        _destination.port = port;
+    void destination(Ethernet::Address paddr, std::uint32_t port) {
+        _destination = Destination{paddr, port};
     }
 
     const Origin &origin() const {
         return _origin;
     }
-
-    void origin(Ethernet::Address paddr, unsigned short port, short quad = 0) {
+    void origin(Ethernet::Address paddr, std::uint32_t port, Position position = Position()) {
         _origin.paddr = paddr;
         _origin.port = port;
-        _origin.quad = quad;
+        _origin.position = position;
     }
 
-    // The synchronised time the message was stamped with at its origin, in
-    // nanoseconds. The library fills it on reception; an application reads it to
-    // know when a reading was taken, network-wide. M = {origin, timestamp, payload}.
+    // Synchronised time at the origin, in ns.
     long long timestamp() const {
         return _timestamp;
     }
@@ -79,9 +66,8 @@ class Message {
     const void *data() const {
         return _data;
     }
-
     void data(const void *data, unsigned int size) {
-        _size = size > MAX_SIZE ? MAX_SIZE : size;
+        this->size(size);
         std::memcpy(_data, data, _size);
     }
 

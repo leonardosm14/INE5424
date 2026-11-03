@@ -2,12 +2,8 @@
  * list.h
  * INE5424
  *
- * The two containers the API specification names. Ordered_List holds observers
- * indexed by the condition they registered for; List is the queue a
- * Concurrent_Observer hands data through. Both have a fixed capacity, so the
- * data path never allocates.
- *
- * Copyright (c) 2026. All rights reserved.
+ * The two containers the API names, both fixed-size so the data path never
+ * allocates: Ordered_List keeps observers by condition, List is a bounded queue.
  */
 
 #ifndef UTILS_LIST_H_
@@ -18,39 +14,23 @@
 template <typename T, typename C, unsigned int MAX>
 class Ordered_List {
  public:
-    class Element {
-     public:
-        T *object() const {
-            return _object;
-        }
-        C rank() const {
-            return _rank;
-        }
-
-     private:
-        friend class Ordered_List;
-        T *_object;
-        C _rank;
+    struct Element {
+        T *object;
+        C rank;
     };
-
-    Ordered_List() : _size(0) {
-    }
 
     bool insert(T *object, C rank) {
         if (_size == MAX) {
             return false;
         }
-        _element[_size]._object = object;
-        _element[_size]._rank = rank;
-        ++_size;
+        _element[_size++] = Element{object, rank};
         return true;
     }
 
     void remove(T *object, C rank) {
         for (unsigned int i = 0; i < _size; ++i) {
-            if (_element[i]._object == object && _element[i]._rank == rank) {
-                _element[i] = _element[_size - 1];
-                --_size;
+            if (_element[i].object == object && _element[i].rank == rank) {
+                _element[i] = _element[--_size];
                 return;
             }
         }
@@ -65,18 +45,13 @@ class Ordered_List {
 
  private:
     Element _element[MAX];
-    unsigned int _size;
+    unsigned int _size = 0;
 };
 
-// A bounded ring. The receive thread inserts and application threads remove;
-// a semaphore held as a mutex guards _head and _tail, since each side reads the
-// index the other side writes.
+// A ring that holds MAX - 1 items; remove() gives nullptr when it is empty.
 template <typename T, unsigned int MAX>
 class List {
  public:
-    List() : _head(0), _tail(0) {
-    }
-
     bool insert(T *item) {
         _mutex.p();
         unsigned int next = (_tail + 1) % MAX;
@@ -102,8 +77,8 @@ class List {
 
  private:
     T *_item[MAX];
-    unsigned int _head;
-    unsigned int _tail;
+    unsigned int _head = 0;
+    unsigned int _tail = 0;
     Semaphore _mutex{1};
 };
 

@@ -1,86 +1,71 @@
+/**
+ * gps.h
+ * INE5424
+ *
+ * The VM's position, from the kernell_gps driver. The kernel command line may
+ * pin the machine (so2.quadrant=N, the RSUs) or give it a route
+ * (so2.route=x0,y0,x1,y1,accel); otherwise the driver drives it at random.
+ */
+
 #ifndef GPS_H_
 #define GPS_H_
 
-#include <fcntl.h>
 #include <sys/ioctl.h>
-#include <sys/syscall.h>
-#include <time.h>
-#include <unistd.h>
 
-#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "kernel/kernell_gps.h"
+#include "lib/include/driver.h"
+#include "lib/include/position.h"
 #include "lib/include/utils/traits.h"
 
 class GPS {
  public:
-    // 1 to 4, the quadrant the vehicle is in right now.
-    static short quadrant() {
-        short value = 0;
-        ioctl(device(), KERNELL_GPS_GET, &value);
-        return value;
+    static Position position() {
+        kernell_gps_position value = {};
+        if (ioctl(device(), KERNELL_GPS_GET, &value) != 0) {
+            throw std::runtime_error("the gps driver did not answer");
+        }
+        return Position(value.x, value.y);
     }
 
  private:
-    // Opened once per process, and inherited across fork like any descriptor.
     static int device() {
-        static int fd = open_device();
+        static int fd = open_driver(KERNELL_GPS_DEVICE, Traits<GPS>::MODULE, parameters().c_str());
         return fd;
     }
 
-    // A machine that does not drive, an RSU, is told its quadrant on the kernel
-    // command line, and the driver is loaded with it. Left out, the driver
-    // moves the vehicle on its own.
-    static void parameters(char *into, unsigned int size) {
-        into[0] = '\0';
+    // Only digits and commas are passed on to the module loader.
+    static std::string parameters() {
+        char text[1024] = {};
         std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
         if (cmdline == nullptr) {
-            return;
+            return "";
         }
-        char text[1024] = {};
         std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
         std::fclose(cmdline);
         text[length] = '\0';
 
-        const char *key = "so2.quadrant=";
-        const char *found = std::strstr(text, key);
-        if (found == nullptr) {
-            return;
+        const char *route = std::strstr(text, "so2.route=");
+        if (route != nullptr) {
+            route += std::strlen("so2.route=");
+            std::size_t span = std::strspn(route, "0123456789,");
+            if (span > 0 && span < 40) {
+                return "route=" + std::string(route, span);
+            }
+            return "";
         }
-        char digit = found[std::strlen(key)];
-        if (digit >= '1' && digit <= '4') {
-            std::snprintf(into, size, "quadrant=%c", digit);
+        const char *quadrant = std::strstr(text, "so2.quadrant=");
+        if (quadrant != nullptr) {
+            char digit = quadrant[std::strlen("so2.quadrant=")];
+            if (digit >= '1' && digit <= '4') {
+                return std::string("quadrant=") + digit;
+            }
         }
-    }
-
-    // Every component starts at once, so several may try to load the driver
-    // together. The kernel lets one in and answers EEXIST to the others once it
-    // is loaded, and by then misc_register has already created the node.
-    static int open_device() {
-        int fd = open(KERNELL_GPS_DEVICE, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            return fd;
-        }
-        int module = open(Traits<GPS>::MODULE, O_RDONLY | O_CLOEXEC);
-        if (module < 0) {
-            throw std::runtime_error("the gps driver is neither loaded nor in the image");
-        }
-        char arguments[32];
-        parameters(arguments, sizeof(arguments));
-        long loaded = syscall(SYS_finit_module, module, arguments, 0);
-        int error = errno;
-        close(module);
-        if (loaded != 0 && error != EEXIST) {
-            throw std::runtime_error("failed to load the gps driver");
-        }
-        fd = open(KERNELL_GPS_DEVICE, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            throw std::runtime_error("the gps driver loaded but its device is missing");
-        }
-        return fd;
+        return "";
     }
 };
 

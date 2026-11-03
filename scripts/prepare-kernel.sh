@@ -1,8 +1,8 @@
 #!/bin/bash
-# Prepares the kernel source the clock driver is built against: Linux 6.15.5,
+# Prepares the kernel source the drivers are built against: Linux 6.15.5,
 # the kernel the VMs boot, configured with the starter's own kernel.config. Only
 # modules_prepare runs, which builds the headers and tools a module needs and
-# not the kernel itself. make runs it the first time it needs the driver.
+# not the kernel itself. make runs it the first time it needs a driver.
 #
 #   ./scripts/prepare-kernel.sh [directory]     default: build/linux-6.15.5
 #
@@ -35,7 +35,7 @@ mkdir -p "$PARENT"
 # Unpacked beside the target and renamed at the end, so a download cut short
 # leaves no half tree that the next run would take for a whole one.
 if [ ! -d "$KDIR" ]; then
-    echo "Fetching Linux 6.15.5, the VMs' kernel, to build the clock driver against (140 MB)"
+    echo "Fetching Linux 6.15.5, the VMs' kernel, to build the drivers against (140 MB)"
     rm -rf "$KDIR.partial"
     mkdir "$KDIR.partial"
     curl -fsSL -o "$KDIR.partial/$TARBALL" "https://cdn.kernel.org/pub/linux/kernel/v6.x/$TARBALL"
