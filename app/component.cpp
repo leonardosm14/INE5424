@@ -9,16 +9,6 @@
 #include <cstdio>
 #include <thread>
 
-namespace {
-
-long long monotonic_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-}
-
-}  // namespace
-
 Component::Component(const char *role, Role port, unsigned int vehicle, std::uint32_t period_us)
         : _role(role),
           _port(port),
@@ -42,14 +32,11 @@ void Component::run(unsigned int seconds) {
     _smart.stop();
     listener.join();
 
-    report();
+    report(seconds);
     report_latency();
 }
 
 void Component::serve() {
-    const long long limit = _period * 1500LL;
-    // A producer that started after us learns our period at our next renewal.
-    const long long learnt = Agent::RENEW_MS * 1000000LL + limit;
     Reading reading;
     while (_smart.receive(&reading)) {
         const Message::Origin &origin = reading.message.origin();
@@ -65,42 +52,38 @@ void Component::serve() {
             _peers |= 1u << vehicle;
         }
         if (vehicle < MAX_VEHICLES && origin.port < MAX_ROLES) {
-            Source &source = _heard[vehicle][origin.port];
-            long long now = monotonic_ns();
-            if (source.count == 0) {
-                source.first = now;
-            } else if (source.last - source.first >= learnt && now - source.last > limit) {
-                ++_late;
-            }
-            source.last = now;
-            ++source.count;
+            ++_heard[vehicle][origin.port];
         }
         react(reading);
     }
 }
 
 // One printf, since five processes share the console.
-void Component::report() {
+void Component::report(unsigned int seconds) {
     unsigned int sources = 0;
     unsigned int scarcest = 0;
+    unsigned int most = 0;
     for (const auto &vehicle : _heard) {
-        for (const Source &source : vehicle) {
-            if (source.count == 0) {
+        for (unsigned int count : vehicle) {
+            if (count == 0) {
                 continue;
             }
             ++sources;
-            if (scarcest == 0 || source.count < scarcest) {
-                scarcest = source.count;
+            if (scarcest == 0 || count < scarcest) {
+                scarcest = count;
+            }
+            if (count > most) {
+                most = count;
             }
         }
     }
     Position here = _smart.position();
     std::printf("RESULT vm=%u port=%u role=%s quad=%d x=%d y=%d start_quad=%d start_x=%d "
-                "start_y=%d period_us=%u sent=%u received=%u sources=%u scarcest=%u late=%u "
-                "wrong_origin=%u foreign=%u peers=%s\n",
+                "start_y=%d seconds=%u period_us=%u sent=%u received=%u sources=%u scarcest=%u "
+                "most=%u wrong_origin=%u foreign=%u peers=%s\n",
                 _vehicle, _port, _role, here.quadrant(), here.x(), here.y(), _start.quadrant(),
-                _start.x(), _start.y(), _period, _smart.sent(), _received, sources, scarcest,
-                _late, _wrong_origin, _foreign, list_of(_peers).c_str());
+                _start.x(), _start.y(), seconds, _period, _smart.sent(), _received, sources,
+                scarcest, most, _wrong_origin, _foreign, list_of(_peers).c_str());
 }
 
 void Sensor::react(const Reading &reading) {

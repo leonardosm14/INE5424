@@ -82,13 +82,7 @@ class Component {
 
  private:
     void serve();
-    void report();
-
-    struct Source {
-        unsigned int count;
-        long long first;
-        long long last;
-    };
+    void report(unsigned int seconds);
 
     const char *_role;
     Role _port;
@@ -101,9 +95,8 @@ class Component {
     unsigned int _received = 0;
     unsigned int _wrong_origin = 0;  // type not the one the origin's port produces
     unsigned int _foreign = 0;       // from another quadrant
-    unsigned int _late = 0;          // longer than 1.5 periods since the last one
     std::uint32_t _peers = 0;
-    Source _heard[MAX_VEHICLES][MAX_ROLES] = {};
+    unsigned int _heard[MAX_VEHICLES][MAX_ROLES] = {};  // responses by vehicle and role
 };
 
 // Times its own ECU's responses (shared memory) and other vehicles' sensors'

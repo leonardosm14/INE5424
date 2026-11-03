@@ -169,7 +169,7 @@ fleet_awk() {
 }
 
 # Each component heard exactly the components it shared a quadrant with, every
-# one with the right origin and nothing foreign.
+# one with the right origin, at the period it asked for and nothing foreign.
 markers 'RESULT vm=' | fleet_awk '
 {
     parse()
@@ -191,9 +191,15 @@ markers 'RESULT vm=' | fleet_awk '
     # The driving vehicle may read a frame let in just before it crossed.
     if (value["foreign"] > (v == mover ? components : 0))
         complain(tag value["foreign"] " messages from another quadrant")
-    # Loose: vehicles boot at different times. Not for those the driver passes.
-    if (v != mover && !meet(v, mover) && value["scarcest"] < value["sent"] / 2)
+    # What one source can give in the run at the period asked for. Vehicles
+    # boot at different times, so the floor is loose; the ceiling is not,
+    # since producers answer at the GCD of all periods and only the drop of
+    # the excess keeps a slower consumer at its own.
+    asked = value["seconds"] * 1000000 / value["period_us"]
+    if (v != mover && !meet(v, mover) && value["scarcest"] < asked / 2)
         complain(tag "took only " value["scarcest"] " responses from some component")
+    if (value["most"] > asked * 1.1 + 2)
+        complain(tag value["most"] " responses from one component, asked for " asked)
     if (value["wrong_origin"] != "0")
         complain(tag value["wrong_origin"] " responses with a wrong origin")
     reported++
@@ -254,7 +260,7 @@ done
 
 markers 'LATENCY vm=\|PTP vm=' >"$LOGS/report.txt"
 
-echo "fleet: every component heard exactly those it shared a quadrant with"
+echo "fleet: every component heard exactly those it shared a quadrant with, none faster than it asked"
 echo "fleet: every RCU and RSU heard only its quadrant; every clock came from its RSU and the central one"
 [ "$MOVER" -ne 0 ] && echo "fleet: vm$MOVER drove from quadrant $FROM_QUAD into $TO_QUAD and was heard in both"
 exit 0

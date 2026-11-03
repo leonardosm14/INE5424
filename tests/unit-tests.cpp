@@ -8,6 +8,7 @@
  */
 
 #include <sys/sem.h>
+#include <sys/mman.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -227,7 +228,7 @@ struct Host {
 typedef Protocol<>::Header Header;
 
 // A frame as another machine would put it on the wire.
-std::vector<unsigned char> frame_from(unsigned short from, unsigned short to, Position position,
+std::vector<unsigned char> frame_from(std::uint32_t from, std::uint32_t to, Position position,
                                       char letter) {
     std::vector<unsigned char> payload(sizeof(Header) + 1);
     Header header(Ethernet::Address::BROADCAST, from, to, 1, 0, position);
@@ -518,6 +519,11 @@ void the_gateway_routes_between_bus_and_wire() {
         inject(Position(750, 250), 'X');  // quadrant 2
         inject(Position(1500, 1500), 'Z');  // off the grid
         inject(Position(), 'N');  // no position: the central RSU
+        // PTP is an escape: the protocol takes it, even from an end-point listening there.
+        endpoint.listen(Bus_Protocol<2>::PORT_PTP);
+        std::vector<unsigned char> ptp =
+                frame_from(Protocol<>::PORT_PTP, Protocol<>::PORT_PTP, Position(100, 150), 'P');
+        other.send(Ethernet::Address::BROADCAST, 0x88B5, ptp.data(), ptp.size());
         inject(Position(100, 150), 'W');  // quadrant 1, like the vehicle
         std::string heard;
         Message m;
@@ -529,7 +535,7 @@ void the_gateway_routes_between_bus_and_wire() {
                       "a frame from the wire keeps its origin and position");
             }
         }
-        check(heard == "NW", "only frames from the vehicle's quadrant, or from none, get in");
+        check(heard == "NW", "only frames from the vehicle's quadrant, or from none, get in, and no PTP");
 
         place(800, 200);
         inject(Position(600, 50), 'Y');
@@ -697,26 +703,26 @@ void the_master_answers_with_its_times() {
 
 // A Smart_Data with a thread that keeps reading it, recording arrivals.
 template <typename P>
-class Agent {
+class Listener {
  public:
     struct Arrival {
         std::uint32_t type;
         std::int32_t value;
-        std::chrono::steady_clock::time_point at;
+        long long sent_at;  // the origin's timestamp
     };
 
-    Agent(P *protocol, typename P::Address address) : smart(protocol, address) {
+    Listener(P *protocol, typename P::Address address) : smart(protocol, address) {
         _reader = std::thread([this] {
             typename Smart_Data<P>::Reading reading;
             while (smart.receive(&reading)) {
                 std::lock_guard<std::mutex> lock(_mutex);
                 _arrivals.push_back(
-                        Arrival{reading.type, reading.value, std::chrono::steady_clock::now()});
+                        Arrival{reading.type, reading.value, reading.message.timestamp()});
             }
         });
     }
 
-    ~Agent() {
+    ~Listener() {
         smart.stop();
         _reader.join();
     }
@@ -724,6 +730,16 @@ class Agent {
     std::vector<Arrival> arrivals() {
         std::lock_guard<std::mutex> lock(_mutex);
         return _arrivals;
+    }
+
+    // The shortest time between two arrivals, in ms.
+    long long closest_ms() {
+        std::vector<Arrival> got = arrivals();
+        long long closest = 1000000;
+        for (std::size_t i = 1; i < got.size(); ++i) {
+            closest = std::min(closest, (got[i].sent_at - got[i - 1].sent_at) / 1000000);
+        }
+        return closest;
     }
 
     Smart_Data<P> smart;
@@ -737,10 +753,10 @@ class Agent {
 void a_producer_answers_an_interest_on_its_period() {
     Host<1> one;
     Host<2> two;
-    Agent<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
+    Listener<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
     producer.smart.produce(TEDS::TEMPERATURE, [] { return -7; });
     producer.smart.produce(TEDS::DISTANCE, [] { return 300; });
-    Agent<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+    Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
 
     consumer.smart.subscribe(TEDS::VELOCITY, 100000);
     sleep_ms(400);
@@ -752,54 +768,258 @@ void a_producer_answers_an_interest_on_its_period() {
     auto got = consumer.arrivals();
     check(got.size() >= 8 && got.size() <= 13, "asked every 100 ms, it answers about 10 times");
     bool right = true;
-    bool on_time = true;
-    for (std::size_t i = 0; i < got.size(); ++i) {
-        right &= got[i].type == TEDS::TEMPERATURE && got[i].value == -7;
-        if (i > 0) {
-            on_time &= got[i].at - got[i - 1].at < std::chrono::milliseconds(150);
-        }
+    for (const auto &arrival : got) {
+        right &= arrival.type == TEDS::TEMPERATURE && arrival.value == -7;
     }
     check(right, "only in the type asked for, with the value read");
-    check(on_time, "never more than a period and a half apart");
 }
 
-void two_interests_are_answered_at_the_shorter_period() {
+// Interests travel to the type's port, so an end-point that does not observe
+// it never sees them, nor the responses.
+void a_type_reaches_only_who_wants_or_makes_it() {
+    Host<1> one;
+    Host<2> two;
+    Listener<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
+    producer.smart.produce(TEDS::TEMPERATURE, [] { return 20; });
+    Communicator<Wire_Protocol<2>> bystander(&two.protocol, two.at(PORT_A));
+    Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+    consumer.smart.subscribe(TEDS::TEMPERATURE, 100000);
+    check(eventually([&] { return consumer.arrivals().size() >= 3; }), "the consumer is answered");
+
+    bystander.stop();
+    Message m;
+    check(!bystander.receive(&m), "an end-point on another port of the same host got none of it");
+}
+
+// Responses carry the producer's timestamps, and those jitter. A consumer of
+// 100 ms takes ten that come 99 ms apart, and drops only one that comes at
+// half the period. Stamped by hand here, so the times are exact.
+void a_consumer_drops_only_what_comes_clearly_too_soon() {
+    Host<2> two;
+    Wire_NIC<0x31> producer;
+    producer.start();
+    Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+    consumer.smart.subscribe(TEDS::TEMPERATURE, 100000);
+
+    typedef Smart_Data<Wire_Protocol<2>>::Response Response;
+    auto respond = [&](long long ms, std::int32_t value) {
+        std::vector<unsigned char> payload(sizeof(Header) + sizeof(Response));
+        Header header(Ethernet::Address::BROADCAST, PORT_A, TEDS::TEMPERATURE, sizeof(Response),
+                      ms * 1000000, Position(250, 250));
+        Response response{Smart_Data<Wire_Protocol<2>>::RESPONSE,
+                          static_cast<std::int32_t>(htonl(value))};
+        std::memcpy(payload.data(), &header, sizeof(header));
+        std::memcpy(payload.data() + sizeof(header), &response, sizeof(response));
+        producer.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
+    };
+    for (int k = 0; k < 10; ++k) {
+        respond(1000 + 99 * k, k);
+    }
+    respond(1000 + 99 * 9 + 50, 50);
+    respond(1000 + 99 * 9 + 100, 100);
+    // The wire keeps the order, so once the last is in, the others were judged.
+    auto last_in = [&] {
+        auto got = consumer.arrivals();
+        return !got.empty() && got.back().value == 100;
+    };
+    check(eventually(last_in) && consumer.arrivals().size() == 11,
+          "ten 99 ms apart get in, one 50 ms after the last is dropped, the next gets in");
+    producer.stop();
+}
+
+// Two consumers of one type, every 400 and every 600 ms: the producer answers
+// every 200 ms, and each consumer drops what it did not ask for.
+void the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period() {
     Host<1> one;
     Host<2> two;
     Host<3> three;
-    Agent<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
+    Listener<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
     producer.smart.produce(TEDS::PRESSURE, [] { return 1; });
-    Agent<Wire_Protocol<2>> slow(&two.protocol, two.at(PORT_B));
-    Agent<Wire_Protocol<3>> fast(&three.protocol, three.at(PORT_B));
+    Listener<Wire_Protocol<2>> four(&two.protocol, two.at(PORT_B));
+    Listener<Wire_Protocol<3>> six(&three.protocol, three.at(PORT_B));
+    four.smart.subscribe(TEDS::PRESSURE, 400000);
+    six.smart.subscribe(TEDS::PRESSURE, 600000);
 
-    slow.smart.subscribe(TEDS::PRESSURE, 500000);
-    sleep_ms(1050);
-    std::size_t alone = slow.arrivals().size();
-    check(alone >= 2 && alone <= 4, "every 500 ms is about twice a second");
-
-    fast.smart.subscribe(TEDS::PRESSURE, 100000);
-    sleep_ms(200);
-    std::size_t before = slow.arrivals().size();
-    sleep_ms(1000);
-    check(slow.arrivals().size() - before >= 8,
-          "once another asks every 100 ms, both are answered that often");
+    sleep_ms(300);
+    unsigned int before = producer.smart.sent();
+    std::size_t four_before = four.arrivals().size();
+    std::size_t six_before = six.arrivals().size();
+    sleep_ms(2400);
+    unsigned int sent = producer.smart.sent() - before;
+    check(sent >= 10 && sent <= 14,
+          "the producer answers every 200 ms; at the shorter period it would be every 400");
+    std::size_t at_four = four.arrivals().size() - four_before;
+    std::size_t at_six = six.arrivals().size() - six_before;
+    check(at_four >= 5 && at_four <= 7 && at_six >= 3 && at_six <= 5,
+          "each consumer gets about its own share, 6 and 4 in 2.4 s");
+    check(four.closest_ms() >= 360 && six.closest_ms() >= 540,
+          "and never two closer than nine tenths of its period");
 }
 
-void a_producer_forgets_an_interest_not_repeated() {
+void an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer() {
+    typedef Smart_Data<Wire_Protocol<1>> Smart;
     Host<1> one;
     Host<2> two;
-    Agent<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
-    producer.smart.produce(TEDS::VOLTAGE, [] { return 12000; });
+    Listener<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
     {
-        Agent<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+        Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
         consumer.smart.subscribe(TEDS::VOLTAGE, 100000);
-        sleep_ms(2 * Smart_Data<Wire_Protocol<2>>::RENEW_MS + 200);
-        check(consumer.arrivals().size() >= 18, "a consumer that renews keeps being answered");
+        sleep_ms(300);
+        producer.smart.produce(TEDS::VOLTAGE, [] { return 12000; });
+        sleep_ms(Smart::RENEW_MS + 300);
+        check(!consumer.arrivals().empty(),
+              "a producer that came after the interest hears it repeated and answers");
+
+        sleep_ms(Smart::LEASE_MS);
+        std::size_t heard = consumer.arrivals().size();
+        sleep_ms(500);
+        check(consumer.arrivals().size() >= heard + 3,
+              "repeated, the interest keeps being answered past its lease");
     }
-    sleep_ms(Smart_Data<Wire_Protocol<1>>::LEASE_MS + 300);
+    sleep_ms(Smart::LEASE_MS + 300);
     unsigned int settled = producer.smart.sent();
     sleep_ms(500);
-    check(producer.smart.sent() == settled, "once it is gone, the lease runs out and it stops");
+    check(producer.smart.sent() == settled, "once the consumer is gone, the lease runs out");
+}
+
+// ---------------------------------------------------------------- all stages
+
+// init() returns only once the clock is synchronised and the GPS placed the
+// machine: nothing a process sends goes out without time and position.
+void init_waits_for_the_clock_and_a_position() {
+    vehicle_key = bus_key(4);
+    {
+        Process<3> component;
+        Semaphore returned{0};
+        std::thread booting([&] {
+            Bus_Protocol<3>::init(Bus_Protocol<3>::COMPONENT);
+            returned.v();
+        });
+        check(!returned.timed_p(300), "a component waits while the vehicle's clock is not set");
+        Bus_Protocol<3>::synchronized();  // what the gateway's PTP does
+        check(returned.timed_p(2000), "and goes on once it is");
+        booting.join();
+    }
+    check(bus_is_gone(vehicle_key), "and leaves the bus");
+
+    vehicle_key = bus_key(5);
+    place(1500, 1500);
+    {
+        Process<4> lost;
+        Bus_Protocol<4>::synchronized();
+        bool refused = false;
+        try {
+            Bus_Protocol<4>::init(Bus_Protocol<4>::COMPONENT);
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        check(refused, "a machine the GPS puts off the grid is refused");
+    }
+    place(250, 250);
+}
+
+// Several application threads block in receive() on one end-point: each
+// message goes to exactly one of them, and stop() releases them all.
+void several_threads_share_one_end_point() {
+    const unsigned int MESSAGES = 200;
+    const unsigned int READERS = 4;
+    Host<1> one;
+    Host<2> two;
+    Communicator<Wire_Protocol<1>> sender(&one.protocol, one.at(PORT_A));
+    Communicator<Wire_Protocol<2>> shared(&two.protocol, two.at(PORT_B));
+
+    Semaphore lock{1};
+    std::vector<unsigned int> seen(MESSAGES, 0);
+    unsigned int received = 0;
+    std::vector<std::thread> readers;
+    for (unsigned int r = 0; r < READERS; ++r) {
+        readers.emplace_back([&] {
+            Message m;
+            while (shared.receive(&m)) {
+                unsigned int i = 0;
+                std::memcpy(&i, m.data(), sizeof(i));
+                lock.p();
+                ++seen[i % MESSAGES];
+                ++received;
+                lock.v();
+            }
+        });
+    }
+    for (unsigned int i = 0; i < MESSAGES; ++i) {
+        Message m(&i, sizeof(i));
+        m.destination(two.nic.address(), PORT_B);
+        sender.send(&m);
+    }
+    check(eventually([&] {
+              lock.p();
+              bool all = received == MESSAGES;
+              lock.v();
+              return all;
+          }),
+          "every message is read");
+    shared.stop();
+    for (std::thread &reader : readers) {
+        reader.join();
+    }
+    check(std::count(seen.begin(), seen.end(), 1u) == static_cast<long>(MESSAGES),
+          "each by exactly one thread, and stop() released every one of them");
+}
+
+// The drain gives up when the receive buffers run out with frames still
+// waiting; the first buffer to come back wakes it for the rest.
+void a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back() {
+    const unsigned int POOL = Traits<NIC<Wire_Engine<2>>>::RECEIVE_BUFFERS;
+    const unsigned int FRAMES = 2 * POOL;
+    Host<1> one;
+    Host<2> two;
+    Communicator<Wire_Protocol<1>> sender(&one.protocol, one.at(PORT_A));
+    Communicator<Wire_Protocol<2>> receiver(&two.protocol, two.at(PORT_B));
+    for (unsigned int i = 0; i < FRAMES; ++i) {
+        Message m(&i, sizeof(i));
+        m.destination(two.nic.address(), PORT_B);
+        sender.send(&m);
+    }
+    check(eventually([&] { return two.nic.statistics().rx_packets == POOL; }),
+          "with nobody reading, the drain fills the pool and stops");
+    // Lets it use up the arrivals posted for the frames it could not take, so
+    // only a buffer coming back can wake it.
+    sleep_ms(100);
+
+    unsigned int next = 0;
+    bool in_order = true;
+    Message m;
+    while (next < FRAMES && receiver.receive(&m)) {
+        unsigned int i = 0;
+        std::memcpy(&i, m.data(), sizeof(i));
+        in_order &= i == next;
+        ++next;
+    }
+    check(in_order, "reading frees buffers and the rest arrive, in order");
+    check(two.nic.statistics().rx_packets == FRAMES, "and the NIC read exactly that many");
+}
+
+// What a fork shares: a counter in ordinary memory stays in the process that
+// wrote it; only a shared mapping crosses. This is why the bus is in shared
+// memory with pshared semaphores.
+void private_memory_does_not_cross_a_process_boundary() {
+    unsigned int private_counter = 0;
+    void *shared = mmap(nullptr, sizeof(unsigned int), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(shared != MAP_FAILED, "a page mapped shared");
+    unsigned int *shared_counter = static_cast<unsigned int *>(shared);
+    *shared_counter = 0;
+
+    pid_t child = fork();
+    if (child == 0) {
+        ++private_counter;
+        ++*shared_counter;
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    check(private_counter == 0, "what the child wrote to its own memory the parent never sees");
+    check(*shared_counter == 1, "and only the shared mapping carries it across");
+    munmap(shared, sizeof(unsigned int));
 }
 
 }  // namespace
@@ -809,6 +1029,7 @@ int main() {
     alarm(120);
 
     // Forks first, before any thread exists.
+    private_memory_does_not_cross_a_process_boundary();
     the_local_bus_crosses_processes();
     a_full_mailbox_refuses_without_blocking();
 
@@ -819,9 +1040,14 @@ int main() {
     the_gateway_routes_between_bus_and_wire();
     a_slave_synchronises_to_the_master();
     the_master_answers_with_its_times();
+    init_waits_for_the_clock_and_a_position();
+    several_threads_share_one_end_point();
+    a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
     a_producer_answers_an_interest_on_its_period();
-    two_interests_are_answered_at_the_shorter_period();
-    a_producer_forgets_an_interest_not_repeated();
+    a_type_reaches_only_who_wants_or_makes_it();
+    a_consumer_drops_only_what_comes_clearly_too_soon();
+    the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period();
+    an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

@@ -11,7 +11,6 @@
 #ifndef OBSERVER_H_
 #define OBSERVER_H_
 
-#include <mutex>
 #include <stdexcept>
 
 #include "lib/include/utils/list.h"
@@ -36,28 +35,36 @@ class Conditionally_Data_Observed {
     typedef Conditional_Data_Observer<T, Condition> Observer;
 
     void attach(Observer *o, Condition c) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        if (!_observers.insert(o, c)) {
+        _lock.p();
+        bool inserted = _observers.insert(o, c);
+        _lock.v();
+        if (!inserted) {
             throw std::length_error("too many observers");
         }
     }
 
     void detach(Observer *o, Condition c) {
-        std::lock_guard<std::mutex> lock(_mutex);
+        _lock.p();
         _observers.remove(o, c);
+        _lock.v();
     }
 
     // Locked like detach(), so an observer that left is never called. One
     // observer per condition: the buffer has a single holder here.
     bool notify(Condition c, T *d) {
-        std::lock_guard<std::mutex> lock(_mutex);
+        _lock.p();
+        Observer *taker = nullptr;
         for (const auto &o : _observers) {
             if (o.rank == c) {
-                o.object->update(this, c, d);
-                return true;
+                taker = o.object;
+                break;
             }
         }
-        return false;
+        if (taker != nullptr) {
+            taker->update(this, c, d);
+        }
+        _lock.v();
+        return taker != nullptr;
     }
 
  protected:
@@ -66,7 +73,7 @@ class Conditionally_Data_Observed {
 
  private:
     Ordered_List<Observer, Condition, 8> _observers;
-    std::mutex _mutex;
+    Semaphore _lock{1};
 };
 
 template <typename D, typename C = void>
@@ -80,15 +87,18 @@ class Concurrent_Observed {
     typedef Concurrent_Observer<D, C> Observer;
 
     void attach(Observer *o, C c) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        if (!_observers.insert(o, c)) {
+        _lock.p();
+        bool inserted = _observers.insert(o, c);
+        _lock.v();
+        if (!inserted) {
             throw std::length_error("too many observers");
         }
     }
 
     void detach(Observer *o, C c) {
-        std::lock_guard<std::mutex> lock(_mutex);
+        _lock.p();
         _observers.remove(o, c);
+        _lock.v();
     }
 
     bool notify(C c, D *d) {
@@ -102,26 +112,26 @@ class Concurrent_Observed {
 
  private:
     bool deliver(C c, D *d, bool everyone) {
-        std::lock_guard<std::mutex> lock(_mutex);
+        _lock.p();
         unsigned int takers = 0;
         for (const auto &o : _observers) {
             takers += (everyone || o.rank == c) ? 1 : 0;
         }
-        if (takers == 0) {
-            return false;
-        }
-        // Counted before anyone wakes, so an early reader cannot free it.
-        d->hold(takers - 1);
-        for (const auto &o : _observers) {
-            if (everyone || o.rank == c) {
-                o.object->update(this, c, d);
+        if (takers > 0) {
+            // Counted before anyone wakes, so an early reader cannot free it.
+            d->hold(takers - 1);
+            for (const auto &o : _observers) {
+                if (everyone || o.rank == c) {
+                    o.object->update(this, c, d);
+                }
             }
         }
-        return true;
+        _lock.v();
+        return takers > 0;
     }
 
     Ordered_List<Observer, C, 8> _observers;
-    std::mutex _mutex;
+    Semaphore _lock{1};
 };
 
 template <typename D, typename C>
@@ -146,10 +156,15 @@ class Concurrent_Observer {
     }
 
     // Blocks until there is data; nullptr once stop() was called and the
-    // queue is empty.
+    // queue is empty. Whoever gets nullptr posts again, so stop() releases
+    // every thread blocked here, not just one.
     D *updated() {
         _semaphore.p();
-        return _data.remove();
+        D *d = _data.remove();
+        if (d == nullptr) {
+            _semaphore.v();
+        }
+        return d;
     }
 
     void stop() {

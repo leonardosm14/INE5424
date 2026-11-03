@@ -10,9 +10,12 @@
  *   R = {origin, timestamp, type, value}
  *
  * Origin, timestamp and type travel in the Protocol header, the type as the
- * destination port; the body is the kind and the period or value. A producer
- * answers at the shortest period among its consumers. A consumer repeats its
- * interests every RENEW_MS and a producer forgets one not heard for LEASE_MS.
+ * destination port; the body is the kind and the period or value.
+ *
+ * A producer answers at the greatest common divisor of its consumers' periods,
+ * so that each period is a multiple of it, and every consumer drops what comes
+ * sooner than its own period. A consumer repeats its interests every RENEW_MS
+ * and a producer forgets one not heard for LEASE_MS.
  */
 
 #ifndef SMART_DATA_H_
@@ -25,6 +28,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <numeric>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -77,17 +81,28 @@ class Smart_Data {
         _lock.v();
     }
 
+    // Asked again, a type takes the new period.
     void subscribe(std::uint32_t type, std::uint32_t period_us) {
         _endpoint.listen(type);
         _lock.p();
-        _subscriptions.push_back(Subscription{type, period_us});
+        bool known = false;
+        for (Subscription &subscription : _subscriptions) {
+            if (subscription.type == type) {
+                subscription.period = period_us;
+                known = true;
+            }
+        }
+        if (!known) {
+            _subscriptions.push_back(Subscription{type, period_us});
+        }
         _next_renew = 0;
         _lock.v();
         _wake.v();
     }
 
-    // The next response of a subscribed type. Interests are taken in here, so
-    // even an agent that only produces must keep calling it.
+    // The next response of a subscribed type, no sooner than its period after
+    // the last one from the same origin. Interests are taken in here, so even
+    // an agent that only produces must keep calling it.
     bool receive(Reading *reading) {
         Message message;
         while (_endpoint.receive(&message)) {
@@ -98,7 +113,7 @@ class Smart_Data {
                 std::memcpy(&interest, data, sizeof(interest));
                 take(message.origin(), type, ntohl(interest.period));
             } else if (message.size() == sizeof(Response) && data[0] == RESPONSE &&
-                       subscribed(type)) {
+                       on_time(message, type)) {
                 Response response;
                 std::memcpy(&response, data, sizeof(response));
                 reading->message = message;
@@ -157,26 +172,53 @@ class Smart_Data {
         std::vector<Consumer> consumers;
     };
 
+    // The last response let through, per origin and type.
+    struct Delivered {
+        Message::Destination origin;
+        std::uint32_t type;
+        long long timestamp;
+    };
+
     static long long now_us() {
         timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         return now.tv_sec * 1000000LL + now.tv_nsec / 1000;
     }
 
-    bool subscribed(std::uint32_t type) {
+    // Compared on the origin's timestamps, which jitter: without the tenth of
+    // slack, a producer answering on exactly this period would lose every other
+    // response.
+    bool on_time(const Message &message, std::uint32_t type) {
+        const Message::Origin &origin = message.origin();
         _lock.p();
-        bool found = false;
+        long long period = 0;
         for (const Subscription &subscription : _subscriptions) {
-            found |= subscription.type == type;
+            if (subscription.type == type) {
+                period = subscription.period * 1000LL;
+            }
+        }
+        bool on_time = false;
+        if (period > 0) {
+            Delivered *last = nullptr;
+            for (Delivered &delivered : _delivered) {
+                if (delivered.type == type && delivered.origin.paddr == origin.paddr &&
+                    delivered.origin.port == origin.port) {
+                    last = &delivered;
+                }
+            }
+            if (last == nullptr) {
+                _delivered.push_back(Delivered{origin, type, message.timestamp()});
+                on_time = true;
+            } else if (message.timestamp() - last->timestamp >= period - period / 10) {
+                last->timestamp = message.timestamp();
+                on_time = true;
+            }
         }
         _lock.v();
-        return found;
+        return on_time;
     }
 
     void take(const Message::Destination &who, std::uint32_t type, std::uint32_t period) {
-        if (period == 0) {
-            return;
-        }
         long long until = now_us() + LEASE_MS * 1000LL;
         _lock.p();
         for (Product &product : _products) {
@@ -199,19 +241,18 @@ class Smart_Data {
         _wake.v();
     }
 
-    // Shortest period among the live consumers, 0 when there are none.
+    // GCD of the live consumers' periods, 0 when there are none: 10 and 5 ms
+    // give 5, 7 and 13 give 1.
     static long long period_of(Product *product, long long now) {
         std::vector<Consumer> &consumers = product->consumers;
         consumers.erase(std::remove_if(consumers.begin(), consumers.end(),
                                        [now](const Consumer &c) { return c.until <= now; }),
                         consumers.end());
-        long long shortest = 0;
+        long long period = 0;
         for (const Consumer &consumer : consumers) {
-            if (shortest == 0 || consumer.period < shortest) {
-                shortest = consumer.period;
-            }
+            period = std::gcd(period, static_cast<long long>(consumer.period));
         }
-        return shortest;
+        return period;
     }
 
     void run() {
@@ -288,6 +329,7 @@ class Smart_Data {
     long long _next_renew = 0;
     std::vector<Subscription> _subscriptions;
     std::vector<Product> _products;
+    std::vector<Delivered> _delivered;
     std::thread _thread;
 };
 
