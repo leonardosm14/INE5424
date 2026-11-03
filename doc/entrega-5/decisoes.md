@@ -111,4 +111,5 @@ baixo.
 | PTP é escape | `the_gateway_routes_between_bus_and_wire` | um quadro de PTP chegar a um endpoint |
 | broadcast uma vez | `an_address_reaches_what_it_names` | um endpoint em duas portas receber o broadcast duas vezes |
 | várias threads | `several_threads_share_one_end_point` | `stop()` liberar só uma das threads |
+| dois processos na mesma caixa | `two_processes_writing_one_mailbox_lose_nothing` | a caixa do barramento ficar sem a trava entre processos |
 | pool de recepção | `a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back` | o `free()` não acordar o dreno |

@@ -427,6 +427,64 @@ void a_full_mailbox_refuses_without_blocking() {
     check(bus_is_gone(key), "the bus goes with its members");
 }
 
+// Two processes write into the same mailbox at once; its lock is what keeps
+// them from taking the same slot.
+void two_processes_writing_one_mailbox_lose_nothing() {
+    const key_t key = bus_key(5);
+    const unsigned int FRAMES = 500;
+    int ready[2];
+    int go[2];
+    check(pipe(ready) == 0 && pipe(go) == 0, "two pipes");
+    {
+        Local_Bus reader(key);
+        pid_t child[2];
+        for (unsigned int who = 0; who < 2; ++who) {
+            child[who] = fork();
+            if (child[who] == 0) {
+                alarm(10);
+                bool ok = true;
+                {
+                    Local_Bus writer(key);
+                    char byte;
+                    ok &= write(ready[1], "x", 1) == 1 && read(go[0], &byte, 1) == 1;
+                    for (unsigned int i = 0; i < FRAMES; ++i) {
+                        unsigned int frame[2] = {who, i};
+                        ok &= writer.produce(frame, sizeof(frame));
+                    }
+                }
+                _exit(ok ? 0 : 1);
+            }
+        }
+        char byte;
+        check(read(ready[0], &byte, 1) == 1 && read(ready[0], &byte, 1) == 1,
+              "both writers joined");
+        check(write(go[1], "xx", 2) == 2, "and start together");
+
+        bool exited = true;
+        for (pid_t pid : child) {
+            int status = 0;
+            waitpid(pid, &status, 0);
+            exited &= WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        check(exited, "every frame went in");
+
+        unsigned int next[2] = {0, 0};
+        unsigned int got = 0;
+        bool in_order = true;
+        unsigned int frame[2];
+        while (reader.consume(frame) == sizeof(frame)) {
+            in_order &= frame[0] < 2 && frame[1] == next[frame[0]]++;
+            ++got;
+        }
+        check(got == 2 * FRAMES && in_order, "the reader has all of them, none lost or doubled");
+    }
+    check(bus_is_gone(key), "the bus goes with its members");
+    close(ready[0]);
+    close(ready[1]);
+    close(go[0]);
+    close(go[1]);
+}
+
 // ------------------------------------------------------------- P2 and P4
 
 const Ethernet::Address VEHICLE(0x02, 0, 0, 0, 0, 0x41);
@@ -1164,6 +1222,7 @@ int main() {
     private_memory_does_not_cross_a_process_boundary();
     the_local_bus_crosses_processes();
     a_full_mailbox_refuses_without_blocking();
+    two_processes_writing_one_mailbox_lose_nothing();
 
     the_wire_formats_are_fixed();
     the_nic_pool_runs_out_and_recovers();
