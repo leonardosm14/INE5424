@@ -16,6 +16,9 @@
  * so that each period is a multiple of it, and every consumer drops what comes
  * sooner than its own period. A consumer repeats its interests every RENEW_MS
  * and a producer forgets one not heard for LEASE_MS.
+ *
+ * An interest goes to whom the consumer names: its own vehicle's MAC keeps it,
+ * and the answers, inside the vehicle; BROADCAST lets them out.
  */
 
 #ifndef SMART_DATA_H_
@@ -62,8 +65,11 @@ class Smart_Data {
 
     static const unsigned int RENEW_MS = 1000;
     static const unsigned int LEASE_MS = 3 * RENEW_MS;
+    // The answering thread sleeps in ms, so it answers no faster than that.
+    static const long long FASTEST_US = 1000;
 
-    Smart_Data(Channel *channel, typename Channel::Address address) : _endpoint(channel, address) {
+    Smart_Data(Channel *channel, typename Channel::Address address)
+            : _endpoint(channel, address), _mac(address.paddr()) {
         _thread = std::thread(&Smart_Data::run, this);
     }
 
@@ -75,25 +81,27 @@ class Smart_Data {
     Smart_Data &operator=(const Smart_Data &) = delete;
 
     void produce(std::uint32_t type, Reader read) {
-        _endpoint.listen(type);
         _lock.p();
+        _endpoint.listen(type);
         _products.push_back(Product{type, read, 0, {}});
         _lock.v();
     }
 
-    // Asked again, a type takes the new period.
-    void subscribe(std::uint32_t type, std::uint32_t period_us) {
-        _endpoint.listen(type);
+    // Asked again, a type takes the new period and whom.
+    void subscribe(std::uint32_t type, std::uint32_t period_us,
+                   Ethernet::Address whom = Ethernet::Address::BROADCAST) {
         _lock.p();
+        _endpoint.listen(type);
         bool known = false;
         for (Subscription &subscription : _subscriptions) {
             if (subscription.type == type) {
                 subscription.period = period_us;
+                subscription.whom = whom;
                 known = true;
             }
         }
         if (!known) {
-            _subscriptions.push_back(Subscription{type, period_us});
+            _subscriptions.push_back(Subscription{type, period_us, whom});
         }
         _next_renew = 0;
         _lock.v();
@@ -157,6 +165,7 @@ class Smart_Data {
     struct Subscription {
         std::uint32_t type;
         std::uint32_t period;
+        Ethernet::Address whom;
     };
 
     struct Consumer {
@@ -172,11 +181,17 @@ class Smart_Data {
         std::vector<Consumer> consumers;
     };
 
-    // The last response let through, per origin and type.
+    // When the last response let through was due, per origin and type.
     struct Delivered {
         Message::Destination origin;
         std::uint32_t type;
-        long long timestamp;
+        long long due;
+    };
+
+    struct Answer {
+        std::uint32_t type;
+        Ethernet::Address to;
+        Reader read;
     };
 
     static long long now_us() {
@@ -187,7 +202,8 @@ class Smart_Data {
 
     // Compared on the origin's timestamps, which jitter: without the tenth of
     // slack, a producer answering on exactly this period would lose every other
-    // response.
+    // response. The next one is due a period after the last was due, not after
+    // it came, or with a fine GCD the slack would let in a tenth more.
     bool on_time(const Message &message, std::uint32_t type) {
         const Message::Origin &origin = message.origin();
         _lock.p();
@@ -206,11 +222,13 @@ class Smart_Data {
                     last = &delivered;
                 }
             }
+            long long at = message.timestamp();
             if (last == nullptr) {
-                _delivered.push_back(Delivered{origin, type, message.timestamp()});
+                _delivered.push_back(Delivered{origin, type, at});
                 on_time = true;
-            } else if (message.timestamp() - last->timestamp >= period - period / 10) {
-                last->timestamp = message.timestamp();
+            } else if (at >= last->due + period - period / 10) {
+                // A period or more late, and the count starts again from it.
+                last->due = at - last->due < 2 * period ? last->due + period : at;
                 on_time = true;
             }
         }
@@ -252,13 +270,23 @@ class Smart_Data {
         for (const Consumer &consumer : consumers) {
             period = std::gcd(period, static_cast<long long>(consumer.period));
         }
-        return period;
+        return period == 0 ? 0 : std::max(period, FASTEST_US);
+    }
+
+    // Inside the vehicle when every live consumer is in it.
+    bool inside(const Product &product) const {
+        for (const Consumer &consumer : product.consumers) {
+            if (consumer.who.paddr != _mac) {
+                return false;
+            }
+        }
+        return true;
     }
 
     void run() {
         for (;;) {
-            std::vector<std::pair<std::uint32_t, Interest>> interests;
-            std::vector<std::pair<std::uint32_t, Reader>> due;
+            _asking.clear();
+            _answering.clear();
             long long now = now_us();
             long long wake = now + RENEW_MS * 1000LL;
             _lock.p();
@@ -268,9 +296,7 @@ class Smart_Data {
             }
             if (!_subscriptions.empty()) {
                 if (now >= _next_renew) {
-                    for (const Subscription &s : _subscriptions) {
-                        interests.emplace_back(s.type, Interest{INTEREST, htonl(s.period)});
-                    }
+                    _asking = _subscriptions;
                     _next_renew = now + RENEW_MS * 1000LL;
                 }
                 wake = _next_renew;
@@ -286,7 +312,8 @@ class Smart_Data {
                     product.due = now;
                 }
                 if (product.due <= now) {
-                    due.emplace_back(product.type, product.read);
+                    Ethernet::Address to = inside(product) ? _mac : Ethernet::Address::BROADCAST;
+                    _answering.push_back(Answer{product.type, to, product.read});
                     product.due += period;
                     if (product.due <= now) {
                         product.due = now + period;
@@ -296,12 +323,13 @@ class Smart_Data {
             }
             _lock.v();
 
-            for (const auto &interest : interests) {
-                send(interest.first, &interest.second, sizeof(interest.second));
+            for (const Subscription &subscription : _asking) {
+                Interest interest{INTEREST, htonl(subscription.period)};
+                send(subscription.type, subscription.whom, &interest, sizeof(interest));
             }
-            for (const auto &product : due) {
-                Response response{RESPONSE, static_cast<std::int32_t>(htonl(product.second()))};
-                if (send(product.first, &response, sizeof(response))) {
+            for (const Answer &answer : _answering) {
+                Response response{RESPONSE, static_cast<std::int32_t>(htonl(answer.read()))};
+                if (send(answer.type, answer.to, &response, sizeof(response))) {
                     _lock.p();
                     ++_sent;
                     _lock.v();
@@ -315,13 +343,15 @@ class Smart_Data {
         }
     }
 
-    bool send(std::uint32_t type, const void *data, unsigned int size) {
+    bool send(std::uint32_t type, const Ethernet::Address &to, const void *data,
+              unsigned int size) {
         Message message(data, size);
-        message.destination(Ethernet::Address::BROADCAST, type);
+        message.destination(to, type);
         return _endpoint.send(&message);
     }
 
     Communicator<Channel> _endpoint;
+    const Ethernet::Address _mac;
     Semaphore _lock{1};
     Semaphore _wake{0};
     bool _running = true;
@@ -330,6 +360,10 @@ class Smart_Data {
     std::vector<Subscription> _subscriptions;
     std::vector<Product> _products;
     std::vector<Delivered> _delivered;
+    // Only the answering thread touches these; members, so a turn of it does
+    // not allocate.
+    std::vector<Subscription> _asking;
+    std::vector<Answer> _answering;
     std::thread _thread;
 };
 

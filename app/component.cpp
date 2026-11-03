@@ -24,7 +24,11 @@ void Component::run(unsigned int seconds) {
     _start = _smart.position();
     _smart.produce(TYPE_OF[_port], [this] { return produce(); });
     for (unsigned int role = ROLE_SENSOR; role < MAX_ROLES; ++role) {
-        _smart.subscribe(TYPE_OF[role], _period);
+        // The battery only matters inside the vehicle, so that interest, and
+        // its answers, never leave it.
+        Ethernet::Address whom =
+                role == ROLE_ECU ? _address.paddr() : Ethernet::Address::BROADCAST;
+        _smart.subscribe(TYPE_OF[role], _period, whom);
     }
 
     std::thread listener(&Component::serve, this);

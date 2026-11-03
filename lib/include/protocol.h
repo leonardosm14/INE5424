@@ -34,7 +34,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
 
 #include "lib/include/clock.h"
 #include "lib/include/ethernet.h"
@@ -177,7 +176,7 @@ class Protocol : private NIC::Observer {
         Data _data;
     } __attribute__((packed));
 
-    static_assert(sizeof(Header) == 28, "a MAC, two ports, four 16-bit fields and a timestamp");
+    static_assert(sizeof(Header) == 28, "a MAC, two ports, three 16-bit fields and a timestamp");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "a packet is its header and data");
 
  protected:
@@ -202,11 +201,12 @@ class Protocol : private NIC::Observer {
         // Static: the unit tests build a second stack of the same type.
         _external = nullptr;
         _ptp = nullptr;
+        _central = false;
     }
 
     // Once per process, before any end-point. Returns only when the clock is
-    // synchronised and the GPS has placed the machine; until then nothing of
-    // this process may be sent, since every frame carries both.
+    // synchronised and the GPS answers; until then nothing of this process may
+    // be sent, since every frame carries both.
     static void init(Station station) {
         if (station != COMPONENT) {
             typename PTP::Role role = PTP::SLAVE;
@@ -223,10 +223,9 @@ class Protocol : private NIC::Observer {
         }
         _nic->start();
         _nic->wait_synchronized();
-        // The central RSU is in no quadrant, whatever its GPS says.
-        if (station != CENTRAL && !GPS::position().on_grid()) {
-            throw std::runtime_error("the GPS placed the machine off the grid");
-        }
+        // Space: the first reading loads the GPS driver, so a machine without
+        // one stops here, at boot, and not on its first send.
+        GPS::position();
     }
 
     // The PTP opens the gate the machine's processes wait on in init().
@@ -352,14 +351,18 @@ class Protocol : private NIC::Observer {
             return;
         }
 
+        // Off the wire, onto the bus only what is for this vehicle; off the
+        // bus, out to the wire what is not only for it.
+        const Physical_Address &host = packet->header()->host();
+        bool for_here = host == Physical_Address::BROADCAST || host == _nic->address();
         if (wire) {
-            _nic->send(buf);
+            if (for_here) {
+                _nic->send(buf);
+            }
         } else if (_external != nullptr && buf->frame()->header.dst != _nic->address()) {
             _external->send(buf);
         }
-
-        const Physical_Address &host = packet->header()->host();
-        if (host != Physical_Address::BROADCAST && host != _nic->address()) {
+        if (!for_here) {
             release(buf);
             return;
         }

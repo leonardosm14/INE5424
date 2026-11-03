@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -43,7 +44,7 @@ struct Layout {
     unsigned int not_broadcast = 0;
     unsigned int malformed = 0;
     unsigned int unknown = 0;     // neither Interest nor Response
-    unsigned int untyped = 0;     // Interest or Response not sent to its type's port
+    unsigned int untyped = 0;     // Interest or Response not sent to a type's port
     unsigned int by_ip = 0;
     unsigned int leaked = 0;      // addressed to the vehicle that sent it
     unsigned int unplaced = 0;    // application frame with no quadrant
@@ -144,7 +145,9 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     if (kind != Smart::INTEREST && kind != Smart::RESPONSE) {
         ++layout->unknown;
     }
-    if (header.to() == Protocol<>::PORT_ANY) {
+    const std::uint32_t types[] = {TEDS::DISTANCE, TEDS::VELOCITY, TEDS::ANGULAR_VELOCITY,
+                                   TEDS::TEMPERATURE, TEDS::PRESSURE, TEDS::VOLTAGE};
+    if (std::find(std::begin(types), std::end(types), header.to()) == std::end(types)) {
         ++layout->untyped;
     }
     capture->lateness[sender].push_back(at * 1000 - header.timestamp());
@@ -303,7 +306,7 @@ int main(int argc, char *argv[]) {
         return fail("frames carried IPv4 or ARP", layout.by_ip);
     }
     if (layout.untyped) {
-        return fail("application frames sent to every port instead of their type", layout.untyped);
+        return fail("application frames not sent to a TEDS type's port", layout.untyped);
     }
     if (layout.leaked) {
         return fail("frames for their own vehicle went out on the wire", layout.leaked);

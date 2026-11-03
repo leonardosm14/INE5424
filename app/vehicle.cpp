@@ -105,8 +105,8 @@ int run_vehicle(unsigned int id) {
     // After the fork: the raw socket and its threads belong to this process only.
     init(Station::GATEWAY);
     {  // the RCU's agent goes before finish()
+        Speedometer speedometer(Agent::position());
         Agent rcu(protocol(), local(ROLE_RCU));
-        Speedometer speedometer(rcu.position());
         rcu.produce(TEDS::VELOCITY, [&speedometer] { return speedometer.read(Agent::position()); });
         rcu.subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
 

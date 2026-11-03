@@ -2,8 +2,9 @@
  * teds.h
  * INE5424
  *
- * IEEE 1451 TEDS unit codes: the exponents of the seven SI base units, four
- * bits each, offset by 8.
+ * Unit codes in the manner of IEEE 1451 TEDS: the exponents of the seven SI
+ * base units, four bits each, offset by 8. Our own layout, 28 bits in all, so
+ * a code never reaches the Protocol's escape ports.
  */
 
 #ifndef TEDS_H_

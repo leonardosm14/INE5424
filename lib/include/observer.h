@@ -105,23 +105,37 @@ class Concurrent_Observed {
         return deliver(c, d, false);
     }
 
-    // Every observer, whatever its condition.
+    // Every observer once, whatever its conditions.
     bool notify_all(C c, D *d) {
         return deliver(c, d, true);
     }
 
  private:
+    // An observer may be here under several conditions; to everyone it goes
+    // once, at its first one.
+    bool takes(const typename Ordered_List<Observer, C, 8>::Element *o, C c, bool everyone) {
+        if (!everyone) {
+            return o->rank == c;
+        }
+        for (const auto *before = _observers.begin(); before != o; ++before) {
+            if (before->object == o->object) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool deliver(C c, D *d, bool everyone) {
         _lock.p();
         unsigned int takers = 0;
         for (const auto &o : _observers) {
-            takers += (everyone || o.rank == c) ? 1 : 0;
+            takers += takes(&o, c, everyone) ? 1 : 0;
         }
         if (takers > 0) {
             // Counted before anyone wakes, so an early reader cannot free it.
             d->hold(takers - 1);
             for (const auto &o : _observers) {
-                if (everyone || o.rank == c) {
+                if (takes(&o, c, everyone)) {
                     o.object->update(this, c, d);
                 }
             }

@@ -170,6 +170,7 @@ fleet_awk() {
 
 # Each component heard exactly the components it shared a quadrant with, every
 # one with the right origin, at the period it asked for and nothing foreign.
+# The ECU's battery voltage is asked for inside the vehicle only.
 markers 'RESULT vm=' | fleet_awk '
 {
     parse()
@@ -184,8 +185,9 @@ markers 'RESULT vm=' | fleet_awk '
     } else if (value["quad"] != quad[v] || value["start_x"] != value["x"] || value["start_y"] != value["y"]) {
         complain(tag "moved, or is not in quadrant " quad[v])
     }
-    if (value["sources"] != same * components - 1)
-        complain(tag "heard " value["sources"] " of " same * components - 1 " components")
+    # Every component of the vehicles met, but the battery only from its own ECU.
+    if (value["sources"] != same * (components - 1))
+        complain(tag "heard " value["sources"] " of " same * (components - 1) " components")
     if (value["peers"] != who)
         complain(tag "heard vehicles " value["peers"] ", expected " who)
     # The driving vehicle may read a frame let in just before it crossed.

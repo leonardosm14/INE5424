@@ -3,7 +3,8 @@
  * INE5424
  *
  * A vehicle component, one process each. It produces one TEDS type and wants
- * all five, so it hears every component that shares its quadrant.
+ * all five: the battery voltage from its own vehicle's ECU, the other four
+ * from every component that shares its quadrant.
  */
 
 #ifndef APP_COMPONENT_H_
