@@ -66,7 +66,7 @@ class Smart_Data {
     static const unsigned int RENEW_MS = 1000;
     static const unsigned int LEASE_MS = 3 * RENEW_MS;
     // The answering thread sleeps in ms, so it answers no faster than that.
-    static const long long FASTEST_US = 1000;
+    static constexpr long long FASTEST_US = 1000;
 
     Smart_Data(Channel *channel, typename Channel::Address address)
             : _endpoint(channel, address), _interests(channel, address), _mac(address.paddr()) {
