@@ -9,9 +9,10 @@
  *   I = {origin, timestamp, type, period}   period in us
  *   R = {origin, timestamp, type, value}
  *
- * Origin and timestamp travel in the Protocol header. A producer answers at the
- * shortest period among its consumers. A consumer repeats its interests every
- * RENEW_MS and a producer forgets one not heard for LEASE_MS.
+ * Origin, timestamp and type travel in the Protocol header, the type as the
+ * destination port; the body is the kind and the period or value. A producer
+ * answers at the shortest period among its consumers. A consumer repeats its
+ * interests every RENEW_MS and a producer forgets one not heard for LEASE_MS.
  */
 
 #ifndef SMART_DATA_H_
@@ -41,18 +42,16 @@ class Smart_Data {
 
     struct Interest {
         std::uint8_t kind;
-        std::uint32_t type;
         std::uint32_t period;
     } __attribute__((packed));
 
     struct Response {
         std::uint8_t kind;
-        std::uint32_t type;
         std::int32_t value;
     } __attribute__((packed));
 
     struct Reading {
-        Message message;  // origin and timestamp
+        Message message;  // origin, timestamp, and the type as destination port
         std::uint32_t type;
         std::int32_t value;
     };
@@ -72,12 +71,14 @@ class Smart_Data {
     Smart_Data &operator=(const Smart_Data &) = delete;
 
     void produce(std::uint32_t type, Reader read) {
+        _endpoint.listen(type);
         _lock.p();
         _products.push_back(Product{type, read, 0, {}});
         _lock.v();
     }
 
     void subscribe(std::uint32_t type, std::uint32_t period_us) {
+        _endpoint.listen(type);
         _lock.p();
         _subscriptions.push_back(Subscription{type, period_us});
         _next_renew = 0;
@@ -91,22 +92,19 @@ class Smart_Data {
         Message message;
         while (_endpoint.receive(&message)) {
             const unsigned char *data = static_cast<const unsigned char *>(message.data());
-            if (message.size() < sizeof(Response)) {
-                continue;
-            }
-            if (data[0] == INTEREST) {
+            std::uint32_t type = message.destination().port;
+            if (message.size() == sizeof(Interest) && data[0] == INTEREST) {
                 Interest interest;
                 std::memcpy(&interest, data, sizeof(interest));
-                take(message.origin(), ntohl(interest.type), ntohl(interest.period));
-            } else if (data[0] == RESPONSE) {
+                take(message.origin(), type, ntohl(interest.period));
+            } else if (message.size() == sizeof(Response) && data[0] == RESPONSE &&
+                       subscribed(type)) {
                 Response response;
                 std::memcpy(&response, data, sizeof(response));
-                reading->type = ntohl(response.type);
-                if (subscribed(reading->type)) {
-                    reading->message = message;
-                    reading->value = static_cast<std::int32_t>(ntohl(response.value));
-                    return true;
-                }
+                reading->message = message;
+                reading->type = type;
+                reading->value = static_cast<std::int32_t>(ntohl(response.value));
+                return true;
             }
         }
         return false;
@@ -218,7 +216,7 @@ class Smart_Data {
 
     void run() {
         for (;;) {
-            std::vector<Interest> interests;
+            std::vector<std::pair<std::uint32_t, Interest>> interests;
             std::vector<std::pair<std::uint32_t, Reader>> due;
             long long now = now_us();
             long long wake = now + RENEW_MS * 1000LL;
@@ -230,7 +228,7 @@ class Smart_Data {
             if (!_subscriptions.empty()) {
                 if (now >= _next_renew) {
                     for (const Subscription &s : _subscriptions) {
-                        interests.push_back(Interest{INTEREST, htonl(s.type), htonl(s.period)});
+                        interests.emplace_back(s.type, Interest{INTEREST, htonl(s.period)});
                     }
                     _next_renew = now + RENEW_MS * 1000LL;
                 }
@@ -257,13 +255,12 @@ class Smart_Data {
             }
             _lock.v();
 
-            for (const Interest &interest : interests) {
-                send(&interest, sizeof(interest));
+            for (const auto &interest : interests) {
+                send(interest.first, &interest.second, sizeof(interest.second));
             }
             for (const auto &product : due) {
-                Response response{RESPONSE, htonl(product.first),
-                                  static_cast<std::int32_t>(htonl(product.second()))};
-                if (send(&response, sizeof(response))) {
+                Response response{RESPONSE, static_cast<std::int32_t>(htonl(product.second()))};
+                if (send(product.first, &response, sizeof(response))) {
                     _lock.p();
                     ++_sent;
                     _lock.v();
@@ -277,8 +274,9 @@ class Smart_Data {
         }
     }
 
-    bool send(const void *data, unsigned int size) {
+    bool send(std::uint32_t type, const void *data, unsigned int size) {
         Message message(data, size);
+        message.destination(Ethernet::Address::BROADCAST, type);
         return _endpoint.send(&message);
     }
 

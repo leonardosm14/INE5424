@@ -242,20 +242,23 @@ void the_wire_formats_are_fixed() {
     check(sizeof(Ethernet::Header) == 14, "the Ethernet header is 14 bytes");
 
     const Ethernet::Address host(0x02, 0, 0, 0, 0, 0x07);
-    Header header(host, 0x0102, 0x0304, 0x0506, 0x0708090A0B0C0D0ELL, Position(0x1112, 0x1314));
+    Header header(host, 0x01020304, 0x05060708, 0x090A, 0x15161718191A1B1CLL,
+                  Position(0x1112, 0x1314));
     unsigned char wire[sizeof(Header)];
     std::memcpy(wire, &header, sizeof(wire));
-    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02,
-                                      0x03, 0x04, 0x05, 0x06, 0x11, 0x12, 0x13, 0x14,
-                                      0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E};
+    const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04,
+                                      0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x11, 0x12, 0x13, 0x14,
+                                      0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C};
     check(sizeof(Header) == sizeof(expected) && std::memcmp(wire, expected, sizeof(wire)) == 0,
           "the protocol header is host, ports, size, position and timestamp in network order");
-    check(header.timestamp() == 0x0708090A0B0C0D0ELL && header.position() == Position(0x1112, 0x1314),
+    check(header.from() == 0x01020304 && header.to() == 0x05060708 &&
+                  header.timestamp() == 0x15161718191A1B1CLL &&
+                  header.position() == Position(0x1112, 0x1314),
           "and reads back the same");
 
     typedef Smart_Data<Wire_Protocol<1>> Smart;
-    check(sizeof(Smart::Interest) == 9 && sizeof(Smart::Response) == 9,
-          "an interest and a response are a kind byte and two 32-bit fields");
+    check(sizeof(Smart::Interest) == 5 && sizeof(Smart::Response) == 5,
+          "an interest and a response are a kind byte and a 32-bit field; the type is the port");
     check(TEDS::unit(0, 0, 0, 0, 1, 0, 0) == 0x08898888u,
           "a TEDS code is the SI exponents offset by 8, four bits each");
 }

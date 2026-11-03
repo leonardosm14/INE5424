@@ -43,6 +43,7 @@ struct Layout {
     unsigned int not_broadcast = 0;
     unsigned int malformed = 0;
     unsigned int unknown = 0;     // neither Interest nor Response
+    unsigned int untyped = 0;     // Interest or Response not sent to its type's port
     unsigned int by_ip = 0;
     unsigned int leaked = 0;      // addressed to the vehicle that sent it
     unsigned int unplaced = 0;    // application frame with no quadrant
@@ -143,12 +144,15 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     if (kind != Smart::INTEREST && kind != Smart::RESPONSE) {
         ++layout->unknown;
     }
+    if (header.to() == Protocol<>::PORT_ANY) {
+        ++layout->untyped;
+    }
     capture->lateness[sender].push_back(at * 1000 - header.timestamp());
     auto earliest = layout->first_stamp.find(sender);
     if (earliest == layout->first_stamp.end() || header.timestamp() < earliest->second) {
         layout->first_stamp[sender] = header.timestamp();
     }
-    std::uint64_t who = static_cast<std::uint64_t>(sender) << 16 | header.from();
+    std::uint64_t who = static_cast<std::uint64_t>(sender) << 32 | header.from();
     if (++capture->seen[std::make_pair(who, header.timestamp())] == 2 && capture->owner < 0) {
         capture->owner = static_cast<int>(sender);
     }
@@ -298,6 +302,9 @@ int main(int argc, char *argv[]) {
     if (layout.by_ip) {
         return fail("frames carried IPv4 or ARP", layout.by_ip);
     }
+    if (layout.untyped) {
+        return fail("application frames sent to every port instead of their type", layout.untyped);
+    }
     if (layout.leaked) {
         return fail("frames for their own vehicle went out on the wire", layout.leaked);
     }
@@ -325,7 +332,7 @@ int main(int argc, char *argv[]) {
     for (const std::string &source : layout.sources) {
         std::printf(" %s", source.c_str());
     }
-    std::printf("\ncaptures: no frame for its own vehicle left it, no agent reused a timestamp\n");
+    std::printf("\ncaptures: no frame for its own vehicle left it, every one went to its type, no agent reused a timestamp\n");
     std::printf("captures: clocks seen from one capture at most %.3f ms apart\n", worst_skew / 1e6);
 
     std::vector<double> inside;

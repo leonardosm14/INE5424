@@ -12,6 +12,11 @@
  *   {other MAC, port}      one component of another vehicle
  *   {BROADCAST, PORT_ANY}  everyone; any MAC/port mix narrows it the same way
  *
+ * A port is what an end-point observes. An agent observes its own and the
+ * TEDS type of every datum it wants or makes, so an Interest or a Response
+ * sent to {BROADCAST, type} reaches only those. TEDS codes take 28 bits and
+ * never reach the escapes at the top of the range.
+ *
  * On the wire the destination is always broadcast. The gateway carries out
  * every bus frame not addressed to its own MAC and puts every wire frame back
  * on the bus unchanged. Frames carry the sender's position, and the gateway
@@ -27,12 +32,14 @@
 #include <arpa/inet.h>
 #include <endian.h>
 
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
 #include "lib/include/clock.h"
 #include "lib/include/ethernet.h"
 #include "lib/include/gps.h"
+#include "lib/include/message.h"
 #include "lib/include/observer.h"
 #include "lib/include/position.h"
 #include "lib/include/ptp.h"
@@ -46,11 +53,11 @@ class Protocol : private NIC::Observer {
 
     typedef typename NIC::Buffer Buffer;
     typedef typename NIC::Address Physical_Address;
-    typedef unsigned short Port;
+    typedef std::uint32_t Port;
 
     static const Port PORT_NONE = 0;
-    static const Port PORT_ANY = 0xFFFF;
-    static const Port PORT_PTP = 0xFFFE;
+    static const Port PORT_ANY = 0xFFFFFFFF;
+    static const Port PORT_PTP = 0xFFFFFFFE;
 
     typedef typename Traits<Protocol>::Clock Clock;
     typedef typename Traits<Protocol>::GPS GPS;
@@ -103,11 +110,13 @@ class Protocol : private NIC::Observer {
         Header(Physical_Address host, Port from, Port to, unsigned short size,
                long long timestamp = 0, Position position = Position())
                 : _host(host),
-                  _from(htons(from)),
-                  _to(htons(to)),
                   _size(htons(size)),
                   _x(htons(static_cast<unsigned short>(position.x()))),
                   _y(htons(static_cast<unsigned short>(position.y()))) {
+            from = htonl(from);
+            to = htonl(to);
+            std::memcpy(_from, &from, sizeof(_from));
+            std::memcpy(_to, &to, sizeof(_to));
             unsigned long long network = htobe64(static_cast<unsigned long long>(timestamp));
             std::memcpy(_timestamp, &network, sizeof(_timestamp));
         }
@@ -116,10 +125,10 @@ class Protocol : private NIC::Observer {
             return _host;
         }
         Port from() const {
-            return ntohs(_from);
+            return port(_from);
         }
         Port to() const {
-            return ntohs(_to);
+            return port(_to);
         }
         unsigned short size() const {
             return ntohs(_size);
@@ -134,13 +143,20 @@ class Protocol : private NIC::Observer {
         }
 
      private:
+        static Port port(const unsigned char *bytes) {
+            Port port;
+            std::memcpy(&port, bytes, sizeof(port));
+            return ntohl(port);
+        }
+
+        // The 32-bit fields are kept as bytes, so the header needs no padding.
         Physical_Address _host;
-        unsigned short _from;
-        unsigned short _to;
+        unsigned char _from[4];
+        unsigned char _to[4];
         unsigned short _size;
         unsigned short _x;
         unsigned short _y;
-        unsigned char _timestamp[8];  // bytes, so the header needs no padding
+        unsigned char _timestamp[8];
     };
 
     static const unsigned int MTU = NIC::MTU - sizeof(Header);
@@ -161,7 +177,7 @@ class Protocol : private NIC::Observer {
         Data _data;
     } __attribute__((packed));
 
-    static_assert(sizeof(Header) == 24, "a MAC, five 16-bit fields and a 64-bit timestamp");
+    static_assert(sizeof(Header) == 28, "a MAC, two ports, four 16-bit fields and a timestamp");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "a packet is its header and data");
 
  protected:
@@ -260,27 +276,23 @@ class Protocol : private NIC::Observer {
         return sent > 0 ? static_cast<int>(size) : -1;
     }
 
-    static int receive(Buffer *buf, Address *from, long long *timestamp, Position *position,
-                       void *data, unsigned int size) {
+    // Unpacks the frame into the message and gives the buffer back.
+    static void receive(Buffer *buf, Message *message) {
         Packet packet;
         Physical_Address src;
-        int length = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + size);
+        int length = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + Message::MAX_SIZE);
         release(buf);
 
+        const Header *header = packet.header();
         // A header claiming more than arrived is cut to what did.
-        unsigned int payload = packet.header()->size();
+        unsigned int payload = header->size();
         if (payload > length - sizeof(Header)) {
             payload = length - sizeof(Header);
         }
-        std::memcpy(data, packet.template data<unsigned char>(), payload);
-        *from = Address(src, packet.header()->from());
-        if (timestamp != nullptr) {
-            *timestamp = packet.header()->timestamp();
-        }
-        if (position != nullptr) {
-            *position = packet.header()->position();
-        }
-        return payload;
+        message->data(packet.template data<unsigned char>(), payload);
+        message->origin(src, header->from(), header->position());
+        message->destination(header->host(), header->to());
+        message->timestamp(header->timestamp());
     }
 
     static void attach(Observer *obs, Address address) {

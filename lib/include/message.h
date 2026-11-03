@@ -3,12 +3,14 @@
  * INE5424
  *
  * M = {origin, timestamp, payload}. The application fills the payload and,
- * to answer someone, the destination; the library fills origin and timestamp.
+ * to address someone, the destination; the library fills origin and
+ * timestamp, and on arrival the destination it was sent to.
  */
 
 #ifndef MESSAGE_H_
 #define MESSAGE_H_
 
+#include <cstdint>
 #include <cstring>
 
 #include "lib/include/ethernet.h"
@@ -19,7 +21,7 @@ class Message {
  public:
     struct Destination {
         Ethernet::Address paddr;
-        unsigned short port;
+        std::uint32_t port;
     };
     struct Origin : Destination {
         Position position;
@@ -37,14 +39,14 @@ class Message {
     const Destination &destination() const {
         return _destination;
     }
-    void destination(Ethernet::Address paddr, unsigned short port) {
+    void destination(Ethernet::Address paddr, std::uint32_t port) {
         _destination = Destination{paddr, port};
     }
 
     const Origin &origin() const {
         return _origin;
     }
-    void origin(Ethernet::Address paddr, unsigned short port, Position position = Position()) {
+    void origin(Ethernet::Address paddr, std::uint32_t port, Position position = Position()) {
         _origin.paddr = paddr;
         _origin.port = port;
         _origin.position = position;

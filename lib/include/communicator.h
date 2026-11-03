@@ -2,12 +2,14 @@
  * communicator.h
  * INE5424
  *
- * The end-point an application holds. It observes its port on the Protocol
- * and receive() sleeps until something arrives.
+ * The end-point an application holds. It observes its port on the Protocol,
+ * and any other it listens on, and receive() sleeps until something arrives.
  */
 
 #ifndef COMMUNICATOR_H_
 #define COMMUNICATOR_H_
+
+#include <vector>
 
 #include "lib/include/message.h"
 #include "lib/include/observer.h"
@@ -23,13 +25,26 @@ class Communicator final
  public:
     typedef typename Channel::Buffer Buffer;
     typedef typename Channel::Address Address;
+    typedef typename Channel::Port Port;
 
     Communicator(Channel *channel, Address address) : _channel(channel), _address(address) {
-        _channel->attach(this, address);
+        listen(address.port());
     }
 
     ~Communicator() {
-        Channel::detach(this, _address);
+        stop();
+    }
+
+    // Also what is sent to this port, as an Agent does with each type it wants
+    // or makes.
+    void listen(Port port) {
+        for (Port known : _ports) {
+            if (known == port) {
+                return;
+            }
+        }
+        _ports.push_back(port);
+        _channel->attach(this, Address(_address.paddr(), port));
     }
 
     // To the message's destination, or to everyone when it names none.
@@ -47,19 +62,14 @@ class Communicator final
         if (buf == nullptr) {
             return false;
         }
-        Address from;
-        long long timestamp = 0;
-        Position position;
-        int size = _channel->receive(buf, &from, &timestamp, &position, message->data(),
-                                     Message::MAX_SIZE);
-        message->origin(from.paddr(), from.port(), position);
-        message->timestamp(timestamp);
-        message->size(size);
+        _channel->receive(buf, message);
         return true;
     }
 
     void stop() {
-        _channel->detach(this, _address);
+        for (Port port : _ports) {
+            Channel::detach(this, Address(_address.paddr(), port));
+        }
         Observer::stop();
     }
 
@@ -71,6 +81,7 @@ class Communicator final
 
     Channel *_channel;
     Address _address;
+    std::vector<Port> _ports;
 };
 
 #endif  // COMMUNICATOR_H_
