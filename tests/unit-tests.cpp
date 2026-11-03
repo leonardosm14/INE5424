@@ -535,7 +535,8 @@ void the_gateway_routes_between_bus_and_wire() {
                       "a frame from the wire keeps its origin and position");
             }
         }
-        check(heard == "NW", "only frames from the vehicle's quadrant, or from none, get in, and no PTP");
+        check(heard == "NW",
+              "only frames from the vehicle's quadrant, or from none, get in, and no PTP");
 
         place(800, 200);
         inject(Position(600, 50), 'Y');

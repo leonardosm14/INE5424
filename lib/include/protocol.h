@@ -280,7 +280,8 @@ class Protocol : private NIC::Observer {
     static void receive(Buffer *buf, Message *message) {
         Packet packet;
         Physical_Address src;
-        int length = _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + Message::MAX_SIZE);
+        int length =
+                _nic->unmarshal(buf, &src, nullptr, &packet, sizeof(Header) + Message::MAX_SIZE);
         release(buf);
 
         const Header *header = packet.header();
