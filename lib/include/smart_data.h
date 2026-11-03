@@ -125,12 +125,12 @@ class Smart_Data {
         _endpoint.stop();
     }
 
-    long long now() const {
-        return _endpoint.now();
+    // The machine's synchronised time, in ns, and its place on the grid.
+    static long long now() {
+        return Channel::Clock::now();
     }
-
-    Position position() const {
-        return _endpoint.position();
+    static Position position() {
+        return Channel::GPS::position();
     }
 
     unsigned int sent() {

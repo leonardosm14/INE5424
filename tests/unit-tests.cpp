@@ -2,9 +2,9 @@
  * unit-tests.cpp
  * INE5424
  *
- * The library on the host, stage by stage. Every NIC runs on a stand-in engine:
- * Wire (an in-process network) or the real Local_Bus, with the VM's clock,
- * GPS and gate replaced by Host_Services.
+ * The library on the host, stage by stage. Every NIC runs on a stand-in engine,
+ * Wire (an in-process network), or on the real Local_Bus; the VM's clock and
+ * GPS are replaced by the host's through Traits.
  */
 
 #include <sys/sem.h>
@@ -13,7 +13,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -56,44 +55,44 @@ bool eventually(const std::function<bool()> &condition) {
 const unsigned short PORT_A = 1;
 const unsigned short PORT_B = 2;
 
-std::atomic<short> host_x{250};
-std::atomic<short> host_y{250};
+// Where every host stands; the tests move it.
+Semaphore host_lock{1};
+Position host_position(250, 250);
 
 void place(short x, short y) {
-    host_x = x;
-    host_y = y;
+    host_lock.p();
+    host_position = Position(x, y);
+    host_lock.v();
 }
 
-// What the VM's drivers give a NIC: clock, position and the synchronisation
-// gate, which is always open here.
-class Host_Services {
- protected:
-    long long kernel_time() {
+struct Host_GPS {
+    static Position position() {
+        host_lock.p();
+        Position here = host_position;
+        host_lock.v();
+        return here;
+    }
+};
+
+struct Host_Clock {
+    static long long kernel() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now().time_since_epoch())
                 .count();
     }
-    long long clock_now() {
-        return kernel_time() + _offset;
+    static long long now() {
+        return kernel() + offset;
     }
-    void adjust_clock(long long delta) {
-        _offset += delta;
+    static void adjust(long long delta) {
+        offset += delta;
     }
-    Position position() {
-        return Position(host_x, host_y);
-    }
-    void wait_synchronized() {
-    }
-    void synchronized() {
-    }
-
- private:
-    long long _offset = 0;
+    static long long offset;
 };
+long long Host_Clock::offset = 0;
 
 // An in-process network: a frame one member sends reaches every other member.
 // Everything sent is also logged for the tests to inspect.
-class Wire : protected Host_Services {
+class Wire {
  public:
     static std::vector<std::vector<unsigned char>> log() {
         std::lock_guard<std::mutex> lock(mutex());
@@ -150,6 +149,12 @@ class Wire : protected Host_Services {
         _arrival.v();
     }
 
+    // Only the local bus has a clock gate; between hosts it is always open.
+    void wait_synchronized() {
+    }
+    void synchronized() {
+    }
+
  private:
     static std::mutex &mutex() {
         static std::mutex m;
@@ -184,6 +189,16 @@ class Wire_NIC : public NIC<Wire_Engine<HOST>> {
     using NIC<Wire_Engine<HOST>>::stop;
 };
 
+}  // namespace
+
+template <unsigned char HOST>
+struct Traits<Protocol<Wire_NIC<HOST>, Wire_NIC<HOST>>> : Traits<Protocol<>> {
+    typedef Host_Clock Clock;
+    typedef Host_GPS GPS;
+};
+
+namespace {
+
 template <unsigned char HOST>
 class Wire_Protocol : public Protocol<Wire_NIC<HOST>, Wire_NIC<HOST>> {
  public:
@@ -198,7 +213,7 @@ struct Host {
     Wire_Protocol<HOST> protocol{&nic};
 
     Host() {
-        nic.start();
+        Wire_Protocol<HOST>::init(Wire_Protocol<HOST>::COMPONENT);
     }
     ~Host() {
         nic.stop();
@@ -277,7 +292,7 @@ void a_message_crosses_with_origin_timestamp_and_position() {
     Communicator<Wire_Protocol<1>> sender(&one.protocol, one.at(PORT_A));
     Communicator<Wire_Protocol<2>> receiver(&two.protocol, two.at(PORT_B));
 
-    long long before = sender.now();
+    long long before = Host_Clock::now();
     Message out("hi", 2);
     check(sender.send(&out), "the sender sends");
 
@@ -286,9 +301,9 @@ void a_message_crosses_with_origin_timestamp_and_position() {
     check(in.size() == 2 && std::memcmp(in.data(), "hi", 2) == 0, "with the payload");
     check(in.origin().paddr == one.nic.address() && in.origin().port == PORT_A,
           "from the sender's address and port");
-    check(in.timestamp() >= before && in.timestamp() <= receiver.now(),
+    check(in.timestamp() >= before && in.timestamp() <= Host_Clock::now(),
           "stamped between sending and receiving");
-    check(in.origin().position == Position(host_x, host_y), "with the sender's position");
+    check(in.origin().position == Host_GPS::position(), "with the sender's position");
 }
 
 // {paddr, port} reaches what it names; stop() releases a blocked receive().
@@ -298,21 +313,6 @@ void an_address_reaches_what_it_names() {
     Communicator<Wire_Protocol<1>> sender(&one.protocol, one.at(PORT_A));
     Communicator<Wire_Protocol<2>> a(&two.protocol, two.at(PORT_A));
     Communicator<Wire_Protocol<2>> b(&two.protocol, two.at(PORT_B));
-
-    std::string got_a;
-    std::string got_b;
-    std::thread reader_a([&] {
-        Message m;
-        while (a.receive(&m)) {
-            got_a += *static_cast<const char *>(m.data());
-        }
-    });
-    std::thread reader_b([&] {
-        Message m;
-        while (b.receive(&m)) {
-            got_b += *static_cast<const char *>(m.data());
-        }
-    });
 
     auto send = [&](Ethernet::Address paddr, unsigned short port, char letter) {
         Message m(&letter, 1);
@@ -324,13 +324,27 @@ void an_address_reaches_what_it_names() {
     send(Ethernet::Address::BROADCAST, PORT_B, '3');
     send(Ethernet::Address(), 0, '4');  // no destination: everyone
 
-    sleep_ms(200);
+    // The wire keeps the order, so a '2' let in would show before the '4'.
+    auto first_two = [](Communicator<Wire_Protocol<2>> *end_point) {
+        std::string got;
+        Message m;
+        while (got.size() < 2 && end_point->receive(&m)) {
+            got += *static_cast<const char *>(m.data());
+        }
+        return got;
+    };
+    check(first_two(&a) == "14", "one port gets what names it and what names everyone");
+    check(first_two(&b) == "34", "the other likewise, and neither gets another machine's");
+
+    bool released = false;
+    std::thread blocked([&] {
+        Message m;
+        released = !a.receive(&m);
+    });
     a.stop();
+    blocked.join();
+    check(released, "stop() wakes a receive() that had nothing to read");
     b.stop();
-    reader_a.join();
-    reader_b.join();
-    check(got_a == "14", "one port gets what names it and what names everyone");
-    check(got_b == "34", "the other likewise, and neither gets another machine's");
 }
 
 // ---------------------------------------------------------------------- P2
@@ -404,18 +418,12 @@ void a_full_mailbox_refuses_without_blocking() {
 const Ethernet::Address VEHICLE(0x02, 0, 0, 0, 0, 0x41);
 key_t vehicle_key;
 
-// A process of the vehicle: the real local bus, host services.
+// A process of the vehicle, on the real local bus.
 template <int PROCESS>
-class Bus_Engine : public Shared_Engine, protected Host_Services {
+class Bus_Engine : public Shared_Engine {
  protected:
     Bus_Engine() : Shared_Engine(vehicle_key, VEHICLE) {
     }
-    using Host_Services::adjust_clock;
-    using Host_Services::clock_now;
-    using Host_Services::kernel_time;
-    using Host_Services::position;
-    using Host_Services::synchronized;
-    using Host_Services::wait_synchronized;
 };
 
 template <int PROCESS>
@@ -425,6 +433,16 @@ class Bus_NIC : public NIC<Bus_Engine<PROCESS>> {
     using NIC<Bus_Engine<PROCESS>>::stop;
 };
 
+}  // namespace
+
+template <int PROCESS>
+struct Traits<Protocol<Bus_NIC<PROCESS>, Wire_NIC<0x41>>> : Traits<Protocol<>> {
+    typedef Host_Clock Clock;
+    typedef Host_GPS GPS;
+};
+
+namespace {
+
 // The vehicle's raw socket is Wire_NIC<0x41>, VEHICLE's MAC.
 template <int PROCESS>
 class Bus_Protocol : public Protocol<Bus_NIC<PROCESS>, Wire_NIC<0x41>> {
@@ -433,14 +451,12 @@ class Bus_Protocol : public Protocol<Bus_NIC<PROCESS>, Wire_NIC<0x41>> {
     }
 };
 
+// Its stack is built here and brought up by init(), as a test needs.
 template <int PROCESS>
 struct Process {
     Bus_NIC<PROCESS> nic;
     Bus_Protocol<PROCESS> protocol{&nic};
 
-    Process() {
-        nic.start();
-    }
     ~Process() {
         nic.stop();
     }
@@ -468,9 +484,11 @@ void the_gateway_routes_between_bus_and_wire() {
     place(250, 250);
     {
         Process<1> gateway;
-        Communicator<Bus_Protocol<1>> rcu(&gateway.protocol,
-                                          {VEHICLE, Bus_Protocol<1>::PORT_RCU});
+        // No master answers here, so the test opens the gate the PTP would.
+        Bus_Protocol<1>::synchronized();
+        Bus_Protocol<1>::init(Bus_Protocol<1>::GATEWAY);
         Process<2> component;
+        Bus_Protocol<2>::init(Bus_Protocol<2>::COMPONENT);
         Communicator<Bus_Protocol<2>> endpoint(&component.protocol, {VEHICLE, PORT_A});
         Wire_NIC<0x42> other;
         other.start();
@@ -520,7 +538,6 @@ void the_gateway_routes_between_bus_and_wire() {
               "and what it sends carries the new position");
 
         endpoint.stop();
-        rcu.stop();
         other.stop();
     }
     place(250, 250);
@@ -539,37 +556,52 @@ struct Fake_Link {
     static constexpr long long DELAY = 200000;
     static constexpr long long STEP = 100000000;
 
-    static std::atomic<PTP<Fake_Link> *> ptp;
-    static std::atomic<unsigned int> synchronizations;
+    // The slave's own thread calls send_ptp(), so only the pointer to it,
+    // set by the test, needs the lock.
+    static Semaphore lock;
+    static PTP<Fake_Link> *ptp;
+    static Semaphore opened;  // one post per time the gate opened
     static long long truth;
     static long long offset;
+
+    struct Clock {
+        static long long kernel() {
+            return truth;
+        }
+        static long long now() {
+            return truth + offset;
+        }
+        static void adjust(long long delta) {
+            offset += delta;
+        }
+    };
+    struct GPS {
+        static Position position() {
+            return Position(250, 250);
+        }
+    };
 
     static long long master() {
         return truth + truth / 10000 + AHEAD;
     }
-    static long long kernel_time() {
-        return truth;
-    }
-    static long long now() {
-        return truth + offset;
-    }
-    static void adjust_clock(long long delta) {
-        offset += delta;
-    }
     static void synchronized() {
-        ++synchronizations;
+        opened.v();
     }
     static const Ethernet::Address &address() {
         return SLAVE_MAC;
     }
-    static Position position() {
-        return Position(250, 250);
+    static void serve(PTP<Fake_Link> *slave) {
+        lock.p();
+        ptp = slave;
+        lock.v();
     }
 
     static int send_ptp(const void *data, unsigned int size, Position) {
         PTP<Fake_Link>::Frame request;
         std::memcpy(&request, data, sizeof(request));
+        lock.p();
         PTP<Fake_Link> *slave = ptp;
+        lock.v();
         if (slave == nullptr) {
             return static_cast<int>(size);
         }
@@ -588,44 +620,48 @@ struct Fake_Link {
         return static_cast<int>(size);
     }
 };
-std::atomic<PTP<Fake_Link> *> Fake_Link::ptp{nullptr};
-std::atomic<unsigned int> Fake_Link::synchronizations{0};
+Semaphore Fake_Link::lock{1};
+PTP<Fake_Link> *Fake_Link::ptp = nullptr;
+Semaphore Fake_Link::opened{0};
 long long Fake_Link::truth = 1000000000LL;
 long long Fake_Link::offset = 0;
 
 void a_slave_synchronises_to_the_master() {
     PTP<Fake_Link> *slave = new PTP<Fake_Link>(PTP<Fake_Link>::SLAVE);
-    Fake_Link::ptp = slave;
-    check(eventually([] { return Fake_Link::synchronizations == 1; }),
-          "the slave synchronises and lets its agents through");
+    Fake_Link::serve(slave);
+    check(Fake_Link::opened.timed_p(2000), "the slave synchronises and lets its agents through");
     long long period = slave->period();
-    Fake_Link::ptp = nullptr;
+    Fake_Link::serve(nullptr);
     delete slave;
-    long long error = Fake_Link::master() - Fake_Link::now();
+    long long error = Fake_Link::master() - Fake_Link::Clock::now();
     check(error > -200000 && error < 200000, "its clock follows the master's within the drift");
     check(period > 800000000 && period < 1300000000,
           "it resynchronises in the time 100 ppm takes to drift half the delay");
-    check(Fake_Link::synchronizations == 1, "and opens the gate once");
+    check(!Fake_Link::opened.try_p(), "and opens the gate once");
 }
 
 struct Fake_Master {
     static std::vector<std::pair<PTP<Fake_Master>::Frame, Position>> sent;
-    static long long kernel_time() {
-        return 7000000;
-    }
-    static long long now() {
-        return 7000000;
-    }
-    static void adjust_clock(long long) {
-        check(false, "the master never corrects its clock");
-    }
+    struct Clock {
+        static long long kernel() {
+            return 7000000;
+        }
+        static long long now() {
+            return 7000000;
+        }
+        static void adjust(long long) {
+            check(false, "the master never corrects its clock");
+        }
+    };
+    struct GPS {
+        static Position position() {
+            return Position();
+        }
+    };
     static void synchronized() {
     }
     static const Ethernet::Address &address() {
         return MASTER_MAC;
-    }
-    static Position position() {
-        return Position();
     }
     static int send_ptp(const void *data, unsigned int size, Position position) {
         PTP<Fake_Master>::Frame frame;
@@ -766,6 +802,9 @@ void a_producer_forgets_an_interest_not_repeated() {
 }  // namespace
 
 int main() {
+    // A change that deadlocks fails the build instead of hanging it.
+    alarm(120);
+
     // Forks first, before any thread exists.
     the_local_bus_crosses_processes();
     a_full_mailbox_refuses_without_blocking();

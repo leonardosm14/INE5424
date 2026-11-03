@@ -24,7 +24,6 @@ class Communicator final
     typedef typename Channel::Buffer Buffer;
     typedef typename Channel::Address Address;
 
-    // Returns only once the machine's clock is synchronised.
     Communicator(Channel *channel, Address address) : _channel(channel), _address(address) {
         _channel->attach(this, address);
     }
@@ -62,14 +61,6 @@ class Communicator final
     void stop() {
         _channel->detach(this, _address);
         Observer::stop();
-    }
-
-    long long now() const {
-        return Channel::now();
-    }
-
-    Position position() const {
-        return Channel::position();
     }
 
  private:

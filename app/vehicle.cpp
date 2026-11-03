@@ -17,14 +17,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <memory>
 #include <thread>
 
 #include "app/component.h"
 
 namespace {
-
-typedef Smart_Data<Protocol<>> Agent;
 
 // How long each component runs once its clock is synchronised.
 const unsigned int SECONDS = 20;
@@ -34,16 +31,7 @@ const unsigned int RSU_FIRST_ID = 250;
 const unsigned int RSU_COUNT = 4;
 const unsigned int CENTRAL_ID = 254;
 
-typedef std::unique_ptr<Component> (*Assembly)(unsigned int);
-
-template <typename T>
-std::unique_ptr<Component> assemble(unsigned int vehicle) {
-    return std::unique_ptr<Component>(new T(vehicle));
-}
-
-const Assembly ASSEMBLY[] = {&assemble<Sensor>, &assemble<Powertrain>, &assemble<ECU>,
-                             &assemble<Actuator>, &assemble<Fusor>};
-const unsigned int COMPONENTS = sizeof(ASSEMBLY) / sizeof(*ASSEMBLY);
+const unsigned int COMPONENTS = 5;
 
 // Speed from how far the GPS moved the vehicle since the last reading, mm/s.
 class Speedometer {
@@ -66,9 +54,31 @@ class Speedometer {
     std::chrono::steady_clock::time_point _at;
 };
 
-int run_component(unsigned int vehicle, unsigned int index) {
+void run_component(unsigned int vehicle, unsigned int index) {
+    switch (index) {
+        case 0:
+            Sensor(vehicle).run(SECONDS);
+            break;
+        case 1:
+            Powertrain(vehicle).run(SECONDS);
+            break;
+        case 2:
+            ECU(vehicle).run(SECONDS);
+            break;
+        case 3:
+            Actuator(vehicle).run(SECONDS);
+            break;
+        case 4:
+            Fusor(vehicle).run(SECONDS);
+            break;
+    }
+}
+
+int component_process(unsigned int vehicle, unsigned int index) {
     try {
-        ASSEMBLY[index](vehicle)->run(SECONDS);
+        init(Station::COMPONENT);
+        run_component(vehicle, index);
+        finish();
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "vm%u component %u: %s\n", vehicle, index, error.what());
@@ -84,8 +94,7 @@ int run_vehicle(unsigned int id) {
     for (; started < COMPONENTS; ++started) {
         child[started] = fork();
         if (child[started] == 0) {
-            // exit(), so the stack's statics are destroyed and the bus is left.
-            std::exit(run_component(id, started));
+            std::exit(component_process(id, started));
         }
         if (child[started] < 0) {
             break;
@@ -94,28 +103,19 @@ int run_vehicle(unsigned int id) {
     int failures = started == COMPONENTS ? 0 : 1;
 
     // After the fork: the raw socket and its threads belong to this process only.
-    std::unique_ptr<Agent> rcu;
-    try {
-        rcu.reset(new Agent(protocol(), local(Protocol<>::PORT_RCU)));
-    } catch (const std::exception &error) {
-        std::fprintf(stderr, "vm%u: %s\n", id, error.what());
-        ++failures;
-    }
+    init(Station::GATEWAY);
+    {  // the RCU's agent goes before finish()
+        Agent rcu(protocol(), local(ROLE_RCU));
+        Speedometer speedometer(rcu.position());
+        rcu.produce(TEDS::VELOCITY, [&speedometer] { return speedometer.read(Agent::position()); });
+        rcu.subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
 
-    std::uint32_t heard = 0;
-    unsigned int foreign = 0;
-    std::thread listener;
-    std::unique_ptr<Speedometer> speedometer;
-    if (rcu) {
-        Agent *agent = rcu.get();
-        Speedometer *meter = new Speedometer(agent->position());
-        speedometer.reset(meter);
-        agent->produce(TEDS::VELOCITY, [agent, meter] { return meter->read(agent->position()); });
-        agent->subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
-        listener = std::thread([agent, &heard, &foreign] {
+        std::uint32_t heard = 0;
+        unsigned int foreign = 0;
+        std::thread listener([&rcu, &heard, &foreign] {
             Agent::Reading reading;
-            while (agent->receive(&reading)) {
-                if (reading.message.origin().position.quadrant() != agent->position().quadrant()) {
+            while (rcu.receive(&reading)) {
+                if (reading.message.origin().position.quadrant() != rcu.position().quadrant()) {
                     ++foreign;
                 }
                 if (vehicle_of(reading.message) < 32) {
@@ -123,32 +123,34 @@ int run_vehicle(unsigned int id) {
                 }
             }
         });
-    }
 
-    for (unsigned int index = 0; index < started; ++index) {
-        int status = 0;
-        waitpid(child[index], &status, 0);
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            ++failures;
+        for (unsigned int index = 0; index < started; ++index) {
+            int status = 0;
+            waitpid(child[index], &status, 0);
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                ++failures;
+            }
         }
-    }
 
-    if (rcu) {
-        rcu->stop();
+        rcu.stop();
         listener.join();
         unsigned int peers = 0;
-        for (std::uint32_t bits = heard; bits != 0; bits &= bits - 1) {
-            ++peers;
+        for (unsigned int vehicle = 0; vehicle < 32; ++vehicle) {
+            if (heard & (1u << vehicle)) {
+                ++peers;
+            }
         }
         std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u who=%s\n", id,
-                    rcu->position().quadrant(), peers, foreign, list_of(heard).c_str());
+                    rcu.position().quadrant(), peers, foreign, list_of(heard).c_str());
     }
+    finish();
     return failures == 0 ? 0 : 1;
 }
 
 // Wants the speed of the vehicles in its quadrant; runs until the test stops it.
 int run_rsu() {
-    Agent rsu(protocol(), local(Protocol<>::PORT_RSU));
+    init(Station::RSU);
+    Agent rsu(protocol(), local(ROLE_RSU));
     short quadrant = rsu.position().quadrant();
     std::printf("RSU ready quad=%d\n", quadrant);
     rsu.subscribe(TEDS::VELOCITY, VELOCITY_PERIOD_US);
@@ -164,14 +166,13 @@ int run_rsu() {
     return 0;
 }
 
-// There for its clock only.
+// There for its clock only: its PTP answers on the receive thread.
 int run_central() {
-    Communicator<Protocol<>> central(protocol(), local(Protocol<>::PORT_CENTRAL));
+    init(Station::CENTRAL);
     std::printf("RSU ready central\n");
-    Message message;
-    while (central.receive(&message)) {
+    for (;;) {
+        pause();
     }
-    return 0;
 }
 
 bool booted_in_vm() {

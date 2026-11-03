@@ -16,12 +16,14 @@
 
 #include "lib/include/stack.h"
 
-enum Role : Protocol<>::Port {
+enum Role : Port {
     ROLE_SENSOR = 1,
     ROLE_POWERTRAIN = 2,
     ROLE_ECU = 3,
     ROLE_ACTUATOR = 4,
-    ROLE_FUSOR = 5
+    ROLE_FUSOR = 5,
+    ROLE_RCU = 6,
+    ROLE_RSU = 7
 };
 
 const unsigned int MAX_VEHICLES = 16;
@@ -49,7 +51,7 @@ inline std::string list_of(std::uint32_t bits) {
 
 class Component {
  public:
-    typedef Smart_Data<Protocol<>>::Reading Reading;
+    typedef Agent::Reading Reading;
 
     Component(const char *role, Role port, unsigned int vehicle, std::uint32_t period_us);
     virtual ~Component() {
@@ -93,8 +95,8 @@ class Component {
     unsigned int _vehicle;
     std::uint32_t _period;
     std::mt19937 _random;
-    Protocol<>::Address _address;
-    Smart_Data<Protocol<>> _smart;
+    Address _address;
+    Agent _smart;
     Position _start;
     unsigned int _received = 0;
     unsigned int _wrong_origin = 0;  // type not the one the origin's port produces

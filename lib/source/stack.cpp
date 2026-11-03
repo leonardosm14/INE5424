@@ -10,7 +10,6 @@ namespace {
 // NIC and Protocol have protected constructors, as the specification has them.
 class Bus : public NIC<Shared_Engine> {
  public:
-    using NIC::start;
     using NIC::stop;
 };
 
@@ -30,18 +29,23 @@ struct Stack {
     }
 };
 
-Stack &stack() {
-    static Stack stack;
-    stack.nic.start();
-    return stack;
-}
+Stack *stack = nullptr;
 
 }  // namespace
 
-Protocol<> *protocol() {
-    return &stack().protocol;
+void init(Station station) {
+    stack = new Stack;
+    Protocol<>::init(station);
 }
 
-Protocol<>::Address local(Protocol<>::Port port) {
-    return Protocol<>::Address(stack().nic.address(), port);
+void finish() {
+    delete stack;
+}
+
+Protocol<> *protocol() {
+    return &stack->protocol;
+}
+
+Address local(Port port) {
+    return Address(stack->nic.address(), port);
 }

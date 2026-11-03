@@ -49,7 +49,7 @@ void Component::run(unsigned int seconds) {
 void Component::serve() {
     const long long limit = _period * 1500LL;
     // A producer that started after us learns our period at our next renewal.
-    const long long learnt = Smart_Data<Protocol<>>::RENEW_MS * 1000000LL + limit;
+    const long long learnt = Agent::RENEW_MS * 1000000LL + limit;
     Reading reading;
     while (_smart.receive(&reading)) {
         const Message::Origin &origin = reading.message.origin();
@@ -105,7 +105,7 @@ void Component::report() {
 
 void Sensor::react(const Reading &reading) {
     unsigned int from = vehicle_of(reading.message);
-    Protocol<>::Port port = reading.message.origin().port;
+    Port port = reading.message.origin().port;
     if (own(reading) && port == ROLE_ECU) {
         _samples.push_back(Sample{true, _from_ecu++, age(reading)});
     } else if (!own(reading) && port == ROLE_SENSOR && from < MAX_VEHICLES) {

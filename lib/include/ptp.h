@@ -88,11 +88,11 @@ class PTP {
             reply.sequence = frame.sequence;
             reply.t1 = frame.t1;
             reply.t2 = arrival + applied;
-            reply.t3 = Channel::kernel_time() + applied;
+            reply.t3 = Channel::Clock::kernel() + applied;
             // The master is in no quadrant; a relay answers from its own.
             Position on;
             if (_role == RELAY) {
-                on = Channel::position();
+                on = Channel::GPS::position();
             }
             Channel::send_ptp(&reply, sizeof(reply), on);
         } else if (frame.type == REPLY && _role != MASTER &&
@@ -152,7 +152,7 @@ class PTP {
                 correct(offset);
                 _state = SYNCHRONIZED;
                 _master = master.bytes()[Ethernet::ADDRESS_SIZE - 1];
-                _opens_at = Channel::now();
+                _opens_at = Channel::Clock::now();
             }
         } else {
             if (_burst_replies == 0 || delay < _fastest_delay) {
@@ -179,7 +179,7 @@ class PTP {
             _lock.v();
             return 0;
         }
-        long long held = _opens_at - (Channel::kernel_time() + _applied);
+        long long held = _opens_at - (Channel::Clock::kernel() + _applied);
         if (held > 0) {
             _lock.v();
             return static_cast<unsigned int>(held / 1000000) + 1;
@@ -194,7 +194,7 @@ class PTP {
         // The capture analysis checks the first application frame against at_ns.
         std::printf("PTP vm=%u synchronized samples=%u delay_ns=%lld period_ms=%lld at_ns=%lld "
                     "master=%u\n",
-                    self(), samples, delay, period / 1000000, Channel::now(), master);
+                    self(), samples, delay, period / 1000000, Channel::Clock::now(), master);
         Channel::synchronized();
         return 0;
     }
@@ -221,7 +221,7 @@ class PTP {
                     _burst_last = request.sequence;
                 }
             }
-            request.t1 = Channel::kernel_time() + _applied;
+            request.t1 = Channel::Clock::kernel() + _applied;
             _lock.v();
 
             Channel::send_ptp(&request, sizeof(request), asking_position());
@@ -236,7 +236,7 @@ class PTP {
     }
 
     void correct(long long offset) {
-        Channel::adjust_clock(offset);
+        Channel::Clock::adjust(offset);
         _applied += offset;
     }
 
@@ -255,7 +255,7 @@ class PTP {
         if (_role == RELAY) {
             return Position();
         }
-        return Channel::position();
+        return Channel::GPS::position();
     }
 
     void report() {

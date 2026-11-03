@@ -18,7 +18,6 @@
 #include "lib/include/buffer.h"
 #include "lib/include/ethernet.h"
 #include "lib/include/observer.h"
-#include "lib/include/position.h"
 #include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/statistics.h"
 #include "lib/include/utils/traits.h"
@@ -27,6 +26,8 @@ template <typename Engine>
 class NIC : public Ethernet,
             public Conditionally_Data_Observed<Buffer<Ethernet::Frame>, Ethernet::Protocol>,
             private Engine {
+    // The Protocol starts the receive thread and, on the bus, uses the
+    // Engine's clock gate.
     template <typename, typename>
     friend class ::Protocol;
 
@@ -111,32 +112,10 @@ class NIC : public Ethernet,
         return size;
     }
 
-    const Address &address() {
-        return Engine::address();
-    }
+    using Engine::address;
 
     const Statistics &statistics() {
         return _statistics;
-    }
-
-    // What the machine's processes share, which only the local bus NIC knows.
-    long long clock_now() {
-        return Engine::clock_now();
-    }
-    long long kernel_time() {
-        return Engine::kernel_time();
-    }
-    void adjust_clock(long long delta) {
-        Engine::adjust_clock(delta);
-    }
-    Position position() {
-        return Engine::position();
-    }
-    void wait_synchronized() {
-        Engine::wait_synchronized();
-    }
-    void synchronized() {
-        Engine::synchronized();
     }
 
     bool owns(const Buffer *buf) const {
