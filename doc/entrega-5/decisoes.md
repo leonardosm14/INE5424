@@ -22,10 +22,16 @@ embrulha um `Communicator` e é igual para todo agente: componente, RCU e RSU.
 Nele ficam a tabela de interessados de cada tipo produzido, a thread que responde
 e repete os Interesses, e o descarte do excesso.
 Descartado: pôr essa lógica dentro do `Protocol::update`. O `Protocol` teria de
-guardar, para cada observador, o período pedido, e o Interesse seria tratado na
-thread de recepção. O preço da escolha feita é este: o Interesse que chega a um
-produtor é lido quando a aplicação dele chama `receive()`. Por isso toda
-aplicação nossa lê sempre.
+guardar, para cada observador, o período pedido, e deixaria de ser o mesmo para
+toda mensagem da pilha.
+
+**O produtor ouve Interesses numa thread própria.** O `Smart_Data` tem dois
+`Communicator`: um para as Respostas que ele pediu, lido pela aplicação em
+`receive()`, e outro para os tipos que ele produz, lido por uma thread dele que
+registra cada Interesse assim que chega. Um produtor responde porque ouviu o
+Interesse, leia a aplicação dele ou não.
+Descartado: tratar o Interesse dentro do `receive()` da aplicação, como era
+antes. Um produtor cuja aplicação não lia nunca respondia.
 
 **A natureza (I ou R) vai no corpo.** O cabeçalho é o mesmo para qualquer
 mensagem da pilha (PTP, mensagens das etapas anteriores); só o `Smart_Data`
@@ -91,6 +97,7 @@ baixo.
 
 | Decisão | Teste | Falha se |
 |---|---|---|
+| Interesse ouvido sem a aplicação | `a_producer_that_never_reads_still_answers` | o Interesse voltar a ser lido no `receive()` da aplicação |
 | tipo é a porta | `a_type_reaches_only_who_wants_or_makes_it`; o analisador recusa I/R fora de uma porta TEDS | I/R voltarem a `PORT_ANY` |
 | dentro do carro | `an_interest_inside_the_vehicle_never_leaves_it`; na frota, a bateria só é ouvida do próprio ECU e nenhum quadro do veículo para ele mesmo sai ao fio | o Interesse ou a Resposta forem sempre `BROADCAST` |
 | MDC | `the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period` | o período for o menor |

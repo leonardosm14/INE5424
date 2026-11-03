@@ -69,8 +69,9 @@ class Smart_Data {
     static const long long FASTEST_US = 1000;
 
     Smart_Data(Channel *channel, typename Channel::Address address)
-            : _endpoint(channel, address), _mac(address.paddr()) {
+            : _endpoint(channel, address), _interests(channel, address), _mac(address.paddr()) {
         _thread = std::thread(&Smart_Data::run, this);
+        _listener = std::thread(&Smart_Data::listen, this);
     }
 
     ~Smart_Data() {
@@ -82,7 +83,7 @@ class Smart_Data {
 
     void produce(std::uint32_t type, Reader read) {
         _lock.p();
-        _endpoint.listen(type);
+        _interests.listen(type);
         _products.push_back(Product{type, read, 0, {}});
         _lock.v();
     }
@@ -109,19 +110,14 @@ class Smart_Data {
     }
 
     // The next response of a subscribed type, no sooner than its period after
-    // the last one from the same origin. Interests are taken in here, so even
-    // an agent that only produces must keep calling it.
+    // the last one from the same origin.
     bool receive(Reading *reading) {
         Message message;
         while (_endpoint.receive(&message)) {
             const unsigned char *data = static_cast<const unsigned char *>(message.data());
             std::uint32_t type = message.destination().port;
-            if (message.size() == sizeof(Interest) && data[0] == INTEREST) {
-                Interest interest;
-                std::memcpy(&interest, data, sizeof(interest));
-                take(message.origin(), type, ntohl(interest.period));
-            } else if (message.size() == sizeof(Response) && data[0] == RESPONSE &&
-                       on_time(message, type)) {
+            if (message.size() == sizeof(Response) && data[0] == RESPONSE &&
+                on_time(message, type)) {
                 Response response;
                 std::memcpy(&response, data, sizeof(response));
                 reading->message = message;
@@ -143,6 +139,8 @@ class Smart_Data {
         }
         _wake.v();
         _thread.join();
+        _interests.stop();
+        _listener.join();
         _endpoint.stop();
     }
 
@@ -234,6 +232,20 @@ class Smart_Data {
         }
         _lock.v();
         return on_time;
+    }
+
+    // Interests in what this agent makes, taken as they come, whether or not
+    // its application ever reads.
+    void listen() {
+        Message message;
+        while (_interests.receive(&message)) {
+            const unsigned char *data = static_cast<const unsigned char *>(message.data());
+            if (message.size() == sizeof(Interest) && data[0] == INTEREST) {
+                Interest interest;
+                std::memcpy(&interest, data, sizeof(interest));
+                take(message.origin(), message.destination().port, ntohl(interest.period));
+            }
+        }
     }
 
     void take(const Message::Destination &who, std::uint32_t type, std::uint32_t period) {
@@ -350,7 +362,8 @@ class Smart_Data {
         return _endpoint.send(&message);
     }
 
-    Communicator<Channel> _endpoint;
+    Communicator<Channel> _endpoint;   // the responses it asked for
+    Communicator<Channel> _interests;  // the interests in what it makes
     const Ethernet::Address _mac;
     Semaphore _lock{1};
     Semaphore _wake{0};
@@ -365,6 +378,7 @@ class Smart_Data {
     std::vector<Subscription> _asking;
     std::vector<Answer> _answering;
     std::thread _thread;
+    std::thread _listener;
 };
 
 #endif  // SMART_DATA_H_

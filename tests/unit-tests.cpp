@@ -780,6 +780,18 @@ void a_producer_answers_an_interest_on_its_period() {
     check(right, "only in the type asked for, with the value read");
 }
 
+// It answers because it heard the interest, not because its application reads.
+void a_producer_that_never_reads_still_answers() {
+    Host<1> one;
+    Host<2> two;
+    Smart_Data<Wire_Protocol<1>> producer(&one.protocol, one.at(PORT_A));
+    producer.produce(TEDS::TEMPERATURE, [] { return 21; });
+    Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+    consumer.smart.subscribe(TEDS::TEMPERATURE, 100000);
+    check(eventually([&] { return consumer.arrivals().size() >= 3; }),
+          "a producer whose application never calls receive is still heard");
+}
+
 // Interests travel to the type's port, so an end-point that does not observe
 // it never sees them, nor the responses.
 void a_type_reaches_only_who_wants_or_makes_it() {
@@ -1156,6 +1168,7 @@ int main() {
     several_threads_share_one_end_point();
     a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
     a_producer_answers_an_interest_on_its_period();
+    a_producer_that_never_reads_still_answers();
     a_type_reaches_only_who_wants_or_makes_it();
     a_consumer_drops_only_what_comes_clearly_too_soon();
     a_fine_gcd_does_not_let_the_slack_add_up();
