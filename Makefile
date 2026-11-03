@@ -58,6 +58,7 @@ $(KDIR)/include/config/kernel.release:
 # kernel's symbols; the kernel resolves them when the module loads.
 $(BUILD)/kernel/%.ko: kernel/%.c kernel/%.h kernel/Makefile | $(KDIR)/include/config/kernel.release
 	mkdir -p $(BUILD)/kernel
+	@echo "Expected below: modpost calls the kernel's symbols undefined (no Module.symvers); the kernel resolves them when the VM loads the module."
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel MO=$(CURDIR)/$(BUILD)/kernel ARCH=x86_64 \
 	    CROSS_COMPILE=$(KERNEL_CROSS) KBUILD_MODPOST_WARN=1 modules
 

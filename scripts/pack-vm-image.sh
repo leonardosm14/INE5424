@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the initramfs the fleet boots: the course image byte for byte, plus a
-# second cpio archive holding our application and the clock driver it loads. The
+# second cpio archive holding our application and the drivers it loads. The
 # kernel unpacks concatenated archives in order and later entries win, so
 # /student/app gets replaced without the supplied image ever being repacked or
 # touched.
