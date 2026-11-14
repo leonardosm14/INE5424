@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -35,27 +36,37 @@
 template <typename Channel>
 class PTP {
  public:
-    enum Type : unsigned char { REQUEST = 1, REPLY = 2 };
+    enum Type : unsigned char { REQUEST = 1, REPLY = 2, JOIN = 3, KEY = 4 };
     enum State { CALIBRATING, MEASURING_DRIFT, SYNCHRONIZED };
     enum Role { SLAVE, RELAY, MASTER };
 
     // Host order: it only travels between our own x86-64 machines.
     struct Frame {
         unsigned char type;
-        unsigned char target[Ethernet::ADDRESS_SIZE];  // the slave a reply answers
+        unsigned char target[Ethernet::ADDRESS_SIZE];  // the slave a reply or key answers
         unsigned int sequence;
         long long t1;
         long long t2;
         long long t3;
+        unsigned long long key;  // sealed with the secret
     } __attribute__((packed));
 
     static constexpr unsigned int STARTUP_MS = 50;
+    static constexpr unsigned int JOIN_MS = 100;
     static constexpr long long MAX_PERIOD_NS = 5000000000LL;
     // The host sometimes holds one direction of an exchange; the fastest of a
     // burst is the one to trust.
     static constexpr unsigned int BURST = 3;
 
     explicit PTP(Role role) : _role(role) {
+        if (_role != MASTER) {
+            _secret = Channel::Secret::value();
+        }
+        if (_role == RELAY) {
+            std::random_device random;
+            _key = static_cast<unsigned long long>(random()) << 32 | random();
+            Channel::keyed(_key);
+        }
         if (_role == MASTER) {
             Channel::synchronized();
         } else {
@@ -95,10 +106,16 @@ class PTP {
                 on = Channel::GPS::position();
             }
             Channel::send_ptp(&reply, sizeof(reply), on);
-        } else if (frame.type == REPLY && _role != MASTER &&
-                   std::memcmp(frame.target, Channel::address().bytes(),
-                               Ethernet::ADDRESS_SIZE) == 0) {
+        } else if (frame.type == REPLY && _role != MASTER && for_me(frame)) {
             apply(frame, arrival, from);
+        } else if (frame.type == JOIN && _role == RELAY && sender.on_grid()) {
+            Frame grant = {};
+            grant.type = KEY;
+            std::memcpy(grant.target, from.bytes(), Ethernet::ADDRESS_SIZE);
+            grant.key = _key ^ _secret;
+            Channel::send_ptp(&grant, sizeof(grant), Channel::GPS::position());
+        } else if (frame.type == KEY && _role == SLAVE && for_me(frame)) {
+            take(frame.key ^ _secret, sender.quadrant(), from);
         }
     }
 
@@ -124,6 +141,53 @@ class PTP {
     }
 
  private:
+    static bool for_me(const Frame &frame) {
+        return std::memcmp(frame.target, Channel::address().bytes(), Ethernet::ADDRESS_SIZE) == 0;
+    }
+
+    void take(unsigned long long key, short quadrant, const Ethernet::Address &rsu) {
+        _lock.p();
+        bool known = quadrant == _quadrant;
+        _quadrant = quadrant;
+        _lock.v();
+        if (known) {
+            return;  // the same KEY, answering a repeated JOIN
+        }
+        Channel::keyed(key);
+        std::printf("PTP vm=%u joined quad=%d rsu=%u\n", self(), quadrant,
+                    rsu.bytes()[Ethernet::ADDRESS_SIZE - 1]);
+    }
+
+    // A vehicle without the key of the quadrant it is in asks for it.
+    void join() {
+        Position here = Channel::GPS::position();
+        _lock.p();
+        bool missing = here.quadrant() != _quadrant;
+        _lock.v();
+        if (missing) {
+            Frame join = {};
+            join.type = JOIN;
+            Channel::send_ptp(&join, sizeof(join), here);
+        }
+    }
+
+    // Waits `ms`, or less if stopped (true); a slave keeps joining meanwhile.
+    bool pause(unsigned int ms) {
+        for (;;) {
+            if (_role == SLAVE) {
+                join();
+            }
+            unsigned int slice = std::min(ms, JOIN_MS);
+            if (_wake.timed_p(slice)) {
+                return true;
+            }
+            if (ms <= slice) {
+                return false;
+            }
+            ms -= slice;
+        }
+    }
+
     void apply(const Frame &reply, long long arrival, const Ethernet::Address &master) {
         _lock.p();
         if (reply.sequence != _pending) {
@@ -229,7 +293,7 @@ class PTP {
             if (held > 0 && held < wait) {
                 wait = held;
             }
-            if (_wake.timed_p(wait)) {
+            if (pause(wait)) {
                 return;
             }
         }
@@ -294,6 +358,9 @@ class PTP {
     long long _applied = 0;
     long long _opens_at = 0;  // driver time at which the gate opens; 0 when not waiting
     unsigned int _master = 0;
+    unsigned long long _secret = 0;
+    unsigned long long _key = 0;
+    short _quadrant = Position::NO_QUADRANT;  // whose key a slave holds
     unsigned int _burst_last = 0;
     unsigned int _burst_replies = 0;
     long long _fastest_offset = 0;

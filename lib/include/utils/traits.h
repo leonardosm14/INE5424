@@ -18,6 +18,7 @@ class Engine;
 class GPS;
 class Local_Bus;
 class Message;
+class Secret;
 class Shared_Engine;
 
 template <typename Engine>
@@ -38,9 +39,10 @@ template <typename Local, typename External>
 struct Traits<Protocol<Local, External>> {
     // IEEE 802 local experimental ethertype.
     static constexpr unsigned short ETHERNET_PROTOCOL_NUMBER = 0x88B5;
-    // The VM's drivers; the unit tests put the host's in their place.
+    // The VM's drivers and its secret; the unit tests put their own in their place.
     typedef ::Clock Clock;
     typedef ::GPS GPS;
+    typedef ::Secret Secret;
 };
 
 template <>

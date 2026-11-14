@@ -8,23 +8,7 @@
  * and the PTP that keeps the machine's clock. init() brings it up in order:
  * time, then space, then messages.
  *
- *   {own MAC,   port}      one component of this vehicle, never on the wire
- *   {other MAC, port}      one component of another vehicle
- *   {BROADCAST, PORT_ANY}  everyone; any MAC/port mix narrows it the same way
- *
- * A port is what an end-point observes. An agent observes its own and the
- * TEDS type of every datum it wants or makes, so an Interest or a Response
- * sent to {BROADCAST, type} reaches only those. TEDS codes take 28 bits and
- * never reach the escapes at the top of the range.
- *
- * On the wire the destination is always broadcast. The gateway carries out
- * every bus frame not addressed to its own MAC and puts every wire frame back
- * on the bus unchanged. Frames carry the sender's position, and the gateway
- * drops wire frames from another quadrant: that is the collision domain.
- * The central RSU stamps no position, which every quadrant accepts.
- *
- * All state is static, as the specification has it: one Protocol per process.
- */
+=*/
 
 #ifndef PROTOCOL_H_
 #define PROTOCOL_H_
@@ -42,6 +26,8 @@
 #include "lib/include/observer.h"
 #include "lib/include/position.h"
 #include "lib/include/ptp.h"
+#include "lib/include/secret.h"
+#include "lib/include/utils/semaphore.h"
 #include "lib/include/utils/traits.h"
 
 template <typename NIC, typename External>
@@ -60,6 +46,8 @@ class Protocol : private NIC::Observer {
 
     typedef typename Traits<Protocol>::Clock Clock;
     typedef typename Traits<Protocol>::GPS GPS;
+    typedef typename Traits<Protocol>::Secret Secret;
+    typedef unsigned long long Key;
 
     // What this process is to the machine.
     enum Station { COMPONENT, GATEWAY, RSU, CENTRAL };
@@ -100,8 +88,8 @@ class Protocol : private NIC::Observer {
     };
 
     // Destination MAC, ports, payload length (Ethernet pads short frames),
-    // sender position and timestamp, all in network order. The sender's MAC is
-    // the Ethernet source.
+    // sender position and timestamp, and the tag, all in network order. The
+    // sender's MAC is the Ethernet source.
     class Header {
      public:
         Header() : Header(Physical_Address(), 0, 0, 0) {
@@ -111,7 +99,8 @@ class Protocol : private NIC::Observer {
                 : _host(host),
                   _size(htons(size)),
                   _x(htons(static_cast<unsigned short>(position.x()))),
-                  _y(htons(static_cast<unsigned short>(position.y()))) {
+                  _y(htons(static_cast<unsigned short>(position.y()))),
+                  _tag{} {
             from = htonl(from);
             to = htonl(to);
             std::memcpy(_from, &from, sizeof(_from));
@@ -141,6 +130,17 @@ class Protocol : private NIC::Observer {
             return static_cast<long long>(be64toh(network));
         }
 
+        // The MAC; 0 on PTP frames.
+        Key tag() const {
+            Key network;
+            std::memcpy(&network, _tag, sizeof(network));
+            return be64toh(network);
+        }
+        void tag(Key tag) {
+            Key network = htobe64(tag);
+            std::memcpy(_tag, &network, sizeof(_tag));
+        }
+
      private:
         static Port port(const unsigned char *bytes) {
             Port port;
@@ -156,6 +156,7 @@ class Protocol : private NIC::Observer {
         unsigned short _x;
         unsigned short _y;
         unsigned char _timestamp[8];
+        unsigned char _tag[8];
     };
 
     static const unsigned int MTU = NIC::MTU - sizeof(Header);
@@ -176,7 +177,8 @@ class Protocol : private NIC::Observer {
         Data _data;
     } __attribute__((packed));
 
-    static_assert(sizeof(Header) == 28, "a MAC, two ports, three 16-bit fields and a timestamp");
+    static_assert(sizeof(Header) == 36,
+                  "a MAC, two ports, three 16-bit fields, a timestamp and a tag");
     static_assert(sizeof(Packet) == sizeof(Header) + MTU, "a packet is its header and data");
 
  protected:
@@ -202,11 +204,13 @@ class Protocol : private NIC::Observer {
         _external = nullptr;
         _ptp = nullptr;
         _central = false;
+        _ready = 0;
+        _needed = CLOCK;
+        _opened = false;
     }
 
     // Once per process, before any end-point. Returns only when the clock is
-    // synchronised and the GPS answers; until then nothing of this process may
-    // be sent, since every frame carries both.
+    // synchronised, the quadrant's key is known and the GPS answers.
     static void init(Station station) {
         if (station != COMPONENT) {
             typename PTP::Role role = PTP::SLAVE;
@@ -218,6 +222,12 @@ class Protocol : private NIC::Observer {
             _external = new External;
             _external->attach(_self, PROTO);
             _central = station == CENTRAL;
+            // The central RSU only keeps time and needs no key.
+            if (station != CENTRAL) {
+                _gate.p();
+                _needed = CLOCK | KEY;
+                _gate.v();
+            }
             _ptp = new PTP(role);
             _external->start();
         }
@@ -228,9 +238,13 @@ class Protocol : private NIC::Observer {
         GPS::position();
     }
 
-    // The PTP opens the gate the machine's processes wait on in init().
+    // The PTP calls both: the gate opens once the clock is set and the key known.
     static void synchronized() {
-        _nic->synchronized();
+        open(CLOCK);
+    }
+    static void keyed(Key key) {
+        _nic->key(key);
+        open(KEY);
     }
     static const Physical_Address &address() {
         return _nic->address();
@@ -250,6 +264,7 @@ class Protocol : private NIC::Observer {
         *packet->header() =
                 Header(to.paddr(), from.port(), to.port(), size, Clock::now(), GPS::position());
         std::memcpy(packet->template data<unsigned char>(), data, size);
+        sign(buf);
 
         int sent = _nic->send(buf);
         // The gateway never hears its own frames on the bus, so it sends them out itself.
@@ -273,6 +288,34 @@ class Protocol : private NIC::Observer {
         int sent = _external->send(buf);
         _external->free(buf);
         return sent > 0 ? static_cast<int>(size) : -1;
+    }
+
+    // XOR of the sender's MAC, the untagged header and the data, folded into
+    // 8 bytes, XORed with the key.
+    static Key tag(const Physical_Address &src, const Header &header, const void *data, Key key) {
+        Header untagged = header;
+        untagged.tag(0);
+        unsigned char sum[sizeof(Key)] = {};
+        unsigned int i = 0;
+        auto fold = [&](const void *bytes, unsigned int size) {
+            for (unsigned int k = 0; k < size; ++k, ++i) {
+                sum[i % sizeof(Key)] ^= static_cast<const unsigned char *>(bytes)[k];
+            }
+        };
+        fold(src.bytes(), Ethernet::ADDRESS_SIZE);
+        fold(&untagged, sizeof(untagged));
+        fold(data, header.size());
+        Key folded;
+        std::memcpy(&folded, sum, sizeof(folded));
+        return folded ^ key;
+    }
+
+    // `size` is what arrived after the header.
+    static bool authentic(const Physical_Address &src, Packet *packet, unsigned int size,
+                          Key key) {
+        const Header *header = packet->header();
+        return header->size() <= size &&
+               header->tag() == tag(src, *header, packet->template data<unsigned char>(), key);
     }
 
     // Unpacks the frame into the message and gives the buffer back.
@@ -305,6 +348,27 @@ class Protocol : private NIC::Observer {
 
  private:
     typedef ::PTP<Protocol> PTP;
+
+    enum Part : unsigned int { CLOCK = 1, KEY = 2 };
+
+    static void open(Part part) {
+        _gate.p();
+        _ready |= part;
+        bool open = !_opened && (_ready & _needed) == _needed;
+        if (open) {
+            _opened = true;
+        }
+        _gate.v();
+        if (open) {
+            _nic->synchronized();
+        }
+    }
+
+    static void sign(Buffer *buf) {
+        Packet *packet = reinterpret_cast<Packet *>(buf->frame()->payload);
+        packet->header()->tag(tag(buf->frame()->header.src, *packet->header(),
+                                  packet->template data<unsigned char>(), _nic->key()));
+    }
 
     static bool from_wire(typename NIC::Observed *obs) {
         return _external != nullptr && obs == static_cast<typename External::Observed *>(_external);
@@ -351,6 +415,12 @@ class Protocol : private NIC::Observer {
             return;
         }
 
+        unsigned int size = buf->size() - sizeof(Ethernet::Header) - sizeof(Header);
+        if (!authentic(buf->frame()->header.src, packet, size, _nic->key())) {
+            release(buf);
+            return;
+        }
+
         // Off the wire, onto the bus only what is for this vehicle; off the
         // bus, out to the wire what is not only for it.
         const Physical_Address &host = packet->header()->host();
@@ -380,6 +450,11 @@ class Protocol : private NIC::Observer {
     static PTP *_ptp;
     static bool _central;
     static Observed _observed;
+    // Set by the PTP from its threads.
+    static Semaphore _gate;
+    static unsigned int _ready;
+    static unsigned int _needed;
+    static bool _opened;
 };
 
 template <typename NIC, typename External>
@@ -402,6 +477,18 @@ bool Protocol<NIC, External>::_central = false;
 
 template <typename NIC, typename External>
 typename Protocol<NIC, External>::Observed Protocol<NIC, External>::_observed;
+
+template <typename NIC, typename External>
+Semaphore Protocol<NIC, External>::_gate{1};
+
+template <typename NIC, typename External>
+unsigned int Protocol<NIC, External>::_ready = 0;
+
+template <typename NIC, typename External>
+unsigned int Protocol<NIC, External>::_needed = Protocol<NIC, External>::CLOCK;
+
+template <typename NIC, typename External>
+bool Protocol<NIC, External>::_opened = false;
 
 template <typename NIC, typename External>
 const typename Protocol<NIC, External>::Address Protocol<NIC, External>::Address::BROADCAST(
