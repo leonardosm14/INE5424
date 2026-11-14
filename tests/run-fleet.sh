@@ -79,13 +79,16 @@ trap stop_fleet EXIT
 rm -rf "$LOGS"
 mkdir -p "$LOGS"
 
+# Drawn per run; the RSUs send their key XORed with it.
+SECRET=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+
 # id, log name, placement on the kernel command line
 boot() {
     exec timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
-        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 $3" \
+        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 so2.secret=$SECRET $3" \
         -netdev socket,id=net0,mcast="$MCAST" \
         -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$1")" \
         -object filter-dump,id=dump0,netdev=net0,file="$LOGS/$2.pcap" \
@@ -260,9 +263,22 @@ for q in 1 2 3 4; do
         die "the RSU of quadrant $q did not synchronise to the central RSU"
 done
 
+# Every vehicle got the key of its quadrant from that quadrant's RSU; the
+# driving vehicle also got the one of the quadrant it drove into.
+joined() {
+    grep -aqo "PTP vm=$1 joined quad=$2 rsu=$((RSU_FIRST_ID + $2 - 1))" "$LOGS/vm$1.log"
+}
+for id in $(seq 1 "$VM_COUNT"); do
+    joined "$id" "${QUADRANTS[id - 1]}" || die "vm$id never got the key of quadrant ${QUADRANTS[id - 1]}"
+done
+if [ "$MOVER" -ne 0 ]; then
+    joined "$MOVER" "$TO_QUAD" || die "vm$MOVER never got the key of quadrant $TO_QUAD"
+fi
+
 markers 'LATENCY vm=\|PTP vm=' >"$LOGS/report.txt"
 
 echo "fleet: every component heard exactly those it shared a quadrant with, none faster than it asked"
 echo "fleet: every RCU and RSU heard only its quadrant; every clock came from its RSU and the central one"
+echo "fleet: every vehicle got its quadrant's key from that quadrant's RSU"
 [ "$MOVER" -ne 0 ] && echo "fleet: vm$MOVER drove from quadrant $FROM_QUAD into $TO_QUAD and was heard in both"
 exit 0

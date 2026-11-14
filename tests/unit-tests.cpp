@@ -19,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -89,6 +90,16 @@ struct Host_Clock {
     static long long offset;
 };
 long long Host_Clock::offset = 0;
+
+// Drawn per run, so no secret is written down.
+struct Host_Secret {
+    static unsigned long long value() {
+        static const unsigned long long secret =
+                static_cast<unsigned long long>(std::random_device{}()) << 32 |
+                std::random_device{}();
+        return secret;
+    }
+};
 
 // An in-process network: a frame one member sends reaches every other member.
 // Everything sent is also logged for the tests to inspect.
@@ -165,6 +176,19 @@ class Wire {
     void synchronized() {
     }
 
+    // Each host keeps its own key.
+    unsigned long long key() {
+        lock().p();
+        unsigned long long key = _key;
+        lock().v();
+        return key;
+    }
+    void key(unsigned long long key) {
+        lock().p();
+        _key = key;
+        lock().v();
+    }
+
  private:
     static Semaphore &lock() {
         static Semaphore one{1};
@@ -180,6 +204,7 @@ class Wire {
     }
 
     Ethernet::Address _address;
+    unsigned long long _key = 0;
     std::deque<std::vector<unsigned char>> _inbox;
     Semaphore _arrival{0};
 };
@@ -205,6 +230,7 @@ template <unsigned char HOST>
 struct Traits<Protocol<Wire_NIC<HOST>, Wire_NIC<HOST>>> : Traits<Protocol<>> {
     typedef Host_Clock Clock;
     typedef Host_GPS GPS;
+    typedef Host_Secret Secret;
 };
 
 namespace {
@@ -236,13 +262,23 @@ struct Host {
 
 typedef Protocol<>::Header Header;
 
+// Tags a frame built by hand as `src` would with `key`.
+void sign(std::vector<unsigned char> *payload, const Ethernet::Address &src,
+          unsigned long long key = 0) {
+    Header header;
+    std::memcpy(&header, payload->data(), sizeof(header));
+    header.tag(Protocol<>::tag(src, header, payload->data() + sizeof(Header), key));
+    std::memcpy(payload->data(), &header, sizeof(header));
+}
+
 // A frame as another machine would put it on the wire.
-std::vector<unsigned char> frame_from(std::uint32_t from, std::uint32_t to, Position position,
-                                      char letter) {
+std::vector<unsigned char> frame_from(const Ethernet::Address &src, std::uint32_t from,
+                                      std::uint32_t to, Position position, char letter) {
     std::vector<unsigned char> payload(sizeof(Header) + 1);
     Header header(Ethernet::Address::BROADCAST, from, to, 1, 0, position);
     std::memcpy(payload.data(), &header, sizeof(header));
     payload[sizeof(Header)] = static_cast<unsigned char>(letter);
+    sign(&payload, src);
     return payload;
 }
 
@@ -258,13 +294,18 @@ void the_wire_formats_are_fixed() {
     std::memcpy(wire, &header, sizeof(wire));
     const unsigned char expected[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02, 0x03, 0x04,
                                       0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x11, 0x12, 0x13, 0x14,
-                                      0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C};
+                                      0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C,
+                                      0, 0, 0, 0, 0, 0, 0, 0};
     check(sizeof(Header) == sizeof(expected) && std::memcmp(wire, expected, sizeof(wire)) == 0,
-          "the protocol header is host, ports, size, position and timestamp in network order");
+          "the protocol header is host, ports, size, position, timestamp and tag in network order");
     check(header.from() == 0x01020304 && header.to() == 0x05060708 &&
                   header.timestamp() == 0x15161718191A1B1CLL &&
                   header.position() == Position(0x1112, 0x1314),
           "and reads back the same");
+    header.tag(0x2122232425262728ULL);
+    std::memcpy(wire, &header, sizeof(wire));
+    check(wire[28] == 0x21 && wire[35] == 0x28 && header.tag() == 0x2122232425262728ULL,
+          "the tag goes last");
 
     typedef Smart_Data<Wire_Protocol<1>> Smart;
     check(sizeof(Smart::Interest) == 5 && sizeof(Smart::Response) == 5,
@@ -511,6 +552,7 @@ template <int PROCESS>
 struct Traits<Protocol<Bus_NIC<PROCESS>, Wire_NIC<0x41>>> : Traits<Protocol<>> {
     typedef Host_Clock Clock;
     typedef Host_GPS GPS;
+    typedef Host_Secret Secret;
 };
 
 namespace {
@@ -581,7 +623,8 @@ void the_gateway_routes_between_bus_and_wire() {
               "stamped with where the vehicle is");
 
         auto inject = [&](Position from, char letter) {
-            std::vector<unsigned char> payload = frame_from(PORT_B, PORT_A, from, letter);
+            std::vector<unsigned char> payload =
+                    frame_from(other.address(), PORT_B, PORT_A, from, letter);
             other.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
         };
         inject(Position(750, 250), 'X');  // quadrant 2
@@ -589,8 +632,8 @@ void the_gateway_routes_between_bus_and_wire() {
         inject(Position(), 'N');  // no position: the central RSU
         // PTP is an escape: the protocol takes it, even from an end-point listening there.
         endpoint.listen(Bus_Protocol<2>::PORT_PTP);
-        std::vector<unsigned char> ptp =
-                frame_from(Protocol<>::PORT_PTP, Protocol<>::PORT_PTP, Position(100, 150), 'P');
+        std::vector<unsigned char> ptp = frame_from(other.address(), Protocol<>::PORT_PTP,
+                                                    Protocol<>::PORT_PTP, Position(100, 150), 'P');
         other.send(Ethernet::Address::BROADCAST, 0x88B5, ptp.data(), ptp.size());
         inject(Position(100, 150), 'W');  // quadrant 1, like the vehicle
         std::string heard;
@@ -658,12 +701,15 @@ struct Fake_Link {
             return Position(250, 250);
         }
     };
+    typedef Host_Secret Secret;
 
     static long long master() {
         return truth + truth / 10000 + AHEAD;
     }
     static void synchronized() {
         opened.v();
+    }
+    static void keyed(unsigned long long) {
     }
     static const Ethernet::Address &address() {
         return SLAVE_MAC;
@@ -680,7 +726,7 @@ struct Fake_Link {
         lock.p();
         PTP<Fake_Link> *slave = ptp;
         lock.v();
-        if (slave == nullptr) {
+        if (slave == nullptr || request.type != PTP<Fake_Link>::REQUEST) {
             return static_cast<int>(size);
         }
         PTP<Fake_Link>::Frame reply = {};
@@ -736,7 +782,10 @@ struct Fake_Master {
             return Position();
         }
     };
+    typedef Host_Secret Secret;
     static void synchronized() {
+    }
+    static void keyed(unsigned long long) {
     }
     static const Ethernet::Address &address() {
         return MASTER_MAC;
@@ -766,6 +815,151 @@ void the_master_answers_with_its_times() {
     check(reply.t1 == 1000 && reply.t2 == 5000000 && reply.t3 == 7000000,
           "with t1, its arrival and its departure");
     check(Fake_Master::sent.front().second == Position(), "from no quadrant");
+}
+
+// ---------------------------------------------------------------------- P6
+
+// Records what an RSU or a car sends and the last key it took.
+struct Fake_Quadrant {
+    typedef PTP<Fake_Quadrant>::Frame Frame;
+
+    static Semaphore lock;
+    static std::vector<Frame> sent;
+    static unsigned long long key;
+
+    struct Clock {
+        static long long kernel() {
+            return 0;
+        }
+        static long long now() {
+            return 0;
+        }
+        static void adjust(long long) {
+        }
+    };
+    struct GPS {
+        static Position position() {
+            return Position(250, 250);
+        }
+    };
+    typedef Host_Secret Secret;
+
+    static void synchronized() {
+    }
+    static void keyed(unsigned long long k) {
+        lock.p();
+        key = k;
+        lock.v();
+    }
+    static const Ethernet::Address &address() {
+        return SLAVE_MAC;
+    }
+    static int send_ptp(const void *data, unsigned int size, Position) {
+        Frame frame;
+        std::memcpy(&frame, data, sizeof(frame));
+        lock.p();
+        sent.push_back(frame);
+        lock.v();
+        return static_cast<int>(size);
+    }
+
+    static std::vector<Frame> of(unsigned char type) {
+        std::vector<Frame> found;
+        lock.p();
+        for (const Frame &frame : sent) {
+            if (frame.type == type) {
+                found.push_back(frame);
+            }
+        }
+        lock.v();
+        return found;
+    }
+    static unsigned long long taken() {
+        lock.p();
+        unsigned long long k = key;
+        lock.v();
+        return k;
+    }
+};
+Semaphore Fake_Quadrant::lock{1};
+std::vector<Fake_Quadrant::Frame> Fake_Quadrant::sent;
+unsigned long long Fake_Quadrant::key = 0;
+
+// A car in a quadrant whose key it lacks sends JOIN; the RSU answers KEY with
+// its key XORed with the secret, and the car takes it and stops asking.
+void a_car_entering_a_quadrant_gets_the_key_from_its_rsu() {
+    typedef PTP<Fake_Quadrant> Ptp;
+    const Ethernet::Address RSU_MAC(0x02, 0, 0, 0, 0, 0xFA);
+    Ptp rsu(Ptp::RELAY);
+    unsigned long long quadrant_key = Fake_Quadrant::taken();
+    Fake_Quadrant::keyed(0);
+    Ptp car(Ptp::SLAVE);
+
+    check(eventually([] { return !Fake_Quadrant::of(Ptp::JOIN).empty(); }),
+          "the car, without the quadrant's key, sends JOIN");
+    Ptp::Frame join = Fake_Quadrant::of(Ptp::JOIN).front();
+    rsu.on_ptp(SLAVE_MAC, Position(), join, 0);
+    check(Fake_Quadrant::of(Ptp::KEY).empty(), "the RSU answers no one off the grid");
+    rsu.on_ptp(SLAVE_MAC, Position(250, 250), join, 0);
+    std::vector<Ptp::Frame> keys = Fake_Quadrant::of(Ptp::KEY);
+    check(keys.size() == 1 &&
+                  std::memcmp(keys[0].target, SLAVE_MAC.bytes(), Ethernet::ADDRESS_SIZE) == 0,
+          "but answers the car with KEY");
+    if (keys.empty()) {
+        return;
+    }
+    check(keys[0].key == (quadrant_key ^ Host_Secret::value()), "the key XORed with the secret");
+
+    car.on_ptp(RSU_MAC, Position(250, 250), keys[0], 0);
+    check(Fake_Quadrant::taken() == quadrant_key, "the car takes the quadrant's key");
+    sleep_ms(2 * Ptp::JOIN_MS);
+    std::size_t joins = Fake_Quadrant::of(Ptp::JOIN).size();
+    sleep_ms(3 * Ptp::JOIN_MS);
+    check(Fake_Quadrant::of(Ptp::JOIN).size() == joins, "and stops asking");
+}
+
+// Host 3 entered the quadrant and has no key yet: it drops what the others
+// send, until it gets the key.
+void a_car_without_the_key_drops_the_quadrants_messages() {
+    Host<1> one;
+    Host<2> two;
+    Host<3> newcomer;
+    const unsigned long long key = Host_Secret::value() + 1;
+    Wire_Protocol<1>::keyed(key);
+    Wire_Protocol<2>::keyed(key);
+    Communicator<Wire_Protocol<1>> sender(&one.protocol, one.at(PORT_A));
+    Communicator<Wire_Protocol<2>> member(&two.protocol, two.at(PORT_B));
+    Communicator<Wire_Protocol<3>> outsider(&newcomer.protocol, newcomer.at(PORT_B));
+    Wire_NIC<0x34> forger;
+    forger.start();
+
+    auto send = [&](char letter) {
+        Message m(&letter, 1);
+        m.destination(Ethernet::Address::BROADCAST, PORT_B);
+        sender.send(&m);
+    };
+    auto next = [](auto *end_point) {
+        Message m;
+        end_point->receive(&m);
+        return *static_cast<const char *>(m.data());
+    };
+
+    send('a');
+    check(next(&member) == 'a', "a car with the key receives the message");
+    // Tagged with a key that is not the quadrant's.
+    std::vector<unsigned char> forged =
+            frame_from(forger.address(), PORT_A, PORT_B, Position(250, 250), 'x');
+    sign(&forged, forger.address(), key + 1);
+    forger.send(Ethernet::Address::BROADCAST, 0x88B5, forged.data(), forged.size());
+    check(eventually([&] { return newcomer.nic.statistics().rx_packets >= 2; }),
+          "the newcomer hears both");
+    sleep_ms(50);
+    Wire_Protocol<3>::keyed(key);
+    send('b');
+    // The wire keeps the order, so 'a' or 'x' let in would come first.
+    check(next(&member) == 'b', "a frame whose tag fails is dropped");
+    check(next(&outsider) == 'b', "the car without the key dropped 'a', and with it gets 'b'");
+    forger.stop();
 }
 
 // ---------------------------------------------------------------------- P5
@@ -894,6 +1088,7 @@ void a_consumer_drops_only_what_comes_clearly_too_soon() {
                           static_cast<std::int32_t>(htonl(value))};
         std::memcpy(payload.data(), &header, sizeof(header));
         std::memcpy(payload.data() + sizeof(header), &response, sizeof(response));
+        sign(&payload, producer.address());
         producer.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
     };
     for (int k = 0; k < 10; ++k) {
@@ -985,6 +1180,7 @@ void a_fine_gcd_does_not_let_the_slack_add_up() {
                           static_cast<std::int32_t>(htonl(value))};
         std::memcpy(payload.data(), &header, sizeof(header));
         std::memcpy(payload.data() + sizeof(header), &response, sizeof(response));
+        sign(&payload, producer.address());
         producer.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
     };
     for (int ms = 0; ms < 1300; ++ms) {
@@ -1040,6 +1236,7 @@ void a_rounded_period_is_a_multiple_of_the_gcd() {
                           static_cast<std::int32_t>(htonl(value))};
         std::memcpy(payload.data(), &header, sizeof(header));
         std::memcpy(payload.data() + sizeof(header), &response, sizeof(response));
+        sign(&payload, producer.address());
         producer.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
     };
     for (int ms = 0; ms < 1200; ++ms) {
@@ -1268,6 +1465,8 @@ int main() {
     the_gateway_routes_between_bus_and_wire();
     a_slave_synchronises_to_the_master();
     the_master_answers_with_its_times();
+    a_car_entering_a_quadrant_gets_the_key_from_its_rsu();
+    a_car_without_the_key_drops_the_quadrants_messages();
     init_waits_for_the_clock();
     several_threads_share_one_end_point();
     a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back();

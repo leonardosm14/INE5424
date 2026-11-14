@@ -49,6 +49,7 @@ struct Layout {
     unsigned int leaked = 0;      // addressed to the vehicle that sent it
     unsigned int unplaced = 0;    // application frame with no quadrant
     unsigned int repeated = 0;    // two frames of one agent with one timestamp
+    unsigned int untagged = 0;    // application frame with no MAC
     std::set<std::string> sources;
     std::map<std::pair<std::string, long long>, std::string> stamps;
     std::map<unsigned int, long long> first_stamp;  // by vehicle
@@ -93,19 +94,20 @@ const char *name(std::uint32_t type) {
     return "?";
 }
 
-// I = {origin, timestamp, type, period} or R = {origin, timestamp, type, value}.
+// I = {origin, timestamp, type, period, MAC} or R = {origin, timestamp, type, value, MAC}.
 std::string decode(const Ethernet::Address &origin, const Header &header, unsigned char kind,
                    std::uint32_t field) {
-    char out[160];
+    char out[200];
     if (kind == Smart::INTEREST) {
-        std::snprintf(out, sizeof(out), "I = {%s/%u, %lld ns, %s, period %u us}",
+        std::snprintf(out, sizeof(out), "I = {%s/%u, %lld ns, %s, period %u us, MAC %016llx}",
                       text(origin).c_str(), static_cast<unsigned int>(header.from()),
-                      static_cast<long long>(header.timestamp()), name(header.to()), field);
+                      static_cast<long long>(header.timestamp()), name(header.to()), field,
+                      header.tag());
     } else {
-        std::snprintf(out, sizeof(out), "R = {%s/%u, %lld ns, %s, value %d}",
+        std::snprintf(out, sizeof(out), "R = {%s/%u, %lld ns, %s, value %d, MAC %016llx}",
                       text(origin).c_str(), static_cast<unsigned int>(header.from()),
                       static_cast<long long>(header.timestamp()), name(header.to()),
-                      static_cast<std::int32_t>(field));
+                      static_cast<std::int32_t>(field), header.tag());
     }
     return out;
 }
@@ -177,6 +179,9 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     }
     if (header.position().quadrant() == Position::NO_QUADRANT) {
         ++layout->unplaced;
+    }
+    if (header.tag() == 0) {
+        ++layout->untagged;
     }
     unsigned char kind = frame[HEADERS];
     if (kind != Smart::INTEREST && kind != Smart::RESPONSE) {
@@ -361,6 +366,9 @@ int main(int argc, char *argv[]) {
     }
     if (layout.unplaced) {
         return fail("application frames carry no quadrant", layout.unplaced);
+    }
+    if (layout.untagged) {
+        return fail("application frames carry no MAC", layout.untagged);
     }
     if (layout.sources.size() != fleet + RSUS) {
         return fail("distinct senders on the bus, not one per vehicle and RSU",
