@@ -14,7 +14,9 @@
  *
  * A producer answers at the greatest common divisor of its consumers' periods,
  * so that each period is a multiple of it, and every consumer drops what comes
- * sooner than its own period. A consumer repeats its interests every RENEW_MS
+ * sooner than its own period. Periods are rounded up to whole multiples of
+ * FASTEST_US, both when asked and when heard, so the GCD is one too and never
+ * shorter than the answering thread can keep. A consumer repeats its interests every RENEW_MS
  * and a producer forgets one not heard for LEASE_MS.
  *
  * An interest goes to whom the consumer names: its own vehicle's MAC keeps it,
@@ -91,6 +93,7 @@ class Smart_Data {
     // Asked again, a type takes the new period and whom.
     void subscribe(std::uint32_t type, std::uint32_t period_us,
                    Ethernet::Address whom = Ethernet::Address::BROADCAST) {
+        period_us = rounded(period_us);
         _lock.p();
         _endpoint.listen(type);
         bool known = false;
@@ -249,6 +252,7 @@ class Smart_Data {
     }
 
     void take(const Message::Destination &who, std::uint32_t type, std::uint32_t period) {
+        period = rounded(period);
         long long until = now_us() + LEASE_MS * 1000LL;
         _lock.p();
         for (Product &product : _products) {
@@ -271,8 +275,14 @@ class Smart_Data {
         _wake.v();
     }
 
-    // GCD of the live consumers' periods, 0 when there are none: 10 and 5 ms
-    // give 5, 7 and 13 give 1.
+    // Up to a whole multiple of FASTEST_US, and at least one; down only if up
+    // would not fit.
+    static std::uint32_t rounded(std::uint32_t period) {
+        long long whole = (static_cast<long long>(period) + FASTEST_US - 1) / FASTEST_US;
+        whole = std::min(std::max(whole, 1LL), 0xFFFFFFFFLL / FASTEST_US);
+        return static_cast<std::uint32_t>(whole * FASTEST_US);
+    }
+
     static long long period_of(Product *product, long long now) {
         std::vector<Consumer> &consumers = product->consumers;
         consumers.erase(std::remove_if(consumers.begin(), consumers.end(),
@@ -282,7 +292,7 @@ class Smart_Data {
         for (const Consumer &consumer : consumers) {
             period = std::gcd(period, static_cast<long long>(consumer.period));
         }
-        return period == 0 ? 0 : std::max(period, FASTEST_US);
+        return period;
     }
 
     // Inside the vehicle when every live consumer is in it.

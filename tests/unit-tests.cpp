@@ -1001,9 +1001,10 @@ void a_fine_gcd_does_not_let_the_slack_add_up() {
     producer.stop();
 }
 
-// Periods in us can have a GCD of 1 us; the producer still answers no faster
-// than once a millisecond.
-void the_producer_answers_no_faster_than_a_millisecond() {
+// 1 and 1.5 ms have a GCD of 0.5 ms, faster than the producer can answer.
+// Clamped to 1 ms, the 1.5 ms consumer would get answers 1 ms apart; rounded up
+// to 2 ms, the GCD is 1 ms and both periods are multiples of it.
+void a_period_finer_than_a_millisecond_is_rounded_up() {
     Host<1> one;
     Host<2> two;
     Host<3> three;
@@ -1012,11 +1013,47 @@ void the_producer_answers_no_faster_than_a_millisecond() {
     Listener<Wire_Protocol<2>> a(&two.protocol, two.at(PORT_B));
     Listener<Wire_Protocol<3>> b(&three.protocol, three.at(PORT_B));
     a.smart.subscribe(TEDS::VOLTAGE, 1000);
-    b.smart.subscribe(TEDS::VOLTAGE, 1001);
+    b.smart.subscribe(TEDS::VOLTAGE, 1500);
     sleep_ms(200);
     unsigned int before = producer.smart.sent();
+    std::size_t b_before = b.arrivals().size();
     sleep_ms(300);
-    check(producer.smart.sent() - before <= 330, "about 300 in 300 ms, not one per us");
+    check(producer.smart.sent() - before <= 330, "about 300 in 300 ms, not one per 0.5 ms");
+    check(b.arrivals().size() - b_before >= 75, "the 1.5 ms consumer is answered");
+}
+
+// Stamped by hand one per ms, as the producer above answers: the consumer of
+// 1.5 ms takes one every 2 ms, evenly, not 1 and 2 ms apart in turn.
+void a_rounded_period_is_a_multiple_of_the_gcd() {
+    Host<2> two;
+    Wire_NIC<0x33> producer;
+    producer.start();
+    Listener<Wire_Protocol<2>> consumer(&two.protocol, two.at(PORT_B));
+    consumer.smart.subscribe(TEDS::VOLTAGE, 1500);
+
+    typedef Smart_Data<Wire_Protocol<2>>::Response Response;
+    auto respond = [&](long long ms, std::int32_t value) {
+        std::vector<unsigned char> payload(sizeof(Header) + sizeof(Response));
+        Header header(Ethernet::Address::BROADCAST, PORT_A, TEDS::VOLTAGE, sizeof(Response),
+                      ms * 1000000, Position(250, 250));
+        Response response{Smart_Data<Wire_Protocol<2>>::RESPONSE,
+                          static_cast<std::int32_t>(htonl(value))};
+        std::memcpy(payload.data(), &header, sizeof(header));
+        std::memcpy(payload.data() + sizeof(header), &response, sizeof(response));
+        producer.send(Ethernet::Address::BROADCAST, 0x88B5, payload.data(), payload.size());
+    };
+    for (int ms = 0; ms < 1200; ++ms) {
+        respond(1000 + ms, ms);
+    }
+    respond(1000 + 1200 + 2, -1);
+    auto last_in = [&] {
+        auto got = consumer.arrivals();
+        return !got.empty() && got.back().value == -1;
+    };
+    check(eventually(last_in), "the last response arrives");
+    check(consumer.arrivals().size() - 1 == 600 && consumer.closest_ms() == 2,
+          "one every 2 ms from 0 to 1200, none 1 ms apart");
+    producer.stop();
 }
 
 // A shorter interest that comes later is answered at once, and its lease
@@ -1239,7 +1276,8 @@ int main() {
     a_type_reaches_only_who_wants_or_makes_it();
     a_consumer_drops_only_what_comes_clearly_too_soon();
     a_fine_gcd_does_not_let_the_slack_add_up();
-    the_producer_answers_no_faster_than_a_millisecond();
+    a_period_finer_than_a_millisecond_is_rounded_up();
+    a_rounded_period_is_a_multiple_of_the_gcd();
     the_period_follows_the_interests();
     an_interest_inside_the_vehicle_never_leaves_it();
     the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period();

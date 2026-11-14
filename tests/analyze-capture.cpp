@@ -52,6 +52,8 @@ struct Layout {
     std::set<std::string> sources;
     std::map<std::pair<std::string, long long>, std::string> stamps;
     std::map<unsigned int, long long> first_stamp;  // by vehicle
+    std::map<std::pair<std::uint32_t, unsigned char>, unsigned int> smart;
+    std::map<std::pair<std::uint32_t, unsigned char>, std::string> example;
 };
 
 // A PTP exchange: the vehicle that asked and the request's sequence number.
@@ -70,6 +72,41 @@ std::string text(const Ethernet::Address &address) {
     char out[18];
     std::snprintf(out, sizeof(out), "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4],
                   b[5]);
+    return out;
+}
+
+const char *name(std::uint32_t type) {
+    switch (type) {
+        case TEDS::DISTANCE:
+            return "DISTANCE";
+        case TEDS::VELOCITY:
+            return "VELOCITY";
+        case TEDS::ANGULAR_VELOCITY:
+            return "ANGULAR_VELOCITY";
+        case TEDS::TEMPERATURE:
+            return "TEMPERATURE";
+        case TEDS::PRESSURE:
+            return "PRESSURE";
+        case TEDS::VOLTAGE:
+            return "VOLTAGE";
+    }
+    return "?";
+}
+
+// I = {origin, timestamp, type, period} or R = {origin, timestamp, type, value}.
+std::string decode(const Ethernet::Address &origin, const Header &header, unsigned char kind,
+                   std::uint32_t field) {
+    char out[160];
+    if (kind == Smart::INTEREST) {
+        std::snprintf(out, sizeof(out), "I = {%s/%u, %lld ns, %s, period %u us}",
+                      text(origin).c_str(), static_cast<unsigned int>(header.from()),
+                      static_cast<long long>(header.timestamp()), name(header.to()), field);
+    } else {
+        std::snprintf(out, sizeof(out), "R = {%s/%u, %lld ns, %s, value %d}",
+                      text(origin).c_str(), static_cast<unsigned int>(header.from()),
+                      static_cast<long long>(header.timestamp()), name(header.to()),
+                      static_cast<std::int32_t>(field));
+    }
     return out;
 }
 
@@ -149,6 +186,14 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
                                    TEDS::TEMPERATURE, TEDS::PRESSURE, TEDS::VOLTAGE};
     if (std::find(std::begin(types), std::end(types), header.to()) == std::end(types)) {
         ++layout->untyped;
+    } else if (stamp.second && (kind == Smart::INTEREST || kind == Smart::RESPONSE)) {
+        std::uint32_t field;
+        std::memcpy(&field, frame + HEADERS + 1, sizeof(field));
+        auto which = std::make_pair(header.to(), kind);
+        ++layout->smart[which];
+        if (layout->example[which].empty()) {
+            layout->example[which] = decode(ethernet.src, header, kind, ntohl(field));
+        }
     }
     capture->lateness[sender].push_back(at * 1000 - header.timestamp());
     auto earliest = layout->first_stamp.find(sender);
@@ -337,6 +382,25 @@ int main(int argc, char *argv[]) {
     }
     std::printf("\ncaptures: no frame for its own vehicle left it, every one went to its type, no agent reused a timestamp\n");
     std::printf("captures: clocks seen from one capture at most %.3f ms apart\n", worst_skew / 1e6);
+
+    unsigned int interests = 0;
+    unsigned int responses = 0;
+    std::printf("smart data on the wire, each frame once, with the first of each kind:\n");
+    for (const auto &count : layout.smart) {
+        std::uint32_t type = count.first.first;
+        if (count.first.second == Smart::INTEREST) {
+            interests += count.second;
+            std::printf("  %-16s %6u interests  %s\n", name(type), count.second,
+                        layout.example[count.first].c_str());
+        } else {
+            responses += count.second;
+            std::printf("  %-16s %6u responses  %s\n", name(type), count.second,
+                        layout.example[count.first].c_str());
+        }
+    }
+    if (interests == 0 || responses == 0) {
+        return fail("interests or responses between vehicles", 0);
+    }
 
     std::vector<double> inside;
     std::vector<double> between;
