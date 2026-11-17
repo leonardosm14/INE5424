@@ -16,6 +16,10 @@
  * MEASURING_DRIFT (until the clock drifts half the delay, or MAX_PERIOD), and
  * then SYNCHRONIZED, resynchronising every period by the fastest of a burst.
  * Only then are the machine's agents let through.
+ *
+ * It also hands out the keys. Each RSU draws one for its quadrant; a vehicle
+ * whose GPS quadrant is not the one it holds a key for sends JOIN, and the
+ * RSU answers KEY with its key XORed with the fleet's secret.
  */
 
 #ifndef PTP_H_
@@ -151,7 +155,7 @@ class PTP {
         _quadrant = quadrant;
         _lock.v();
         if (known) {
-            return;  // the same KEY, answering a repeated JOIN
+            return;  // the same quadrant again: a repeated JOIN answered twice
         }
         Channel::keyed(key);
         std::printf("PTP vm=%u joined quad=%d rsu=%u\n", self(), quadrant,

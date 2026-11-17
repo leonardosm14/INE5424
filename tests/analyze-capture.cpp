@@ -36,6 +36,7 @@ const unsigned int HEADERS = sizeof(Ethernet::Header) + sizeof(Header);
 const unsigned int MESSAGE_SIZE = HEADERS + sizeof(Smart::Response);
 const std::uint32_t WARMUP = 2;    // responses per source not timed
 const std::size_t RSUS = 5;        // four quadrants and the central one
+const std::size_t INTRUDERS = 1;   // the vehicle with another secret
 const long long SKEW_LIMIT_NS = 5000000;
 
 struct Layout {
@@ -370,8 +371,8 @@ int main(int argc, char *argv[]) {
     if (layout.untagged) {
         return fail("application frames carry no MAC", layout.untagged);
     }
-    if (layout.sources.size() != fleet + RSUS) {
-        return fail("distinct senders on the bus, not one per vehicle and RSU",
+    if (layout.sources.size() != fleet + RSUS + INTRUDERS) {
+        return fail("distinct senders on the bus, not one per vehicle, RSU and intruder",
                     static_cast<unsigned int>(layout.sources.size()));
     }
     if (worst_skew > SKEW_LIMIT_NS) {

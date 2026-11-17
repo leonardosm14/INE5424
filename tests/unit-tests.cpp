@@ -951,12 +951,19 @@ void a_car_without_the_key_drops_the_quadrants_messages() {
             frame_from(forger.address(), PORT_A, PORT_B, Position(250, 250), 'x');
     sign(&forged, forger.address(), key + 1);
     forger.send(Ethernet::Address::BROADCAST, 0x88B5, forged.data(), forged.size());
-    check(eventually([&] { return newcomer.nic.statistics().rx_packets >= 2; }),
-          "the newcomer hears both");
-    sleep_ms(50);
+    // Tagged with the quadrant's key, then altered.
+    std::vector<unsigned char> altered =
+            frame_from(forger.address(), PORT_A, PORT_B, Position(250, 250), 'y');
+    sign(&altered, forger.address(), key);
+    altered[sizeof(Header)] = 'z';
+    forger.send(Ethernet::Address::BROADCAST, 0x88B5, altered.data(), altered.size());
+    check(eventually([] { return Wire_Protocol<2>::rejected() == 2; }),
+          "a car with the key drops a frame under another key and one altered after tagging");
+    check(eventually([] { return Wire_Protocol<3>::rejected() == 3; }),
+          "the newcomer drops all three");
     Wire_Protocol<3>::keyed(key);
     send('b');
-    // The wire keeps the order, so 'a' or 'x' let in would come first.
+    // The wire keeps the order, so 'a', 'x' or 'z' let in would come first.
     check(next(&member) == 'b', "a frame whose tag fails is dropped");
     check(next(&outsider) == 'b', "the car without the key dropped 'a', and with it gets 'b'");
     forger.stop();

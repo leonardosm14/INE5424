@@ -6,11 +6,11 @@
  * type and period; every producer of that type answers with a Response on that
  * period. Nobody publishes unasked.
  *
- *   I = {origin, timestamp, type, period}   period in us
- *   R = {origin, timestamp, type, value}
+ *   I = {origin, timestamp, type, period, MAC}   period in us
+ *   R = {origin, timestamp, type, value, MAC}
  *
- * Origin, timestamp and type travel in the Protocol header, the type as the
- * destination port; the body is the kind and the period or value.
+ * Origin, timestamp, type and MAC travel in the Protocol header, the type as
+ * the destination port; the body is the kind and the period or value.
  *
  * A producer answers at the greatest common divisor of its consumers' periods,
  * so that each period is a multiple of it, and every consumer drops what comes

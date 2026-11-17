@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <endian.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -33,8 +34,7 @@
 template <typename NIC, typename External>
 class Protocol : private NIC::Observer {
  public:
-    static const typename NIC::Protocol_Number PROTO =
-            Traits<Protocol>::ETHERNET_PROTOCOL_NUMBER;
+    static const typename NIC::Protocol_Number PROTO = Traits<Protocol>::ETHERNET_PROTOCOL_NUMBER;
 
     typedef typename NIC::Buffer Buffer;
     typedef typename NIC::Address Physical_Address;
@@ -207,6 +207,7 @@ class Protocol : private NIC::Observer {
         _ready = 0;
         _needed = CLOCK;
         _opened = false;
+        _rejected = 0;
     }
 
     // Once per process, before any end-point. Returns only when the clock is
@@ -248,6 +249,11 @@ class Protocol : private NIC::Observer {
     }
     static const Physical_Address &address() {
         return _nic->address();
+    }
+
+    // Frames dropped because their MAC did not check out.
+    static unsigned int rejected() {
+        return _rejected;
     }
 
     static int send(Address from, Address to, const void *data, unsigned int size) {
@@ -310,7 +316,7 @@ class Protocol : private NIC::Observer {
         return folded ^ key;
     }
 
-    // `size` is what arrived after the header.
+    // size is what arrived after the header.
     static bool authentic(const Physical_Address &src, Packet *packet, unsigned int size,
                           Key key) {
         const Header *header = packet->header();
@@ -327,7 +333,6 @@ class Protocol : private NIC::Observer {
         release(buf);
 
         const Header *header = packet.header();
-        // A header claiming more than arrived is cut to what did.
         unsigned int payload = header->size();
         if (payload > length - sizeof(Header)) {
             payload = length - sizeof(Header);
@@ -417,6 +422,7 @@ class Protocol : private NIC::Observer {
 
         unsigned int size = buf->size() - sizeof(Ethernet::Header) - sizeof(Header);
         if (!authentic(buf->frame()->header.src, packet, size, _nic->key())) {
+            ++_rejected;
             release(buf);
             return;
         }
@@ -455,6 +461,7 @@ class Protocol : private NIC::Observer {
     static unsigned int _ready;
     static unsigned int _needed;
     static bool _opened;
+    static std::atomic<unsigned int> _rejected;
 };
 
 template <typename NIC, typename External>
@@ -489,6 +496,9 @@ unsigned int Protocol<NIC, External>::_needed = Protocol<NIC, External>::CLOCK;
 
 template <typename NIC, typename External>
 bool Protocol<NIC, External>::_opened = false;
+
+template <typename NIC, typename External>
+std::atomic<unsigned int> Protocol<NIC, External>::_rejected{0};
 
 template <typename NIC, typename External>
 const typename Protocol<NIC, External>::Address Protocol<NIC, External>::Address::BROADCAST(
