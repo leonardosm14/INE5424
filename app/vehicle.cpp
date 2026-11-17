@@ -140,8 +140,9 @@ int run_vehicle(unsigned int id) {
                 ++peers;
             }
         }
-        std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u who=%s\n", id,
-                    rcu.position().quadrant(), peers, foreign, list_of(heard).c_str());
+        std::printf("VEHICLE vm=%u quad=%d peers=%u foreign=%u rejected=%u who=%s\n", id,
+                    rcu.position().quadrant(), peers, foreign, Protocol<>::rejected(),
+                    list_of(heard).c_str());
     }
     finish();
     return failures == 0 ? 0 : 1;

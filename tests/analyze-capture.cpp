@@ -36,6 +36,7 @@ const unsigned int HEADERS = sizeof(Ethernet::Header) + sizeof(Header);
 const unsigned int MESSAGE_SIZE = HEADERS + sizeof(Smart::Response);
 const std::uint32_t WARMUP = 2;    // responses per source not timed
 const std::size_t RSUS = 5;        // four quadrants and the central one
+const std::size_t INTRUDERS = 1;   // the vehicle with another secret
 const long long SKEW_LIMIT_NS = 5000000;
 
 struct Layout {
@@ -49,9 +50,12 @@ struct Layout {
     unsigned int leaked = 0;      // addressed to the vehicle that sent it
     unsigned int unplaced = 0;    // application frame with no quadrant
     unsigned int repeated = 0;    // two frames of one agent with one timestamp
+    unsigned int untagged = 0;    // application frame with no MAC
     std::set<std::string> sources;
     std::map<std::pair<std::string, long long>, std::string> stamps;
     std::map<unsigned int, long long> first_stamp;  // by vehicle
+    std::map<std::pair<std::uint32_t, unsigned char>, unsigned int> smart;
+    std::map<std::pair<std::uint32_t, unsigned char>, std::string> example;
 };
 
 // A PTP exchange: the vehicle that asked and the request's sequence number.
@@ -70,6 +74,42 @@ std::string text(const Ethernet::Address &address) {
     char out[18];
     std::snprintf(out, sizeof(out), "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4],
                   b[5]);
+    return out;
+}
+
+const char *name(std::uint32_t type) {
+    switch (type) {
+        case TEDS::DISTANCE:
+            return "DISTANCE";
+        case TEDS::VELOCITY:
+            return "VELOCITY";
+        case TEDS::ANGULAR_VELOCITY:
+            return "ANGULAR_VELOCITY";
+        case TEDS::TEMPERATURE:
+            return "TEMPERATURE";
+        case TEDS::PRESSURE:
+            return "PRESSURE";
+        case TEDS::VOLTAGE:
+            return "VOLTAGE";
+    }
+    return "?";
+}
+
+// I = {origin, timestamp, type, period, MAC} or R = {origin, timestamp, type, value, MAC}.
+std::string decode(const Ethernet::Address &origin, const Header &header, unsigned char kind,
+                   std::uint32_t field) {
+    char out[200];
+    if (kind == Smart::INTEREST) {
+        std::snprintf(out, sizeof(out), "I = {%s/%u, %lld ns, %s, period %u us, MAC %016llx}",
+                      text(origin).c_str(), static_cast<unsigned int>(header.from()),
+                      static_cast<long long>(header.timestamp()), name(header.to()), field,
+                      header.tag());
+    } else {
+        std::snprintf(out, sizeof(out), "R = {%s/%u, %lld ns, %s, value %d, MAC %016llx}",
+                      text(origin).c_str(), static_cast<unsigned int>(header.from()),
+                      static_cast<long long>(header.timestamp()), name(header.to()),
+                      static_cast<std::int32_t>(field), header.tag());
+    }
     return out;
 }
 
@@ -141,6 +181,9 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
     if (header.position().quadrant() == Position::NO_QUADRANT) {
         ++layout->unplaced;
     }
+    if (header.tag() == 0) {
+        ++layout->untagged;
+    }
     unsigned char kind = frame[HEADERS];
     if (kind != Smart::INTEREST && kind != Smart::RESPONSE) {
         ++layout->unknown;
@@ -149,6 +192,14 @@ void collect(Layout *layout, Capture *capture, const unsigned char *frame, unsig
                                    TEDS::TEMPERATURE, TEDS::PRESSURE, TEDS::VOLTAGE};
     if (std::find(std::begin(types), std::end(types), header.to()) == std::end(types)) {
         ++layout->untyped;
+    } else if (stamp.second && (kind == Smart::INTEREST || kind == Smart::RESPONSE)) {
+        std::uint32_t field;
+        std::memcpy(&field, frame + HEADERS + 1, sizeof(field));
+        auto which = std::make_pair(header.to(), kind);
+        ++layout->smart[which];
+        if (layout->example[which].empty()) {
+            layout->example[which] = decode(ethernet.src, header, kind, ntohl(field));
+        }
     }
     capture->lateness[sender].push_back(at * 1000 - header.timestamp());
     auto earliest = layout->first_stamp.find(sender);
@@ -317,8 +368,11 @@ int main(int argc, char *argv[]) {
     if (layout.unplaced) {
         return fail("application frames carry no quadrant", layout.unplaced);
     }
-    if (layout.sources.size() != fleet + RSUS) {
-        return fail("distinct senders on the bus, not one per vehicle and RSU",
+    if (layout.untagged) {
+        return fail("application frames carry no MAC", layout.untagged);
+    }
+    if (layout.sources.size() != fleet + RSUS + INTRUDERS) {
+        return fail("distinct senders on the bus, not one per vehicle, RSU and intruder",
                     static_cast<unsigned int>(layout.sources.size()));
     }
     if (worst_skew > SKEW_LIMIT_NS) {
@@ -337,6 +391,25 @@ int main(int argc, char *argv[]) {
     }
     std::printf("\ncaptures: no frame for its own vehicle left it, every one went to its type, no agent reused a timestamp\n");
     std::printf("captures: clocks seen from one capture at most %.3f ms apart\n", worst_skew / 1e6);
+
+    unsigned int interests = 0;
+    unsigned int responses = 0;
+    std::printf("smart data on the wire, each frame once, with the first of each kind:\n");
+    for (const auto &count : layout.smart) {
+        std::uint32_t type = count.first.first;
+        if (count.first.second == Smart::INTEREST) {
+            interests += count.second;
+            std::printf("  %-16s %6u interests  %s\n", name(type), count.second,
+                        layout.example[count.first].c_str());
+        } else {
+            responses += count.second;
+            std::printf("  %-16s %6u responses  %s\n", name(type), count.second,
+                        layout.example[count.first].c_str());
+        }
+    }
+    if (interests == 0 || responses == 0) {
+        return fail("interests or responses between vehicles", 0);
+    }
 
     std::vector<double> inside;
     std::vector<double> between;

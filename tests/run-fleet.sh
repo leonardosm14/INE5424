@@ -1,7 +1,8 @@
 #!/bin/bash
 # Boots the fleet: four RSUs (one per quadrant), the central RSU they take their
 # time from, and the vehicles, each pinned to a quadrant except one, which
-# drives a fixed route from one quadrant into another. Waits for the vehicles to
+# drives a fixed route from one quadrant into another. An intruder with another
+# secret joins one quadrant; nobody may hear it. Waits for the vehicles to
 # power off, then checks their serial logs.
 set -eu
 
@@ -16,9 +17,12 @@ QUADRANTS=(${SO2_QUADRANTS:-1 1 2 3 3 4 1 2 3 4 1 2 3 4 1 2})
 # vehicle:x0,y0,x1,y1,accel(mm/s^2); empty for no driving vehicle.
 ROUTE="${SO2_ROUTE-15:250,250,750,250,3000}"
 TIMEOUT="${SO2_TIMEOUT:-180}"
+INTRUDER_QUAD="${SO2_INTRUDER_QUAD:-1}"
 COMPONENTS=5
 RSU_FIRST_ID=250
 CENTRAL_ID=254
+# Past the fleet, but inside the 32 vehicles the logs' peer masks can name.
+INTRUDER_ID=16
 
 die() {
     echo "fleet: $*" >&2
@@ -33,6 +37,7 @@ QUADRANTS=("${QUADRANTS[@]:0:$VM_COUNT}")
 for q in "${QUADRANTS[@]}"; do
     [[ "$q" =~ ^[1-4]$ ]] || die "SO2_QUADRANTS holds '$q'; quadrants are 1 to 4"
 done
+[[ "$INTRUDER_QUAD" =~ ^[1-4]$ ]] || die "SO2_INTRUDER_QUAD must be 1 to 4"
 
 quadrant_of() {
     if [ "$1" -lt 500 ]; then
@@ -79,13 +84,18 @@ trap stop_fleet EXIT
 rm -rf "$LOGS"
 mkdir -p "$LOGS"
 
-# id, log name, placement on the kernel command line
+# Drawn per run; the RSUs send their key XORed with it.
+SECRET=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+INTRUDER_SECRET=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+[ "$INTRUDER_SECRET" != "$SECRET" ] || die "drew the same secret twice"
+
+# id, log name, placement on the kernel command line, secret
 boot() {
     exec timeout --signal=KILL "$TIMEOUT" \
         qemu-system-x86_64 \
         -machine q35 -m 128M -smp 1 -nographic -accel "$ACCEL" -cpu "$CPU" \
         -kernel vm/x86_64-starter/bzImage -initrd "$IMAGE" \
-        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 $3" \
+        -append "console=ttyS0 loglevel=6 root=/dev/ram rdinit=/init so2.vm_id=$1 so2.secret=${4:-$SECRET} $3" \
         -netdev socket,id=net0,mcast="$MCAST" \
         -device virtio-net-pci,netdev=net0,mac="$(printf '02:00:00:00:00:%02x' "$1")" \
         -object filter-dump,id=dump0,netdev=net0,file="$LOGS/$2.pcap" \
@@ -104,8 +114,12 @@ for id in $(seq 1 "$VM_COUNT"); do
 done
 boot "$CENTRAL_ID" central "" 2>/dev/null &
 RSU_PIDS+=($!)
+# Not in vm*.log, so the checks below never count it; stopped with the RSUs.
+boot "$INTRUDER_ID" intruder "so2.quadrant=$INTRUDER_QUAD" "$INTRUDER_SECRET" 2>/dev/null &
+RSU_PIDS+=($!)
 echo "fleet: $VM_COUNT vehicles in quadrants ${QUADRANTS[*]}, 4 RSUs and the central RSU on $MCAST, $ACCEL"
 [ "$MOVER" -ne 0 ] && echo "fleet: vm$MOVER drives from quadrant $FROM_QUAD into $TO_QUAD"
+echo "fleet: vm$INTRUDER_ID intrudes on quadrant $INTRUDER_QUAD with another secret"
 
 unfinished=0
 for index in "${!PIDS[@]}"; do
@@ -127,6 +141,11 @@ grep -aq 'RSU ready central' "$LOGS/central.log" || die "the central RSU never c
 for q in 1 2 3 4; do
     grep -aq "RSU ready quad=$q" "$LOGS/rsu$q.log" || die "the RSU of quadrant $q never came up"
 done
+# It took the RSU's key with the wrong secret and sent under it.
+grep -aq "PTP vm=$INTRUDER_ID joined quad=$INTRUDER_QUAD" "$LOGS/intruder.log" ||
+    die "the intruder never joined quadrant $INTRUDER_QUAD"
+[ "$(grep -aho "READY vm=$INTRUDER_ID" "$LOGS/intruder.log" | wc -l)" -eq "$COMPONENTS" ] ||
+    die "not every component of the intruder came up"
 
 count() {
     grep -ahc "$1" "$LOGS"/vm*.log | grep -c '^[1-9]' || true
@@ -165,7 +184,8 @@ BEGIN { split(quads, quad, " ") }'
 
 fleet_awk() {
     awk -v vehicles="$VM_COUNT" -v components="$COMPONENTS" -v quads="${QUADRANTS[*]}" \
-        -v mover="$MOVER" -v from_quad="$FROM_QUAD" -v to_quad="$TO_QUAD" "$AWK_COMMON $1"
+        -v mover="$MOVER" -v from_quad="$FROM_QUAD" -v to_quad="$TO_QUAD" \
+        -v intruder_quad="$INTRUDER_QUAD" "$AWK_COMMON $1"
 }
 
 # Each component heard exactly the components it shared a quadrant with, every
@@ -212,7 +232,8 @@ END {
 }' || die "component assertions failed"
 
 # Each vehicle's RCU, an agent on the same API, heard the vehicles it shared a
-# quadrant with.
+# quadrant with. The gateways sharing the intruder's quadrant dropped its
+# frames on the MAC.
 markers 'VEHICLE vm=' | fleet_awk '
 {
     parse()
@@ -226,10 +247,16 @@ markers 'VEHICLE vm=' | fleet_awk '
         complain("vm" v ": the RCU heard [" value["who"] "], expected [" who "]")
     if (value["foreign"] > (v == mover ? components : 0))
         complain("vm" v ": the RCU got " value["foreign"] " messages from another quadrant")
+    if (v != mover && quad[v] == intruder_quad) {
+        if (value["rejected"] == 0)
+            complain("vm" v ": the gateway rejected no frame of the intruder")
+        beside_intruder++
+    }
     reported++
 }
 END {
     if (reported != vehicles) complain("only " reported " vehicles reported")
+    if (beside_intruder == 0) complain("no vehicle stayed in the intruder'"'"'s quadrant")
     exit (failures > 0)
 }' || die "vehicle assertions failed"
 
@@ -260,9 +287,23 @@ for q in 1 2 3 4; do
         die "the RSU of quadrant $q did not synchronise to the central RSU"
 done
 
+# Every vehicle got the key of its quadrant from that quadrant's RSU; the
+# driving vehicle also got the one of the quadrant it drove into.
+joined() {
+    grep -aqo "PTP vm=$1 joined quad=$2 rsu=$((RSU_FIRST_ID + $2 - 1))" "$LOGS/vm$1.log"
+}
+for id in $(seq 1 "$VM_COUNT"); do
+    joined "$id" "${QUADRANTS[id - 1]}" || die "vm$id never got the key of quadrant ${QUADRANTS[id - 1]}"
+done
+if [ "$MOVER" -ne 0 ]; then
+    joined "$MOVER" "$TO_QUAD" || die "vm$MOVER never got the key of quadrant $TO_QUAD"
+fi
+
 markers 'LATENCY vm=\|PTP vm=' >"$LOGS/report.txt"
 
 echo "fleet: every component heard exactly those it shared a quadrant with, none faster than it asked"
 echo "fleet: every RCU and RSU heard only its quadrant; every clock came from its RSU and the central one"
+echo "fleet: every vehicle got its quadrant's key from that quadrant's RSU"
+echo "fleet: nobody heard vm$INTRUDER_ID, and its quadrant's gateways dropped its frames on the MAC"
 [ "$MOVER" -ne 0 ] && echo "fleet: vm$MOVER drove from quadrant $FROM_QUAD into $TO_QUAD and was heard in both"
 exit 0

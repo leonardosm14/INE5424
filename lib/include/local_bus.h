@@ -134,6 +134,20 @@ class Local_Bus {
         _shared->synchronized.v();
     }
 
+    // The quadrant's key, shared by every process of the vehicle.
+    unsigned long long key() {
+        _shared->key_lock.p();
+        unsigned long long key = _shared->key;
+        _shared->key_lock.v();
+        return key;
+    }
+
+    void key(unsigned long long key) {
+        _shared->key_lock.p();
+        _shared->key = key;
+        _shared->key_lock.v();
+    }
+
  private:
     struct Slot {
         unsigned int size;
@@ -155,6 +169,8 @@ class Local_Bus {
         unsigned int joined = 0;
         unsigned int present = 0;
         Semaphore synchronized{0, true};
+        Semaphore key_lock{1, true};
+        unsigned long long key = 0;
         Mailbox mailbox[MEMBERS];
     };
 
