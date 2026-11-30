@@ -18,6 +18,11 @@
 #include <cstring>
 #include <exception>
 #include <thread>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "app/component.h"
 
@@ -26,6 +31,7 @@ namespace {
 // How long each component runs once its clock is synchronised.
 const unsigned int SECONDS = 20;
 const std::uint32_t VELOCITY_PERIOD_US = 1000000;
+const std::uint64_t STEP_INTERVAL_US = 100000;  // 100 ms em microssegundos
 
 const unsigned int RSU_FIRST_ID = 250;
 const unsigned int RSU_COUNT = 4;
@@ -33,12 +39,53 @@ const unsigned int CENTRAL_ID = 254;
 
 const unsigned int COMPONENTS = 5;
 
+struct CsvSample {
+    std::uint64_t timestamp_us = 0;
+    double x = 0.0;
+    double y = 0.0;
+    double speed = 0.0;      // m/s (ou mm/s se convertido conforme o CSV)
+    double heading = 0.0;    // radianos
+    double acceleration = 0.0;
+};
+
+// Estado cinemático interno: atualiza velocidade e posição a partir de uma nova aceleração.
+class KinematicTracker {
+ public:
+    KinematicTracker(double x, double y, double speed, double heading_rad, double accel)
+            : _x(x), _y(y), _speed(speed), _heading(heading_rad), _accel(accel) {}
+
+    void apply_acceleration(double new_accel, double dt_seconds) {
+        if (dt_seconds <= 0.0) {
+            _accel = new_accel;
+            return;
+        }
+        _accel = new_accel;
+        // s = v0*dt + 0.5*a*dt^2 ao longo de heading (em radianos)
+        double ds = _speed * dt_seconds + 0.5 * _accel * dt_seconds * dt_seconds;
+        _x += ds * std::cos(_heading);
+        _y += ds * std::sin(_heading);
+        _speed += _accel * dt_seconds;
+    }
+
+    double x() const { return _x; }
+    double y() const { return _y; }
+    double speed() const { return _speed; }
+    double heading() const { return _heading; }
+    double acceleration() const { return _accel; }
+
+ private:
+    double _x;
+    double _y;
+    double _speed;
+    double _heading;
+    double _accel;
+};
+
 // Speed from how far the GPS moved the vehicle since the last reading, mm/s.
 class Speedometer {
  public:
     explicit Speedometer(const Position &here)
-            : _last(here), _at(std::chrono::steady_clock::now()) {
-    }
+            : _last(here), _at(std::chrono::steady_clock::now()) {}
 
     std::int32_t read(const Position &here) {
         auto now = std::chrono::steady_clock::now();
@@ -53,6 +100,101 @@ class Speedometer {
     Position _last;
     std::chrono::steady_clock::time_point _at;
 };
+
+std::string trim_ws(const std::string &s) {
+    std::size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    std::size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+bool load_csv(const std::string &path, std::vector<CsvSample> &out) {
+    std::ifstream in(path);
+    if (!in.is_open()) {
+        return false;
+    }
+    std::string line;
+    bool first_line = true;
+    while (std::getline(in, line)) {
+        std::string clean = trim_ws(line);
+        if (clean.empty()) continue;
+
+        std::stringstream ss(clean);
+        std::string tok[6];
+        int cols = 0;
+        while (cols < 6 && std::getline(ss, tok[cols], ',')) {
+            tok[cols] = trim_ws(tok[cols]);
+            ++cols;
+        }
+        if (cols < 6) continue;
+
+        // Ignora linha de cabeçalho se começar com letra
+        if (first_line) {
+            first_line = false;
+            if (!tok[0].empty() && std::isalpha(static_cast<unsigned char>(tok[0][0]))) {
+                continue;
+            }
+        }
+
+        CsvSample sample;
+        sample.timestamp_us = std::strtoull(tok[0].c_str(), nullptr, 10);
+        sample.x = std::strtod(tok[1].c_str(), nullptr);
+        sample.y = std::strtod(tok[2].c_str(), nullptr);
+        sample.speed = std::strtod(tok[3].c_str(), nullptr);
+        sample.heading = std::strtod(tok[4].c_str(), nullptr);
+        sample.acceleration = std::strtod(tok[5].c_str(), nullptr);
+        out.push_back(sample);
+    }
+    return !out.empty();
+}
+
+// Teste: inicia com a linha 0 do CSV; a cada timestamp (100ms = 100000 us),
+// pega APENAS a nova aceleração, calcula internamente e compara com o CSV.
+// Provavelmente vai ter que passar o raciocínio pra inicialização e coletar as métricas
+// Para printat ao final nos testes
+int run_csv(const std::string &csv_path) {
+    std::vector<CsvSample> samples;
+    if (!load_csv(csv_path, samples)) {
+        std::fprintf(stderr, "Falha ao carregar CSV ou arquivo vazio: %s\n", csv_path.c_str());
+        return 1;
+    }
+
+    const CsvSample &init = samples[0];
+    KinematicTracker tracker(init.x, init.y, init.speed, init.heading, init.acceleration);
+
+    std::printf("ts_us       | dt_s  | accel  | x_calc     x_csv      err_x   | "
+                "y_calc     y_csv      err_y   | v_calc     v_csv      err_v\n");
+    std::printf("------------+-------+--------+----------------------------------+-"
+                "---------------------------------+----------------------------------\n");
+
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const CsvSample &row = samples[i];
+        double dt_s = 0.0;
+        if (i > 0) {
+            std::uint64_t diff_us = row.timestamp_us - samples[i - 1].timestamp_us;
+            if (diff_us != STEP_INTERVAL_US) {
+                std::fprintf(stderr, "Aviso: linha %zu tem delta de %llu us (esperado %llu us)\n",
+                             i, static_cast<unsigned long long>(diff_us),
+                             static_cast<unsigned long long>(STEP_INTERVAL_US));
+            }
+            dt_s = static_cast<double>(diff_us) / 1'000'000.0;
+            // Recebe APENAS a nova aceleração da linha atual
+            tracker.apply_acceleration(row.acceleration, dt_s);
+        }
+
+        double err_x = std::fabs(tracker.x() - row.x);
+        double err_y = std::fabs(tracker.y() - row.y);
+        double err_v = std::fabs(tracker.speed() - row.speed);
+
+        std::printf("%11llu | %5.3f | %6.3f | %10.5f %10.5f %7.5f | "
+                    "%10.5f %10.5f %7.5f | %10.5f %10.5f %7.5f\n",
+                    static_cast<unsigned long long>(row.timestamp_us), dt_s, row.acceleration,
+                    tracker.x(), row.x, err_x,
+                    tracker.y(), row.y, err_y,
+                    tracker.speed(), row.speed, err_v);
+    }
+    return 0;
+}
 
 void run_component(unsigned int vehicle, unsigned int index) {
     switch (index) {
