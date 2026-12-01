@@ -1,10 +1,6 @@
 /**
  * unit-tests.cpp
  * INE5424
- *
- * The library on the host, stage by stage. Every NIC runs on a stand-in engine,
- * Wire (an in-process network), or on the real Local_Bus; the VM's clock and
- * GPS are replaced by the host's through Traits.
  */
 
 #include <sys/sem.h>
@@ -36,6 +32,14 @@ void check(bool condition, const char *what) {
         std::printf("FAIL %s\n", what);
         ++failures;
     }
+}
+
+// Runs one test and says out loud what it checked and whether it held.
+template <typename F>
+void secure(const char *what, F test) {
+    const unsigned int before = failures;
+    test();
+    std::printf("P6 security: %s: %s\n", what, failures == before ? "PASS" : "FAIL");
 }
 
 void sleep_ms(unsigned int ms) {
@@ -1168,6 +1172,40 @@ void an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer() {
     check(producer.smart.sent() == settled, "once the consumer is gone, the lease runs out");
 }
 
+// A vehicle that joins another quadrant gets that quadrant's key, and nobody
+// there has heard its interests: it repeats them as the key changes, not a
+// renewal (a second) later.
+void a_new_key_makes_a_consumer_repeat_its_interests_at_once() {
+    typedef Smart_Data<Wire_Protocol<2>> Smart;
+    Host<1> one;
+    Host<2> two;
+    Communicator<Wire_Protocol<1>> ears(&one.protocol, one.at(PORT_A));
+    ears.listen(TEDS::TEMPERATURE);
+    Semaphore interest{0};  // one post per interest heard
+    std::thread counter([&] {
+        Message message;
+        while (ears.receive(&message)) {
+            if (message.destination().port == TEDS::TEMPERATURE) {
+                interest.v();
+            }
+        }
+    });
+
+    Smart consumer(&two.protocol, two.at(PORT_B));
+    consumer.subscribe(TEDS::TEMPERATURE, 100000);
+    check(interest.timed_p(1000), "the interest is sent when asked");
+    check(!interest.timed_p(200), "and not again before its renewal");
+    const unsigned long long key = 0x1122334455667788ULL;
+    Wire_Protocol<1>::keyed(key);
+    Wire_Protocol<2>::keyed(key);
+    check(interest.timed_p(Smart::KEY_POLL_MS * 3),
+          "but the key changing repeats it at once, signed with the new key");
+
+    consumer.stop();
+    ears.stop();
+    counter.join();
+}
+
 // 7 and 13 ms give a GCD of 1 ms. Stamped by hand one per ms for 1.3 s, the
 // consumer of 13 ms takes one every 13 ms, not one every 12 as the slack
 // alone would let in.
@@ -1472,8 +1510,10 @@ int main() {
     the_gateway_routes_between_bus_and_wire();
     a_slave_synchronises_to_the_master();
     the_master_answers_with_its_times();
-    a_car_entering_a_quadrant_gets_the_key_from_its_rsu();
-    a_car_without_the_key_drops_the_quadrants_messages();
+    secure("a car joining a quadrant gets that quadrant's key from its RSU, XORed with the secret",
+           a_car_entering_a_quadrant_gets_the_key_from_its_rsu);
+    secure("frames under another key, or altered after the MAC, are dropped and counted; a car without the key hears nothing",
+           a_car_without_the_key_drops_the_quadrants_messages);
     init_waits_for_the_clock();
     several_threads_share_one_end_point();
     a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
@@ -1488,6 +1528,8 @@ int main() {
     an_interest_inside_the_vehicle_never_leaves_it();
     the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period();
     an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer();
+    secure("a new key makes a consumer repeat its interests at once",
+           a_new_key_makes_a_consumer_repeat_its_interests_at_once);
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

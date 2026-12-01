@@ -2,11 +2,6 @@
 /*
  * kernell_gps.c
  * INE5424
- *
- * /dev/kernell_gps: the VM's position on the grid. The vehicle drives straight
- * to random destinations, accelerating from rest to halfway and braking to a
- * stop. quadrant=N pins it to that quadrant's centre; route=x0,y0,x1,y1,accel
- * drives one fixed trip and parks.
  */
 
 #include <linux/fs.h>
@@ -40,6 +35,9 @@ module_param_array_named(route, kernell_gps_route, short, &kernell_gps_route_cou
 MODULE_PARM_DESC(route, "drive once from x0,y0 to x1,y1 at accel mm/s^2, then stop");
 
 static DEFINE_MUTEX(kernell_gps_lock);
+/* Where the last SET put the vehicle. */
+static bool kernell_gps_placed;
+static struct kernell_gps_position kernell_gps_placed_at;
 static bool kernell_gps_started;
 static bool kernell_gps_arrived;
 static u32 kernell_gps_accel;
@@ -131,8 +129,28 @@ static long kernell_gps_ioctl(struct file *file, unsigned int cmd, unsigned long
 	struct kernell_gps_position position;
 	u64 now, elapsed, travelled;
 
+	if (cmd == KERNELL_GPS_SET) {
+		if (copy_from_user(&position, (void __user *)arg, sizeof(position)))
+			return -EFAULT;
+		mutex_lock(&kernell_gps_lock);
+		kernell_gps_placed_at.x = kernell_gps_on_grid(position.x);
+		kernell_gps_placed_at.y = kernell_gps_on_grid(position.y);
+		kernell_gps_placed = true;
+		mutex_unlock(&kernell_gps_lock);
+		return 0;
+	}
 	if (cmd != KERNELL_GPS_GET)
 		return -ENOTTY;
+
+	mutex_lock(&kernell_gps_lock);
+	if (kernell_gps_placed) {
+		position = kernell_gps_placed_at;
+		mutex_unlock(&kernell_gps_lock);
+		if (copy_to_user((void __user *)arg, &position, sizeof(position)))
+			return -EFAULT;
+		return 0;
+	}
+	mutex_unlock(&kernell_gps_lock);
 
 	if (kernell_gps_fixed >= 1 && kernell_gps_fixed <= 4) {
 		kernell_gps_centre(kernell_gps_fixed, &position);

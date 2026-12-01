@@ -1,10 +1,6 @@
 /**
  * vehicle.cpp
  * INE5424
- *
- * The program every VM boots. A vehicle forks one process per component and
- * then acts as the vehicle's RCU, the gateway to the other machines. The same
- * program runs the RSUs, one per quadrant, and the central RSU.
  */
 
 #include <sys/reboot.h>
@@ -17,9 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <string>
 #include <thread>
 
 #include "app/component.h"
+#include "app/trace.h"
 
 namespace {
 
@@ -86,9 +85,42 @@ int component_process(unsigned int vehicle, unsigned int index) {
     }
 }
 
+bool on_cmdline(const char *option) {
+    char text[1024] = {};
+    std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
+    if (cmdline == nullptr) {
+        return false;
+    }
+    std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
+    std::fclose(cmdline);
+    text[length] = '\0';
+    return std::strstr(text, option) != nullptr;
+}
+
+bool booted_in_vm() {
+    return on_cmdline("so2.vm_id=");
+}
+
+// Vehicle N follows the dataset's vehicle N - 1, the one the image carries.
+std::unique_ptr<Trace> trace_of(unsigned int id) {
+    if (!on_cmdline("so2.trace=")) {
+        return nullptr;
+    }
+    return std::make_unique<Trace>("/student/vehicle_" + std::to_string(id - 1) + ".csv");
+}
+
 // The RCU produces the vehicle's speed and wants the other vehicles'. It keeps
 // reading until the components are done.
 int run_vehicle(unsigned int id) {
+    // Placed before the fork, so no component ever reads a position that is not the trace's.
+    std::unique_ptr<Trace> trace = trace_of(id);
+    std::unique_ptr<Replay> replay;
+    if (trace) {
+        replay = std::make_unique<Replay>(id, *trace);
+        std::printf("TRACE vm=%u rows=%zu start_quad=%d\n", id, trace->size(),
+                    trace->at(0).quadrant());
+    }
+
     pid_t child[COMPONENTS];
     unsigned int started = 0;
     for (; started < COMPONENTS; ++started) {
@@ -104,6 +136,9 @@ int run_vehicle(unsigned int id) {
 
     // After the fork: the raw socket and its threads belong to this process only.
     init(Station::GATEWAY);
+    if (replay) {
+        replay->start();
+    }
     {  // the RCU's agent goes before finish()
         Speedometer speedometer(Agent::position());
         Agent rcu(protocol(), local(ROLE_RCU));
@@ -112,9 +147,17 @@ int run_vehicle(unsigned int id) {
 
         std::uint32_t heard = 0;
         unsigned int foreign = 0;
-        std::thread listener([&rcu, &heard, &foreign] {
+        const bool traced = replay != nullptr;
+        std::thread listener([&rcu, &heard, &foreign, traced, id] {
             Agent::Reading reading;
             while (rcu.receive(&reading)) {
+                // What the library stamped on a neighbour's message: its time and place.
+                if (traced) {
+                    const Message::Origin &from = reading.message.origin();
+                    std::printf("RX vm=%u from=%u t_ns=%lld x=%d y=%d\n", id,
+                                vehicle_of(reading.message), reading.message.timestamp(),
+                                from.position.x(), from.position.y());
+                }
                 if (reading.message.origin().position.quadrant() != rcu.position().quadrant()) {
                     ++foreign;
                 }
@@ -134,6 +177,10 @@ int run_vehicle(unsigned int id) {
 
         rcu.stop();
         listener.join();
+        if (replay) {
+            replay->stop();
+            std::printf("TRACE vm=%u crossings=%u\n", id, replay->crossings());
+        }
         unsigned int peers = 0;
         for (unsigned int vehicle = 0; vehicle < 32; ++vehicle) {
             if (heard & (1u << vehicle)) {
@@ -174,18 +221,6 @@ int run_central() {
     for (;;) {
         pause();
     }
-}
-
-bool booted_in_vm() {
-    char text[1024] = {};
-    std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
-    if (cmdline == nullptr) {
-        return false;
-    }
-    std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
-    std::fclose(cmdline);
-    text[length] = '\0';
-    return std::strstr(text, "so2.vm_id=") != nullptr;
 }
 
 }  // namespace

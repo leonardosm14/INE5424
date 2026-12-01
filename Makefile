@@ -13,6 +13,7 @@ LIB := $(BUILD)/lib/libvehicle.a
 CLOCK_MODULE := $(BUILD)/kernel/kernell_clock.ko
 GPS_MODULE := $(BUILD)/kernel/kernell_gps.ko
 MODULES := $(CLOCK_MODULE) $(GPS_MODULE)
+TRACES := $(wildcard app/dataset/vehicle_*.csv)
 IMAGE := $(BUILD)/initramfs.cpio
 CLOCK_TEST := $(BUILD)/clock-test
 CLOCK_IMAGE := $(BUILD)/clock.cpio
@@ -20,6 +21,7 @@ GPS_TEST := $(BUILD)/gps-test
 GPS_IMAGE := $(BUILD)/gps.cpio
 UNIT_TESTS := $(BUILD)/unit-tests
 ANALYZER := $(BUILD)/analyze-capture
+COMPARER := $(BUILD)/compare-traces
 
 LIB_SOURCES := $(wildcard lib/source/*.cpp)
 LIB_OBJECTS := $(patsubst lib/source/%.cpp,$(BUILD)/lib/%.o,$(LIB_SOURCES))
@@ -28,18 +30,25 @@ HEADERS := $(shell find app lib/include kernel -name '*.h')
 STARTER := vm/x86_64-starter/initramfs.cpio scripts/pack-vm-image.sh
 
 .DELETE_ON_ERROR:
-.PHONY: all test app module image fleet latency clean
+.PHONY: all test app module image fleet simulation latency clean
 
 all: test
 
 # Host checks, the drivers inside VMs, the fleet, then the numbers.
-test: $(UNIT_TESTS) $(ANALYZER)
+test: $(UNIT_TESTS) $(ANALYZER) $(COMPARER)
 	./$(UNIT_TESTS)
 	$(MAKE) $(CLOCK_IMAGE) $(GPS_IMAGE) $(IMAGE)
 	./tests/run-clock.sh $(CLOCK_IMAGE)
 	./tests/run-gps.sh $(GPS_IMAGE)
 	./tests/run-fleet.sh $(IMAGE) $(LOGS)
 	./$(ANALYZER) $(LOGS)/vm*.pcap < $(LOGS)/report.txt
+	./tests/run-simulation.sh $(IMAGE) $(LOGS)
+	./$(COMPARER) app/dataset $(LOGS)/simulation
+
+# The fleet driving the Artery traces: every vehicle changes quadrant.
+simulation: $(IMAGE) $(COMPARER)
+	./tests/run-simulation.sh $(IMAGE) $(LOGS)
+	./$(COMPARER) app/dataset $(LOGS)/simulation
 
 app: $(APP)
 module: $(MODULES)
@@ -76,8 +85,8 @@ $(APP): $(SOURCES) $(HEADERS) $(LIB)
 	    echo "static libc/libstdc++ missing (Fedora: glibc-static libstdc++-static)"; exit 1; }
 	$(CXX) $(CXXFLAGS) -static $(SOURCES) -L$(BUILD)/lib -lvehicle -Wl,-u,pthread_join -o $@
 
-$(IMAGE): $(APP) $(MODULES) $(STARTER)
-	./scripts/pack-vm-image.sh $(APP) $@ $(MODULES)
+$(IMAGE): $(APP) $(MODULES) $(TRACES) $(STARTER)
+	./scripts/pack-vm-image.sh $(APP) $@ $(MODULES) $(TRACES)
 
 $(CLOCK_TEST): tests/clock-test.cpp $(HEADERS)
 	mkdir -p $(BUILD)
@@ -94,6 +103,10 @@ $(GPS_IMAGE): $(GPS_TEST) $(GPS_MODULE) $(STARTER)
 	./scripts/pack-vm-image.sh $(GPS_TEST) $@ $(GPS_MODULE)
 
 $(UNIT_TESTS): tests/unit-tests.cpp $(HEADERS)
+	mkdir -p $(BUILD)
+	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
+
+$(COMPARER): tests/compare-traces.cpp app/trace.h $(HEADERS)
 	mkdir -p $(BUILD)
 	$(CXX_FOR_BUILD) $(CXXFLAGS) $< -o $@
 
