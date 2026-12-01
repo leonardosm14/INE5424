@@ -105,8 +105,11 @@ make simulation     # boots the fleet on the traces and checks the hand-overs
   (each message the vehicle received: the time and place the sender's library
   stamped on it, next to where the dataset has the sender then). It fails if a
   GPS reading differs from the dataset or a message carries a position the sender's
-  trace was not at (within one 100 ms row). A late or lost message, or a library
-  that stamps late, shows up as a mismatch here.
+  trace was not at (within one 100 ms row). Both times it compares are the sender's,
+  so it shows that every message leaves stamped with where its sender really was and
+  arrives with that header intact; it does not measure delivery delay nor count lost
+  messages. The delay between vehicles is the one-way latency the fleet reports, on the
+  synchronised clocks.
 - **Check.** `tests/run-simulation.sh` compares the quadrants each vehicle drove
   through with what its CSV says, requires the key of every quadrant entered, and
   requires its components to have heard vehicles that were in that quadrant, which
