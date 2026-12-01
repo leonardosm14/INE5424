@@ -1,10 +1,6 @@
 /**
  * component.h
  * INE5424
- *
- * A vehicle component, one process each. It produces one TEDS type and wants
- * all five: the battery voltage from its own vehicle's ECU, the other four
- * from every component that shares its quadrant.
  */
 
 #ifndef APP_COMPONENT_H_
@@ -96,6 +92,7 @@ class Component {
     unsigned int _received = 0;
     unsigned int _wrong_origin = 0;  // type not the one the origin's port produces
     unsigned int _foreign = 0;       // from another quadrant
+    unsigned int _from_quadrant[5] = {};  // by the quadrant the origin was in, 1 to 4
     std::uint32_t _peers = 0;
     unsigned int _heard[MAX_VEHICLES][MAX_ROLES] = {};  // responses by vehicle and role
 };

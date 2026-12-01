@@ -51,6 +51,7 @@ void Component::serve() {
         if (origin.position.quadrant() != _smart.position().quadrant()) {
             ++_foreign;
         }
+        ++_from_quadrant[origin.position.quadrant()];
         unsigned int vehicle = vehicle_of(reading.message);
         if (vehicle < 32) {
             _peers |= 1u << vehicle;
@@ -84,10 +85,11 @@ void Component::report(unsigned int seconds) {
     Position here = _smart.position();
     std::printf("RESULT vm=%u port=%u role=%s quad=%d x=%d y=%d start_quad=%d start_x=%d "
                 "start_y=%d seconds=%u period_us=%u sent=%u received=%u sources=%u scarcest=%u "
-                "most=%u wrong_origin=%u foreign=%u peers=%s\n",
+                "most=%u wrong_origin=%u foreign=%u from_quad=%u,%u,%u,%u peers=%s\n",
                 _vehicle, _port, _role, here.quadrant(), here.x(), here.y(), _start.quadrant(),
                 _start.x(), _start.y(), seconds, _period, _smart.sent(), _received, sources,
-                scarcest, most, _wrong_origin, _foreign, list_of(_peers).c_str());
+                scarcest, most, _wrong_origin, _foreign, _from_quadrant[1], _from_quadrant[2],
+                _from_quadrant[3], _from_quadrant[4], list_of(_peers).c_str());
 }
 
 void Sensor::react(const Reading &reading) {

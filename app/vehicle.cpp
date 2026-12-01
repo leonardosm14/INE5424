@@ -1,10 +1,6 @@
 /**
  * vehicle.cpp
  * INE5424
- *
- * The program every VM boots. A vehicle forks one process per component and
- * then acts as the vehicle's RCU, the gateway to the other machines. The same
- * program runs the RSUs, one per quadrant, and the central RSU.
  */
 
 #include <sys/reboot.h>
@@ -17,21 +13,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <thread>
-#include <fstream>
-#include <sstream>
+#include <memory>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include "app/component.h"
+#include "app/trace.h"
 
 namespace {
 
 // How long each component runs once its clock is synchronised.
 const unsigned int SECONDS = 20;
 const std::uint32_t VELOCITY_PERIOD_US = 1000000;
-const std::uint64_t STEP_INTERVAL_US = 100000;  // 100 ms em microssegundos
 
 const unsigned int RSU_FIRST_ID = 250;
 const unsigned int RSU_COUNT = 4;
@@ -39,53 +32,12 @@ const unsigned int CENTRAL_ID = 254;
 
 const unsigned int COMPONENTS = 5;
 
-struct CsvSample {
-    std::uint64_t timestamp_us = 0;
-    double x = 0.0;
-    double y = 0.0;
-    double speed = 0.0;      // m/s (ou mm/s se convertido conforme o CSV)
-    double heading = 0.0;    // radianos
-    double acceleration = 0.0;
-};
-
-// Estado cinemático interno: atualiza velocidade e posição a partir de uma nova aceleração.
-class KinematicTracker {
- public:
-    KinematicTracker(double x, double y, double speed, double heading_rad, double accel)
-            : _x(x), _y(y), _speed(speed), _heading(heading_rad), _accel(accel) {}
-
-    void apply_acceleration(double new_accel, double dt_seconds) {
-        if (dt_seconds <= 0.0) {
-            _accel = new_accel;
-            return;
-        }
-        _accel = new_accel;
-        // s = v0*dt + 0.5*a*dt^2 ao longo de heading (em radianos)
-        double ds = _speed * dt_seconds + 0.5 * _accel * dt_seconds * dt_seconds;
-        _x += ds * std::cos(_heading);
-        _y += ds * std::sin(_heading);
-        _speed += _accel * dt_seconds;
-    }
-
-    double x() const { return _x; }
-    double y() const { return _y; }
-    double speed() const { return _speed; }
-    double heading() const { return _heading; }
-    double acceleration() const { return _accel; }
-
- private:
-    double _x;
-    double _y;
-    double _speed;
-    double _heading;
-    double _accel;
-};
-
 // Speed from how far the GPS moved the vehicle since the last reading, mm/s.
 class Speedometer {
  public:
     explicit Speedometer(const Position &here)
-            : _last(here), _at(std::chrono::steady_clock::now()) {}
+            : _last(here), _at(std::chrono::steady_clock::now()) {
+    }
 
     std::int32_t read(const Position &here) {
         auto now = std::chrono::steady_clock::now();
@@ -100,101 +52,6 @@ class Speedometer {
     Position _last;
     std::chrono::steady_clock::time_point _at;
 };
-
-std::string trim_ws(const std::string &s) {
-    std::size_t start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) return "";
-    std::size_t end = s.find_last_not_of(" \t\r\n");
-    return s.substr(start, end - start + 1);
-}
-
-bool load_csv(const std::string &path, std::vector<CsvSample> &out) {
-    std::ifstream in(path);
-    if (!in.is_open()) {
-        return false;
-    }
-    std::string line;
-    bool first_line = true;
-    while (std::getline(in, line)) {
-        std::string clean = trim_ws(line);
-        if (clean.empty()) continue;
-
-        std::stringstream ss(clean);
-        std::string tok[6];
-        int cols = 0;
-        while (cols < 6 && std::getline(ss, tok[cols], ',')) {
-            tok[cols] = trim_ws(tok[cols]);
-            ++cols;
-        }
-        if (cols < 6) continue;
-
-        // Ignora linha de cabeçalho se começar com letra
-        if (first_line) {
-            first_line = false;
-            if (!tok[0].empty() && std::isalpha(static_cast<unsigned char>(tok[0][0]))) {
-                continue;
-            }
-        }
-
-        CsvSample sample;
-        sample.timestamp_us = std::strtoull(tok[0].c_str(), nullptr, 10);
-        sample.x = std::strtod(tok[1].c_str(), nullptr);
-        sample.y = std::strtod(tok[2].c_str(), nullptr);
-        sample.speed = std::strtod(tok[3].c_str(), nullptr);
-        sample.heading = std::strtod(tok[4].c_str(), nullptr);
-        sample.acceleration = std::strtod(tok[5].c_str(), nullptr);
-        out.push_back(sample);
-    }
-    return !out.empty();
-}
-
-// Teste: inicia com a linha 0 do CSV; a cada timestamp (100ms = 100000 us),
-// pega APENAS a nova aceleração, calcula internamente e compara com o CSV.
-// Provavelmente vai ter que passar o raciocínio pra inicialização e coletar as métricas
-// Para printat ao final nos testes
-int run_csv(const std::string &csv_path) {
-    std::vector<CsvSample> samples;
-    if (!load_csv(csv_path, samples)) {
-        std::fprintf(stderr, "Falha ao carregar CSV ou arquivo vazio: %s\n", csv_path.c_str());
-        return 1;
-    }
-
-    const CsvSample &init = samples[0];
-    KinematicTracker tracker(init.x, init.y, init.speed, init.heading, init.acceleration);
-
-    std::printf("ts_us       | dt_s  | accel  | x_calc     x_csv      err_x   | "
-                "y_calc     y_csv      err_y   | v_calc     v_csv      err_v\n");
-    std::printf("------------+-------+--------+----------------------------------+-"
-                "---------------------------------+----------------------------------\n");
-
-    for (std::size_t i = 0; i < samples.size(); ++i) {
-        const CsvSample &row = samples[i];
-        double dt_s = 0.0;
-        if (i > 0) {
-            std::uint64_t diff_us = row.timestamp_us - samples[i - 1].timestamp_us;
-            if (diff_us != STEP_INTERVAL_US) {
-                std::fprintf(stderr, "Aviso: linha %zu tem delta de %llu us (esperado %llu us)\n",
-                             i, static_cast<unsigned long long>(diff_us),
-                             static_cast<unsigned long long>(STEP_INTERVAL_US));
-            }
-            dt_s = static_cast<double>(diff_us) / 1'000'000.0;
-            // Recebe APENAS a nova aceleração da linha atual
-            tracker.apply_acceleration(row.acceleration, dt_s);
-        }
-
-        double err_x = std::fabs(tracker.x() - row.x);
-        double err_y = std::fabs(tracker.y() - row.y);
-        double err_v = std::fabs(tracker.speed() - row.speed);
-
-        std::printf("%11llu | %5.3f | %6.3f | %10.5f %10.5f %7.5f | "
-                    "%10.5f %10.5f %7.5f | %10.5f %10.5f %7.5f\n",
-                    static_cast<unsigned long long>(row.timestamp_us), dt_s, row.acceleration,
-                    tracker.x(), row.x, err_x,
-                    tracker.y(), row.y, err_y,
-                    tracker.speed(), row.speed, err_v);
-    }
-    return 0;
-}
 
 void run_component(unsigned int vehicle, unsigned int index) {
     switch (index) {
@@ -228,9 +85,42 @@ int component_process(unsigned int vehicle, unsigned int index) {
     }
 }
 
+bool on_cmdline(const char *option) {
+    char text[1024] = {};
+    std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
+    if (cmdline == nullptr) {
+        return false;
+    }
+    std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
+    std::fclose(cmdline);
+    text[length] = '\0';
+    return std::strstr(text, option) != nullptr;
+}
+
+bool booted_in_vm() {
+    return on_cmdline("so2.vm_id=");
+}
+
+// Vehicle N follows the dataset's vehicle N - 1, the one the image carries.
+std::unique_ptr<Trace> trace_of(unsigned int id) {
+    if (!on_cmdline("so2.trace=")) {
+        return nullptr;
+    }
+    return std::make_unique<Trace>("/student/vehicle_" + std::to_string(id - 1) + ".csv");
+}
+
 // The RCU produces the vehicle's speed and wants the other vehicles'. It keeps
 // reading until the components are done.
 int run_vehicle(unsigned int id) {
+    // Placed before the fork, so no component ever reads a position that is not the trace's.
+    std::unique_ptr<Trace> trace = trace_of(id);
+    std::unique_ptr<Replay> replay;
+    if (trace) {
+        replay = std::make_unique<Replay>(id, *trace);
+        std::printf("TRACE vm=%u rows=%zu start_quad=%d\n", id, trace->size(),
+                    trace->at(0).quadrant());
+    }
+
     pid_t child[COMPONENTS];
     unsigned int started = 0;
     for (; started < COMPONENTS; ++started) {
@@ -246,6 +136,9 @@ int run_vehicle(unsigned int id) {
 
     // After the fork: the raw socket and its threads belong to this process only.
     init(Station::GATEWAY);
+    if (replay) {
+        replay->start();
+    }
     {  // the RCU's agent goes before finish()
         Speedometer speedometer(Agent::position());
         Agent rcu(protocol(), local(ROLE_RCU));
@@ -254,9 +147,17 @@ int run_vehicle(unsigned int id) {
 
         std::uint32_t heard = 0;
         unsigned int foreign = 0;
-        std::thread listener([&rcu, &heard, &foreign] {
+        const bool traced = replay != nullptr;
+        std::thread listener([&rcu, &heard, &foreign, traced, id] {
             Agent::Reading reading;
             while (rcu.receive(&reading)) {
+                // What the library stamped on a neighbour's message: its time and place.
+                if (traced) {
+                    const Message::Origin &from = reading.message.origin();
+                    std::printf("RX vm=%u from=%u t_ns=%lld x=%d y=%d\n", id,
+                                vehicle_of(reading.message), reading.message.timestamp(),
+                                from.position.x(), from.position.y());
+                }
                 if (reading.message.origin().position.quadrant() != rcu.position().quadrant()) {
                     ++foreign;
                 }
@@ -276,6 +177,10 @@ int run_vehicle(unsigned int id) {
 
         rcu.stop();
         listener.join();
+        if (replay) {
+            replay->stop();
+            std::printf("TRACE vm=%u crossings=%u\n", id, replay->crossings());
+        }
         unsigned int peers = 0;
         for (unsigned int vehicle = 0; vehicle < 32; ++vehicle) {
             if (heard & (1u << vehicle)) {
@@ -316,18 +221,6 @@ int run_central() {
     for (;;) {
         pause();
     }
-}
-
-bool booted_in_vm() {
-    char text[1024] = {};
-    std::FILE *cmdline = std::fopen("/proc/cmdline", "r");
-    if (cmdline == nullptr) {
-        return false;
-    }
-    std::size_t length = std::fread(text, 1, sizeof(text) - 1, cmdline);
-    std::fclose(cmdline);
-    text[length] = '\0';
-    return std::strstr(text, "so2.vm_id=") != nullptr;
 }
 
 }  // namespace

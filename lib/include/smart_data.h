@@ -1,26 +1,6 @@
 /**
  * smart_data.h
  * INE5424
- *
- * Time-triggered publish-subscribe. A consumer broadcasts an Interest in a TEDS
- * type and period; every producer of that type answers with a Response on that
- * period. Nobody publishes unasked.
- *
- *   I = {origin, timestamp, type, period, MAC}   period in us
- *   R = {origin, timestamp, type, value, MAC}
- *
- * Origin, timestamp, type and MAC travel in the Protocol header, the type as
- * the destination port; the body is the kind and the period or value.
- *
- * A producer answers at the greatest common divisor of its consumers' periods,
- * so that each period is a multiple of it, and every consumer drops what comes
- * sooner than its own period. Periods are rounded up to whole multiples of
- * FASTEST_US, both when asked and when heard, so the GCD is one too and never
- * shorter than the answering thread can keep. A consumer repeats its interests every RENEW_MS
- * and a producer forgets one not heard for LEASE_MS.
- *
- * An interest goes to whom the consumer names: its own vehicle's MAC keeps it,
- * and the answers, inside the vehicle; BROADCAST lets them out.
  */
 
 #ifndef SMART_DATA_H_
@@ -67,6 +47,9 @@ class Smart_Data {
 
     static const unsigned int RENEW_MS = 1000;
     static const unsigned int LEASE_MS = 3 * RENEW_MS;
+    // How often the quadrant's key is looked at; the key lives in another
+    // process's PTP, so there is nothing to wait on.
+    static const unsigned int KEY_POLL_MS = 50;
     // The answering thread sleeps in ms, so it answers no faster than that.
     static constexpr long long FASTEST_US = 1000;
 
@@ -310,18 +293,24 @@ class Smart_Data {
             _asking.clear();
             _answering.clear();
             long long now = now_us();
-            long long wake = now + RENEW_MS * 1000LL;
+            long long wake = now + KEY_POLL_MS * 1000LL;
+            typename Channel::Key key = Channel::key();
             _lock.p();
             if (!_running) {
                 _lock.v();
                 return;
+            }
+            if (key != _key) {
+                // A new quadrant: its agents have not heard these interests.
+                _key = key;
+                _next_renew = 0;
             }
             if (!_subscriptions.empty()) {
                 if (now >= _next_renew) {
                     _asking = _subscriptions;
                     _next_renew = now + RENEW_MS * 1000LL;
                 }
-                wake = _next_renew;
+                wake = std::min(wake, _next_renew);
             }
             for (Product &product : _products) {
                 long long period = period_of(&product, now);
@@ -380,6 +369,7 @@ class Smart_Data {
     bool _running = true;
     unsigned int _sent = 0;
     long long _next_renew = 0;
+    typename Channel::Key _key = 0;
     std::vector<Subscription> _subscriptions;
     std::vector<Product> _products;
     std::vector<Delivered> _delivered;

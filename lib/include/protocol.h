@@ -1,14 +1,7 @@
 /**
  * protocol.h
  * INE5424
- *
- * Protocol turns MACs into logical addresses {vehicle MAC, port} and decides
- * the medium of every frame. Every process runs it over the local bus NIC; the
- * vehicle's gateway, the RSUs and the central RSU also run the raw socket NIC
- * and the PTP that keeps the machine's clock. init() brings it up in order:
- * time, then space, then messages.
- *
-=*/
+ */
 
 #ifndef PROTOCOL_H_
 #define PROTOCOL_H_
@@ -249,6 +242,12 @@ class Protocol : private NIC::Observer {
     }
     static const Physical_Address &address() {
         return _nic->address();
+    }
+
+    // The quadrant's key, shared by every process of the vehicle: it changes
+    // when the vehicle joins another quadrant.
+    static Key key() {
+        return _nic->key();
     }
 
     // Frames dropped because their MAC did not check out.

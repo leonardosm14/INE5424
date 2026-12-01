@@ -1,10 +1,6 @@
 /**
  * unit-tests.cpp
  * INE5424
- *
- * The library on the host, stage by stage. Every NIC runs on a stand-in engine,
- * Wire (an in-process network), or on the real Local_Bus; the VM's clock and
- * GPS are replaced by the host's through Traits.
  */
 
 #include <sys/sem.h>
@@ -1168,6 +1164,42 @@ void an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer() {
     check(producer.smart.sent() == settled, "once the consumer is gone, the lease runs out");
 }
 
+// A vehicle that joins another quadrant gets that quadrant's key, and nobody
+// there has heard its interests: it repeats them as the key changes, not a
+// renewal (a second) later.
+void a_new_key_makes_a_consumer_repeat_its_interests_at_once() {
+    typedef Smart_Data<Wire_Protocol<2>> Smart;
+    Host<1> one;
+    Host<2> two;
+    Communicator<Wire_Protocol<1>> ears(&one.protocol, one.at(PORT_A));
+    ears.listen(TEDS::TEMPERATURE);
+    std::atomic<unsigned int> interests{0};
+    std::thread counter([&] {
+        Message message;
+        while (ears.receive(&message)) {
+            if (message.destination().port == TEDS::TEMPERATURE) {
+                ++interests;
+            }
+        }
+    });
+
+    Smart consumer(&two.protocol, two.at(PORT_B));
+    consumer.subscribe(TEDS::TEMPERATURE, 100000);
+    check(eventually([&] { return interests == 1; }), "the interest is sent when asked");
+
+    sleep_ms(200);
+    check(interests == 1, "and not again before its renewal");
+    const unsigned long long key = 0x1122334455667788ULL;
+    Wire_Protocol<1>::keyed(key);
+    Wire_Protocol<2>::keyed(key);
+    sleep_ms(Smart::KEY_POLL_MS * 3);
+    check(interests == 2, "but the key changing repeats it at once, signed with the new key");
+
+    consumer.stop();
+    ears.stop();
+    counter.join();
+}
+
 // 7 and 13 ms give a GCD of 1 ms. Stamped by hand one per ms for 1.3 s, the
 // consumer of 13 ms takes one every 13 ms, not one every 12 as the slack
 // alone would let in.
@@ -1488,6 +1520,7 @@ int main() {
     an_interest_inside_the_vehicle_never_leaves_it();
     the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period();
     an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer();
+    a_new_key_makes_a_consumer_repeat_its_interests_at_once();
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);
