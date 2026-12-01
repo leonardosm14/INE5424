@@ -1,10 +1,6 @@
 /**
  * gps-test.cpp
  * INE5424
- *
- * Booted instead of the vehicle: samples the GPS for four seconds, prints one
- * GPS line for run-gps.sh and powers off. A free vehicle starts from rest at a
- * constant acceleration, so it covers more ground in the second half.
  */
 
 #include <sys/reboot.h>
@@ -87,6 +83,19 @@ int main() {
                 "accelerating=%d\n",
                 first.x(), first.y(), first.quadrant(), on_grid, constant, moves > 0, smooth,
                 accelerating);
+
+    // A trace replayed from the simulator puts the vehicle where it was; the
+    // driver answers that, whatever it was doing, and keeps it on the grid.
+    bool placed = false;
+    try {
+        GPS::place(Position(123, 456));
+        placed = GPS::position() == Position(123, 456);
+        GPS::place(Position(5000, -20));
+        placed &= GPS::position() == Position(Position::GRID - 1, 0);
+    } catch (const std::exception &error) {
+        std::printf("GPS error: %s\n", error.what());
+    }
+    std::printf("GPS placed=%d\n", placed);
     std::fflush(stdout);
     reboot(RB_POWER_OFF);
     return 0;

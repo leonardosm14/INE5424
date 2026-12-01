@@ -1,10 +1,6 @@
 /**
  * gps.h
  * INE5424
- *
- * The VM's position, from the kernell_gps driver. The kernel command line may
- * pin the machine (so2.quadrant=N, the RSUs) or give it a route
- * (so2.route=x0,y0,x1,y1,accel); otherwise the driver drives it at random.
  */
 
 #ifndef GPS_H_
@@ -30,6 +26,15 @@ class GPS {
             throw std::runtime_error("the gps driver did not answer");
         }
         return Position(value.x, value.y);
+    }
+
+    // Puts the VM at `here`; position() answers it until the next call. A trace
+    // replayed from the simulator moves the vehicle this way.
+    static void place(const Position &here) {
+        kernell_gps_position value = {here.x(), here.y()};
+        if (ioctl(device(), KERNELL_GPS_SET, &value) != 0) {
+            throw std::runtime_error("the gps driver did not take the position");
+        }
     }
 
  private:

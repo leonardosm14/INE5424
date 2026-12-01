@@ -28,6 +28,11 @@ if ! grep -aq 'GPS x=[0-9]* y=[0-9]* quadrant=[1-4] on_grid=1 constant=0 moved=1
     grep -a 'GPS' "$DIR/gps-vehicle.log" >&2 || echo "  the test never reported; see $DIR/gps-vehicle.log" >&2
     exit 1
 fi
+if ! grep -aq 'GPS placed=1' "$DIR/gps-vehicle.log"; then
+    echo "gps: the driver did not put a vehicle where it was told to, clamped to the grid:" >&2
+    grep -a 'GPS' "$DIR/gps-vehicle.log" >&2 || true
+    exit 1
+fi
 # The centre of quadrant 3, the one told on the command line.
 if ! grep -aq 'GPS x=750 y=750 quadrant=3 on_grid=1 constant=1 moved=0 smooth=1 accelerating=0' \
         "$DIR/gps-rsu.log"; then
@@ -35,4 +40,4 @@ if ! grep -aq 'GPS x=750 y=750 quadrant=3 on_grid=1 constant=1 moved=0 smooth=1 
     grep -a 'GPS' "$DIR/gps-rsu.log" >&2 || echo "  the test never reported; see $DIR/gps-rsu.log" >&2
     exit 1
 fi
-echo "gps: inside a VM, the driver answers where a vehicle is, which accelerates from rest and never moves faster than it can, and keeps a machine told its quadrant at the centre of it"
+echo "gps: inside a VM, the driver puts a vehicle where it is told, and otherwise answers where it is, which accelerates from rest and never moves faster than it can, and keeps a machine told its quadrant at the centre of it"
