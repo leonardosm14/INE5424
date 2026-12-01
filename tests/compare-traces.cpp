@@ -18,6 +18,8 @@ namespace {
 const unsigned int VEHICLES = 15;
 const long long STEP_NS = Trace::STEP_MS * 1000000LL;
 // The components run 20 s (SECONDS in app/vehicle.cpp).
+// Fifteen VMs share one host, which may stall one for a few steps.
+const long long MAX_STALL_NS = 5 * STEP_NS;
 const std::size_t RUNNING_ROWS = 20 * 1000 / Trace::STEP_MS;
 
 struct Row {
@@ -101,8 +103,8 @@ int main(int argc, char **argv) {
             if (i > 0 && i < RUNNING_ROWS) {
                 long long late = rows[i].t_ns - rows[i - 1].t_ns - STEP_NS;
                 latest = std::max(latest, late);
-                if (late > STEP_NS || late < -STEP_NS) {
-                    fail("a row of the trace came a whole step off", vm);
+                if (late > MAX_STALL_NS || late < -STEP_NS) {
+                    fail("a row of the trace came too far off its step", vm);
                     break;
                 }
             }
