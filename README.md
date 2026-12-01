@@ -65,7 +65,55 @@ that each vehicle's clock typically agrees with its RSU's within the time a
 message takes to cross.
 
 Other targets: `make app`, `make module`, `make image`, `make fleet`,
-`make latency`, `make clean`.
+`make simulation`, `make latency`, `make clean`.
+
+## Mobility and realistic simulation
+
+The fleet above stands still, or drives one fixed route. With `so2.trace=1` on
+the kernel command line every vehicle instead follows the path the Artery V2X
+simulation recorded for it ([AutoX, LISHA](https://lisha.ufsc.br/AutoX+-+Artery+V2X+Simulations):
+15 vehicles, 10 Hz, one hour, SUMO mobility under OMNeT++/Artery). Vehicle N of
+the fleet is the dataset's vehicle N-1.
+
+```sh
+make simulation     # boots the fleet on the traces and checks the hand-overs
+```
+
+- **Data.** `app/dataset/vehicle_0.csv` to `_14.csv` are 30 s of the dataset, rows
+  untouched (`timestamp,id,lat,lon,alt,x,y,z,speed,heading,yawrate,acceleration`),
+  packed into the image under `/student`. `scripts/extract-trace.sh` cuts another
+  stretch from the full download (`DatasetReader.tar.xz`, linked from the page above).
+  The default stretch is one where 14 of the 15 vehicles cross a quadrant boundary.
+- **Space.** The recorded map is about 380 m wide and the grid is 1000 m, so
+  `Trace::OFFSET` (`app/trace.h`) moves the map's middle onto the grid's. The four
+  quadrants then cut the city in four, and the traffic crosses between them.
+- **Replay.** The gateway reads the trace and, every 100 ms, puts the VM there with
+  `GPS::place()`, a new call of the GPS driver (`KERNELL_GPS_SET`). Every process of
+  the vehicle reads the same position, as before.
+- **Leaving a group, joining another.** Nothing special is asked of the application.
+  The PTP of a vehicle whose GPS quadrant is not the one it holds a key for sends
+  JOIN, and the new quadrant's RSU answers with its key under the fleet's secret;
+  the vehicle can authenticate there from then on.
+- **Interests follow the key.** The agents of the new quadrant never heard the
+  vehicle's interests, and the next scheduled renewal could be a second away. A
+  `Smart_Data` watches the quadrant's key (shared by the vehicle's processes through
+  the local bus) and, when it changes, repeats all its interests at once, within
+  `KEY_POLL_MS` (50 ms).
+- **CSVs to compare.** `make simulation` also runs `tests/compare-traces.cpp`, which
+  writes, per vehicle, in `logs/simulation/`: `output-vehicle_N.csv` (row, time and
+  the position the GPS answered, next to the dataset's row) and `heard-vehicle_N.csv`
+  (each message the vehicle received: the time and place the sender's library
+  stamped on it, next to where the dataset has the sender then). It fails if a
+  GPS reading differs from the dataset or a message carries a position the sender's
+  trace was not at (within one 100 ms row). A late or lost message, or a library
+  that stamps late, shows up as a mismatch here.
+- **Check.** `tests/run-simulation.sh` compares the quadrants each vehicle drove
+  through with what its CSV says, requires the key of every quadrant entered, and
+  requires its components to have heard vehicles that were in that quadrant, which
+  only happens if the interests got there.
+
+To compare a run with the simulator, the per-vehicle logs carry
+`TRACE vm=N t_ms=... quad A -> B` at each crossing.
 
 ### Requirements
 

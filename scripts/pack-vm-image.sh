@@ -1,12 +1,13 @@
 #!/bin/bash
 # Builds the initramfs the fleet boots: the course image byte for byte, plus a
-# second cpio archive holding our application and the drivers it loads. The
+# second cpio archive holding our application, the drivers it loads and its data
+# (the vehicles' traces), all of them under /student. The
 # kernel unpacks concatenated archives in order and later entries win, so
 # /student/app gets replaced without the supplied image ever being repacked or
 # touched.
 set -euo pipefail
 
-USAGE="usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image> <module.ko>..."
+USAGE="usage: ./scripts/pack-vm-image.sh <static-x86_64-executable> <output-image> <file>..."
 APP_INPUT="${1:?$USAGE}"
 IMAGE="${2:?$USAGE}"
 shift 2
@@ -14,7 +15,7 @@ if [ "$#" -eq 0 ]; then
     echo "$USAGE" >&2
     exit 1
 fi
-MODULES=("$@")
+FILES=("$@")
 
 cd "$(dirname "$0")/.."
 
@@ -58,13 +59,13 @@ STAGE="$IMAGE.rootfs"
 rm -rf "$STAGE"
 install -D -m 0755 "$APP" "$STAGE/student/app"
 LIST=$'student\nstudent/app\n'
-for module in "${MODULES[@]}"; do
-    install -m 0644 "$module" "$STAGE/student/$(basename "$module")"
-    LIST+="student/$(basename "$module")"$'\n'
+for file in "${FILES[@]}"; do
+    install -m 0644 "$file" "$STAGE/student/$(basename "$file")"
+    LIST+="student/$(basename "$file")"$'\n'
 done
 
 (cd "$STAGE" && printf '%s' "$LIST" |
     cpio -o -H newc --owner=0:0 --quiet) > "$IMAGE.app"
 cat vm/x86_64-starter/initramfs.cpio "$IMAGE.app" > "$IMAGE"
 
-echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app + ${MODULES[*]}"
+echo "Packed $IMAGE: course initramfs + $APP_INPUT as /student/app + ${FILES[*]}"
