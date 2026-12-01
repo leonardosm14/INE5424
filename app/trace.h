@@ -7,7 +7,6 @@
 #define TRACE_H_
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -117,12 +116,13 @@ class Replay {
     }
 
     void stop() {
-        _running = false;
+        _stop.v();
         if (_thread.joinable()) {
             _thread.join();
         }
     }
 
+    // After stop(): the thread that counts them is gone.
     unsigned int crossings() const {
         return _crossings;
     }
@@ -133,9 +133,16 @@ class Replay {
         const Clock::time_point begin = Clock::now();
         short quadrant = _trace.at(0).quadrant();
         log(0);
-        // sleep_until a multiple of the step, so a late wake-up does not push the rest back.
-        for (std::size_t step = 1; _running && step < _trace.size(); ++step) {
-            std::this_thread::sleep_until(begin + std::chrono::milliseconds(step * Trace::STEP_MS));
+        for (std::size_t step = 1; step < _trace.size(); ++step) {
+            // Up to the row's time counted from the start, so a late wake-up does not
+            // push the rest back; stop() ends the wait at once.
+            long long left = std::chrono::ceil<std::chrono::milliseconds>(
+                                 begin + std::chrono::milliseconds(step * Trace::STEP_MS) - Clock::now())
+                                 .count();
+            bool stopped = left > 0 ? _stop.timed_p(static_cast<unsigned int>(left)) : _stop.try_p();
+            if (stopped) {
+                return;
+            }
             Position here = _trace.at(step);
             GPS::place(here);
             log(step);
@@ -157,8 +164,8 @@ class Replay {
 
     const unsigned int _vehicle;
     const Trace &_trace;
-    std::atomic<bool> _running{true};
-    std::atomic<unsigned int> _crossings{0};
+    Semaphore _stop{0};
+    unsigned int _crossings = 0;
     std::thread _thread;
 };
 

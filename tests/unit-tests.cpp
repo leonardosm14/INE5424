@@ -1181,27 +1181,25 @@ void a_new_key_makes_a_consumer_repeat_its_interests_at_once() {
     Host<2> two;
     Communicator<Wire_Protocol<1>> ears(&one.protocol, one.at(PORT_A));
     ears.listen(TEDS::TEMPERATURE);
-    std::atomic<unsigned int> interests{0};
+    Semaphore interest{0};  // one post per interest heard
     std::thread counter([&] {
         Message message;
         while (ears.receive(&message)) {
             if (message.destination().port == TEDS::TEMPERATURE) {
-                ++interests;
+                interest.v();
             }
         }
     });
 
     Smart consumer(&two.protocol, two.at(PORT_B));
     consumer.subscribe(TEDS::TEMPERATURE, 100000);
-    check(eventually([&] { return interests == 1; }), "the interest is sent when asked");
-
-    sleep_ms(200);
-    check(interests == 1, "and not again before its renewal");
+    check(interest.timed_p(1000), "the interest is sent when asked");
+    check(!interest.timed_p(200), "and not again before its renewal");
     const unsigned long long key = 0x1122334455667788ULL;
     Wire_Protocol<1>::keyed(key);
     Wire_Protocol<2>::keyed(key);
-    sleep_ms(Smart::KEY_POLL_MS * 3);
-    check(interests == 2, "but the key changing repeats it at once, signed with the new key");
+    check(interest.timed_p(Smart::KEY_POLL_MS * 3),
+          "but the key changing repeats it at once, signed with the new key");
 
     consumer.stop();
     ears.stop();

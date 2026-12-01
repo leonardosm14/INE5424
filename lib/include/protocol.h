@@ -9,7 +9,6 @@
 #include <arpa/inet.h>
 #include <endian.h>
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -200,7 +199,9 @@ class Protocol : private NIC::Observer {
         _ready = 0;
         _needed = CLOCK;
         _opened = false;
+        _rejected_lock.p();
         _rejected = 0;
+        _rejected_lock.v();
     }
 
     // Once per process, before any end-point. Returns only when the clock is
@@ -252,7 +253,10 @@ class Protocol : private NIC::Observer {
 
     // Frames dropped because their MAC did not check out.
     static unsigned int rejected() {
-        return _rejected;
+        _rejected_lock.p();
+        unsigned int rejected = _rejected;
+        _rejected_lock.v();
+        return rejected;
     }
 
     static int send(Address from, Address to, const void *data, unsigned int size) {
@@ -421,7 +425,9 @@ class Protocol : private NIC::Observer {
 
         unsigned int size = buf->size() - sizeof(Ethernet::Header) - sizeof(Header);
         if (!authentic(buf->frame()->header.src, packet, size, _nic->key())) {
+            _rejected_lock.p();
             ++_rejected;
+            _rejected_lock.v();
             release(buf);
             return;
         }
@@ -460,7 +466,9 @@ class Protocol : private NIC::Observer {
     static unsigned int _ready;
     static unsigned int _needed;
     static bool _opened;
-    static std::atomic<unsigned int> _rejected;
+    // Counted by the receiving thread, read by the application's.
+    static Semaphore _rejected_lock;
+    static unsigned int _rejected;
 };
 
 template <typename NIC, typename External>
@@ -497,7 +505,10 @@ template <typename NIC, typename External>
 bool Protocol<NIC, External>::_opened = false;
 
 template <typename NIC, typename External>
-std::atomic<unsigned int> Protocol<NIC, External>::_rejected{0};
+Semaphore Protocol<NIC, External>::_rejected_lock{1};
+
+template <typename NIC, typename External>
+unsigned int Protocol<NIC, External>::_rejected = 0;
 
 template <typename NIC, typename External>
 const typename Protocol<NIC, External>::Address Protocol<NIC, External>::Address::BROADCAST(
