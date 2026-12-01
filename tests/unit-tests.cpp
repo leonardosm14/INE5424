@@ -34,6 +34,14 @@ void check(bool condition, const char *what) {
     }
 }
 
+// Runs one test and says out loud what it checked and whether it held.
+template <typename F>
+void secure(const char *what, F test) {
+    const unsigned int before = failures;
+    test();
+    std::printf("P6 security: %s: %s\n", what, failures == before ? "PASS" : "FAIL");
+}
+
 void sleep_ms(unsigned int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
@@ -1504,8 +1512,10 @@ int main() {
     the_gateway_routes_between_bus_and_wire();
     a_slave_synchronises_to_the_master();
     the_master_answers_with_its_times();
-    a_car_entering_a_quadrant_gets_the_key_from_its_rsu();
-    a_car_without_the_key_drops_the_quadrants_messages();
+    secure("a car joining a quadrant gets that quadrant's key from its RSU, XORed with the secret",
+           a_car_entering_a_quadrant_gets_the_key_from_its_rsu);
+    secure("frames under another key, or altered after the MAC, are dropped and counted; a car without the key hears nothing",
+           a_car_without_the_key_drops_the_quadrants_messages);
     init_waits_for_the_clock();
     several_threads_share_one_end_point();
     a_receive_pool_that_runs_out_is_woken_by_a_buffer_coming_back();
@@ -1520,7 +1530,8 @@ int main() {
     an_interest_inside_the_vehicle_never_leaves_it();
     the_producer_answers_at_the_gcd_and_each_consumer_at_its_own_period();
     an_interest_repeated_outlives_its_lease_and_reaches_a_late_producer();
-    a_new_key_makes_a_consumer_repeat_its_interests_at_once();
+    secure("a new key makes a consumer repeat its interests at once",
+           a_new_key_makes_a_consumer_repeat_its_interests_at_once);
 
     if (failures != 0) {
         std::printf("unit tests: %u failed\n", failures);

@@ -303,7 +303,7 @@ markers 'LATENCY vm=\|PTP vm=' >"$LOGS/report.txt"
 
 echo "fleet: every component heard exactly those it shared a quadrant with, none faster than it asked"
 echo "fleet: every RCU and RSU heard only its quadrant; every clock came from its RSU and the central one"
-echo "fleet: every vehicle got its quadrant's key from that quadrant's RSU"
-echo "fleet: nobody heard vm$INTRUDER_ID, and its quadrant's gateways dropped its frames on the MAC"
+echo "fleet P6: every vehicle got its quadrant's key from that quadrant's RSU"
+echo "fleet P6: nobody heard vm$INTRUDER_ID, and its quadrant's gateways dropped its frames on the MAC"
 [ "$MOVER" -ne 0 ] && echo "fleet: vm$MOVER drove from quadrant $FROM_QUAD into $TO_QUAD and was heard in both"
 exit 0
